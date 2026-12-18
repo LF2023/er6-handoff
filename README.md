@@ -1,0 +1,40 @@
+# ER6 车机作业包（macOS / DSH）
+
+2020 款荣威 ER6（车机 V3.1.0 / 770883P，Linux 4.4.84 ARMv7）的公开作业材料。给 macOS 上的 DSH 用：**先读 [HANDOFF-MAC-DSH.md](HANDOFF-MAC-DSH.md)**，照第 4、5 节执行（阶段 1 取 root + HiCar 车机只读核对）。
+
+## 目录
+
+| 路径 | 内容 |
+|---|---|
+| `HANDOFF-MAC-DSH.md` | 作业单：阶段 1（USB 注入取 root、4444 → 固化 4445）+ HiCar 车机只读核对、判读要点、回滚、踩坑 |
+| `tools/car_shell.py` | 连车机 4444 一次性 root shell（连上等 4 秒，自动等端口最长 240 秒） |
+| `tools/carsh2.py` | 连车机 4445 常驻 root shell（标记分帧，慢命令不丢输出） |
+| `tools/push2.py` | 经 4445 分块 base64 上传文件（bytes/md5 校验，断点重试） |
+| `reference/er6固化序列.md` | 4444 会话内固化 4445 的原始命令序列 |
+| `reference/nc监听注意事项.md` | 一次性端口/时序/写 /etc 的注意事项 |
+| `docs/` | 项目记录：`PROGRESS.md`、`RESEARCH.md`、`HARDWARE.md`、`AGENTS.md`、`README.md`（项目原 README）、`MANIFEST-er6-prep.md`、`logs/`、`scripts/` |
+| `linuxplay-stage/stage-linuxplay.tar.gz` | LinuxPlay 路线 PC 侧部署包（原 `er6-prep/stage`，112 MB 目录打包；解压得 `stage/`） |
+| `linuxplay-stage/debs-debian9-armhf.tar.gz` | 组 glibc 2.24 sysroot 用的 Debian 9 armhf debs |
+| `hicar/hicar-sysroot.tar.gz` | Debian 12 armhf glibc 2.36 sysroot 候选（78 个库，解压得 `hicar-sysroot/`） |
+| `hicar/hellocar-linux-armv7.tar.gz` / `hellocar-linux-x86_64.tar.gz` | HelloCar 接收端包（`fc4eae2`，来自 GitHub Actions 产物） |
+| `hicar/debs-debian12-armhf.tar.gz` | Debian 12 armhf libc6 2.36 / libgcc-s1 / bluez 5.66 及依赖（28 个 deb） |
+| `hicar/scripts/` | PC 侧核对脚本（WSL 路径，Mac 用需改路径）：`run_hellocar.sh`、`run_hicar_tests.sh`、`resolve_debs.py`、`make_hicar_sysroot.sh`、`read_uart.py` |
+| `hicar/hellocar-validation.json`、`hellocar-SHA256SUMS.txt`、`debian12-debs.txt` | 校验与依赖清单 |
+
+## 相关仓库
+
+- `https://github.com/LF2023/er6play` — `banma-er6-linuxplay` 的 fork（root-tools 全量源码、LinuxPlay 适配源码、补丁、releases）
+- `https://github.com/Aki894/HelloCar` — HelloCar（Linux 无线 HiCar 接收端，本包对应提交 `fc4eae2`）
+
+## 不在本仓库里的
+
+- 小丫板整片备份 `xiaoya-esp32s3-full-20261218.bin`（含 NVS/配对数据，不公开；在 Windows PC 的 `er6-prep\backup\`）
+- `飞凡er6/` 原始照片（含 VIN/MAC）
+- 未打包的中间产物（解压后的 deb、qemu、`work/` 中间目录）—— 可用仓库里的 debs 与脚本重建
+
+## 背景（一句话）
+
+- 车机：2020 款荣威 ER6 620 智享版，V3.1.0（770883P），硬件 2.4.7.1.5，AliOS 1.0.0-R-20200930.1625，A/B 槽当前 SYSTEMB，预计 Linux 4.4.84 ARMv7。
+- 手机：华为 Mate 30 Pro 5G（LIO-AN00），HarmonyOS 4.2.0，HiCar 14.2.0.400。
+- 已就绪：小丫 ESP32-S3 板已刷 mg6-inject（VID 0x0525 / PID 0xA4A7，iSerial = 94 字节主载荷 4444），屏 GPIO19/20 线已拆。
+- 未做：车机侧任何操作（阶段 1 尚未执行）。

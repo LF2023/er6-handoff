@@ -1,0 +1,28 @@
+{
+  "Timestamp": "2026-12-05T18:52:54.7789171+08:00",
+  "Subject": "车主确认的 ER6 车机",
+  "IPv4": "192.168.3.40",
+  "TimeoutMs": 5000,
+  "Ports": [
+    {
+      "Port": 22,
+      "TcpResult": "TimedOut"
+    },
+    {
+      "Port": 23,
+      "TcpResult": "TimedOut"
+    },
+    {
+      "Port": 80,
+      "TcpResult": "TimedOut"
+    },
+    {
+      "Port": 443,
+      "TcpResult": "TimedOut"
+    },
+    {
+      "Port": 5555,
+      "TcpResult": "TimedOut"
+    }
+  ]
+}

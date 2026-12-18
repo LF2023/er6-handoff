@@ -1,0 +1,20 @@
+{
+  "started": "2026-12-05T11:11:07.959Z",
+  "host": "192.168.3.40",
+  "local": "192.168.3.23",
+  "seconds": 12,
+  "results": {
+    "airplay": {
+      "sent": true,
+      "targetReplies": 0
+    },
+    "raop": {
+      "sent": true,
+      "targetReplies": 0
+    },
+    "ssdp-renderer": {
+      "sent": true,
+      "targetReplies": 0
+    }
+  }
+}

@@ -1,0 +1,32 @@
+{
+  "Timestamp": "2026-12-05T17:22:42.8697817+08:00",
+  "Scope": "loopback",
+  "IPv4": "127.0.0.1",
+  "Ports": [
+    {
+      "Port": 22,
+      "ConventionalService": "SSH",
+      "TcpResult": "TimedOut"
+    },
+    {
+      "Port": 23,
+      "ConventionalService": "Telnet",
+      "TcpResult": "TimedOut"
+    },
+    {
+      "Port": 80,
+      "ConventionalService": "HTTP",
+      "TcpResult": "TimedOut"
+    },
+    {
+      "Port": 443,
+      "ConventionalService": "HTTPS",
+      "TcpResult": "TimedOut"
+    },
+    {
+      "Port": 5555,
+      "ConventionalService": "ADB TCP",
+      "TcpResult": "TimedOut"
+    }
+  ]
+}

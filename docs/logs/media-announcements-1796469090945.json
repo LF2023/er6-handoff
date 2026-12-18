@@ -1,0 +1,18 @@
+{
+  "started": "2026-12-05T11:10:45.921Z",
+  "target": "192.168.3.40",
+  "local": "192.168.3.23",
+  "seconds": 45,
+  "listeners": {
+    "mdns": {
+      "joined": true,
+      "targetPackets": 0,
+      "serviceHints": []
+    },
+    "ssdp": {
+      "joined": true,
+      "targetPackets": 0,
+      "serviceHints": []
+    }
+  }
+}

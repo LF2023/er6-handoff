@@ -1,0 +1,32 @@
+{
+  "Timestamp": "2026-12-05T18:45:37.0969492+08:00",
+  "Scope": "specified-device",
+  "IPv4": "192.168.3.38",
+  "Ports": [
+    {
+      "Port": 22,
+      "ConventionalService": "SSH",
+      "TcpResult": "TimedOut"
+    },
+    {
+      "Port": 23,
+      "ConventionalService": "Telnet",
+      "TcpResult": "TimedOut"
+    },
+    {
+      "Port": 80,
+      "ConventionalService": "HTTP",
+      "TcpResult": "TimedOut"
+    },
+    {
+      "Port": 443,
+      "ConventionalService": "HTTPS",
+      "TcpResult": "TimedOut"
+    },
+    {
+      "Port": 5555,
+      "ConventionalService": "ADB TCP",
+      "TcpResult": "TimedOut"
+    }
+  ]
+}

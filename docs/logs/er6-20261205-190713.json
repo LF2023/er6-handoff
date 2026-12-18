@@ -1,0 +1,88 @@
+{
+  "Timestamp": "2026-12-05T19:07:13.9332296+08:00",
+  "IPv4": "192.168.3.40",
+  "TimeoutMs": 30000,
+  "Ports": [
+    {
+      "Port": 22,
+      "TcpResult": "TimedOut",
+      "ElapsedMs": 21060
+    },
+    {
+      "Port": 23,
+      "TcpResult": "ConnectionRefused",
+      "ElapsedMs": 8567
+    },
+    {
+      "Port": 80,
+      "TcpResult": "TimedOut",
+      "ElapsedMs": 14703
+    },
+    {
+      "Port": 443,
+      "TcpResult": "TimedOut",
+      "ElapsedMs": 15060
+    },
+    {
+      "Port": 554,
+      "TcpResult": "TimedOut",
+      "ElapsedMs": 15054
+    },
+    {
+      "Port": 5000,
+      "TcpResult": "Connected",
+      "ElapsedMs": 7225
+    },
+    {
+      "Port": 5555,
+      "TcpResult": "ConnectionRefused",
+      "ElapsedMs": 15081
+    },
+    {
+      "Port": 7000,
+      "TcpResult": "TimedOut",
+      "ElapsedMs": 15322
+    },
+    {
+      "Port": 8000,
+      "TcpResult": "TimedOut",
+      "ElapsedMs": 14967
+    },
+    {
+      "Port": 8008,
+      "TcpResult": "TimedOut",
+      "ElapsedMs": 14511
+    },
+    {
+      "Port": 8009,
+      "TcpResult": "TimedOut",
+      "ElapsedMs": 14945
+    },
+    {
+      "Port": 8080,
+      "TcpResult": "TimedOut",
+      "ElapsedMs": 14226
+    },
+    {
+      "Port": 8081,
+      "TcpResult": "ConnectionRefused",
+      "ElapsedMs": 6308
+    },
+    {
+      "Port": 8443,
+      "TcpResult": "TimedOut",
+      "ElapsedMs": 18259
+    },
+    {
+      "Port": 8888,
+      "TcpResult": "TimedOut",
+      "ElapsedMs": 14444
+    },
+    {
+      "Port": 9000,
+      "TcpResult": "ConnectionRefused",
+      "ElapsedMs": 8124
+    },
+    {}
+  ]
+}

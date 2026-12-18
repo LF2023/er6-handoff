@@ -1,0 +1,28 @@
+{
+  "Timestamp": "2026-12-05T18:37:39.8962197+08:00",
+  "IPv4": "192.168.3.21",
+  "TimeoutMs": 5000,
+  "Ports": [
+    {
+      "Port": 22,
+      "TcpResult": "ConnectionRefused"
+    },
+    {
+      "Port": 23,
+      "TcpResult": "ConnectionRefused"
+    },
+    {
+      "Port": 80,
+      "TcpResult": "ConnectionRefused"
+    },
+    {
+      "Port": 443,
+      "TcpResult": "ConnectionRefused"
+    },
+    {
+      "Port": 5555,
+      "TcpResult": "ConnectionRefused"
+    }
+  ],
+  "Subject": "手机（车主确认）"
+}
