@@ -42,7 +42,7 @@
 - armv7 `hicar-consumer`：664,024 B，sha256 `cf2ceea363ae3149ef6cc3fec489db4b1cf93e6f1e16cb3c525a0c46d2629cda`。
 - M3 tarball：13,157,333 B，sha256 `93afc6791acb9069cb2b56ea52fa95cd0120f2f47de37c8a927007b1c511daee`（公开仓 `e66f391`）。
 
-**未解决风险 / 实车验收清单（待 M3，交 Codex 复审后由 DSH 执行）**
+**未解决风险 / 实车验收清单（待 M3；是否/何时上车执行由车主决定）**
 1. raw-HCI LE 广播是否被 BCM4349B1 接受、Mate 30 Pro 是否搜到 HelloCar（advertising_ready detail=raw_hci 或 bluez）。
 2. BlueZ 5.66 与本车 D-Bus 1.8.2/kdbus+ubus 混用、ProfileManager1 无 Channel 注册、SDP 查询。
 3. 与手机真实 RFCOMM 互操作：新 FCS 规则、2 字节长度、多 DLCI（control+business 同一 L2CAP）、RX credit 补发是否被华为栈接受；若手机拒帧将表现为 SABM/DISC 循环或 bad FCS 计数。
