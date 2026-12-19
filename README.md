@@ -19,6 +19,8 @@
 | `hicar/hellocar-linux-armv7.tar.gz` / `hellocar-linux-x86_64.tar.gz` | HelloCar 接收端包（`fc4eae2`，来自 GitHub Actions 产物） |
 | `hicar/debs-debian12-armhf.tar.gz` | Debian 12 armhf libc6 2.36 / libgcc-s1 / bluez 5.66 及依赖（28 个 deb） |
 | `hicar/scripts/` | PC 侧核对脚本（WSL 路径，Mac 用需改路径）：`run_hellocar.sh`、`run_hicar_tests.sh`、`resolve_debs.py`、`make_hicar_sysroot.sh`、`read_uart.py` |
+| `hicar/m2-bluez.tar.gz` | BlueZ 5.66 二进制（bluetoothd、btmgmt、bluetoothctl、hcitool、hciconfig、sdptool、btmon）+ 配置，供 M2 临时运行 |
+| `hicar/scripts/m2-run.sh`、`m2-restore.sh` | M2 车机运行态验证（停 bt.service→hci0→BlueZ 5.66→恢复）与应急恢复 |
 | `hicar/hellocar-validation.json`、`hellocar-SHA256SUMS.txt`、`debian12-debs.txt` | 校验与依赖清单 |
 
 ## 相关仓库
