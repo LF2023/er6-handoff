@@ -321,3 +321,21 @@ Codex 对包 j（HelloCar `57a092d`/`c251047`）独立复审结论为“暂缓�
 - **watch（audiokeep 断开）**：`_as` 除要求 `hicar_audio_service ready` 晚于 `stopped` 外，还要求晚于最近一次 `hisight_closed`（避免旧的 audio ready 记录使 helper 在断开后继续保留）；更新 t18 fake 场景在 hisight_closed 前加入 audio_service ready 行验证。
 - **测试**（home-ai，fake/合成，非实车）：hellocar `--lib` 81/81；hicar-consumer `--lib` 18/18（更新 CID 过滤/pulse/aplay 单测）；backend harness PASS；live harness PASS；`test-consumer-mic.py` 23/23（新增不相关 source-output 跳过/仅不相关回退、pactl 权限与连接失败分类）；`test-consumer-audio.py` 5/5（aplay verbose marker→opened、存活无 marker→alive、AudioCtl off 释放子进程+stopped+on 重启、write_failed 反馈、busy 退避、permission）；`test-audiokeep.py` 8/8；`test-hellocar-session.py` 19/19（最终脚本重新全跑）；ARMv7 交叉编译 + qemu `spawn-selftest` rc=0（3 worker）、`hicar-consumer --help`、qemu `consumer_tests2.py` 8/8；`sh -n` 通过。
 - **Artifacts**：armv7 hellocar 1,355,012 B sha256 `97cdda41dada71969b06bcff9113e7e20f890185e453170ab6226a2aeaedc70c`；hicar-consumer 803,880 B sha256 `0ce112213760b0022a750f3b8c40732be89d3c9d469a30849e76e3d7865615c8`；新包 `hicar/er6-hellocar-m3-20261220k.tar.gz` 13,290,128 B，sha256 `73a1c4936c5bbcf4e585358566e81afe408cc0a5c012812717c3b4e2e0e3715a`；回滚包 `i`（首包 v15，sha `30e81e6a…`）与 `j`（Codex 暂缓版，sha `892d2023…`）保留在公开仓。**未实车验证；待再次交 Codex 独立复审。**
+
+## 2026-12-20 v15-r2l：Codex 再次复审（对包 k）问题修复（电脑侧；待再次独立复审/实车验证）
+
+Codex 对包 k（HelloCar `865ff57` / 公开 `9e45209`）再次复审结论仍为“暂缓实车”，确认上一轮 3 个阻塞项代码已改到，但发现新问题：
+- P1：aplay reader 线程直接调用阻塞 `send_fb()`，若反馈 socket 背压，`kill()` join 会死锁主媒体循环；
+- P1：`pulse_command` 在 `try_wait` 期间不读 stdout/stderr，pactl 大输出填满管道会误判 timeout；
+- P1：`is_aplay_opened_line` 只匹配 `Hardware Params`/`HW Params`，而常见 `aplay -v` 输出是 `Hardware PCM card ...` / `Its setup is:`，真实车机可能永远只报 alive；
+- P2：`alive()` 检测子进程退出时未立即 stop/join reader，孙进程持管道时线程残留到下次重启；stdout/stderr 各自 64 行，合计可达 128 行与文档不一致；
+- P2：CID 规则缺少真实车机 source-output 证据；last_peer 固定 tmp 无跨进程锁/rename 后 chmod 错误忽略未记录；watch 日志推断在缺失事件/轮转时边界未记录。
+
+本轮修复：
+- **audio reader 不死锁**：`handle_audio_line` 仅更新 `AudioWatch`，不再调用 `send_fb`/不阻塞反馈；`ProcSink::report_audio_status()` 在主媒体循环统一比较 stage/reason 并输出日志、发送 `audio-status` 反馈（`starting` 不输出；`opened`/`alive`/`error`/`stopped`/`exit` 变化才发）；reader 线程停止时先非阻塞 drain 已写入字节再退出（孙进程持管道遇 WouldBlock 立即退出）。`spawn_audio_pipe_reader` 新签名为 `(pipe, is_stderr, status, stop)`。
+- **aplay opened 标记**：`is_aplay_opened_line` 增加 `Its setup is` / `Hardware PCM card`（保留 `Hardware Params`/`HW Params`）；fake GOOD 改为输出 `Playing raw data...`、`Hardware PCM card...`、`Its setup is:`；单测覆盖四种 marker。README 同步。
+- **pulse_command 并发读取**：新增 `read_pipe_bounded`（stdout 512 KiB/stderr 64 KiB 截断但持续读到 EOF），两个线程并发 drain，`try_wait` 超时/退出后 kill+wait+join 线程，再分类 stderr；大输出不会误判 timeout。`test-consumer-mic.py` 新增 t24 large pactl 输出（约 240 KiB padding+合法 sources）在 <3.5 s 内正常 streaming。
+- **reader 生命周期**：`alive()` 检测到子进程退出（`try_wait` Some）后立即清理 child/stdin/pending，并调用 `stop_audio_readers()` 设置 stop+join；`kill()`/restart/stop/off/drop 统一 join；`audio_write_failed` 保留已分类错误（如 `device_busy`，不覆盖为 write_failed）；`serve` 的 Audio 分支先 `alive()` 检测退出再写，避免对已退出 aplay 写导致误报 write_failed。
+- **日志/doc**：README 明确每个流最多 64 行×300 字符（合计最多 128 行）；记录 last_peer 单 owner/固定 tmp、rename 后 chmod 不检查（temp 已 0600）边界；记录 watch 日志推断日志轮转/缺失事件边界与 stop/restore 兜底；记录 CID 规则依据 LinuxPlay 实测 natp VR `VR:MIC-35/36` 仍需车机确认字段。
+- **测试（home-ai，fake/合成，非实车）**：hellocar `--lib` 81/81；hicar-consumer `--lib` 18/18；backend harness PASS；live harness PASS；`test-consumer-mic.py` 24/24（新增 large pactl）；`test-consumer-audio.py` 5/5（更新 realistic aplay -v 输出、opened/alive/AudioCtl off 释放/write_failed/busy/permission）；`test-audiokeep.py` 8/8；`test-hellocar-session.py` 19/19（脚本未再变，沿用最终脚本全量结果）；ARMv7 重编 consumer（hellocar 未变）+ qemu `spawn-selftest` rc=0、`hicar-consumer --help`、qemu `consumer_tests2.py` 8/8；`sh -n` 通过。
+- **Artifacts**：hellocar 1,355,012 B sha256 `97cdda41dada71969b06bcff9113e7e20f890185e453170ab6226a2aeaedc70c`（未变）；hicar-consumer 817,464 B sha256 `1085279a51987d02005a798a6972358045571dea4a4934850d42b322cebd706b`；新包 `hicar/er6-hellocar-m3-20261220l.tar.gz` 13,294,718 B，sha256 `96a0bffc5e5b21a1b23f82a4ff01ae079c603335f0a25b91d479838494e44a4a`；回滚包 `i`（首包 v15）、`j`（暂缓）、`k`（暂缓）、v14 `h` 均保留。**未实车验证；待再次交 Codex 独立复审。**
