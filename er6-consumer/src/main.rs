@@ -28,6 +28,7 @@
 //! Files are created 0600 in a 0700 directory.
 
 use hicar_consumer::*;
+use std::collections::VecDeque;
 use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
@@ -36,7 +37,7 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStderr, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -147,10 +148,109 @@ fn parse_args() -> Result<Args, String> {
     Ok(a)
 }
 
-fn send_fb(fb: &Arc<Mutex<UnixStream>>, rec: &[u8]) {
-    if let Ok(mut s) = fb.lock() {
-        let _ = s.write_all(rec);
+const FB_MAX_RECORDS: usize = 256;
+const FB_MAX_BYTES: usize = 256 * 1024;
+
+/// Bounded, non-blocking consumer feedback path. Callers (media loop, touch/key
+/// threads, mic worker, audio status reporter) only enqueue; a dedicated writer
+/// thread sends with MSG_DONTWAIT and retries partial writes on POLLOUT. A
+/// stalled receiver therefore never blocks the media loop; oldest records are
+/// dropped when the bounded queue is full (real-time media semantics).
+struct Feedback {
+    queue: Mutex<VecDeque<Vec<u8>>>,
+    cv: Condvar,
+    stop: AtomicBool,
+    writer: Mutex<Option<thread::JoinHandle<()>>>,
+}
+
+impl Feedback {
+    fn new(stream: UnixStream) -> Arc<Self> {
+        let fb = Arc::new(Self {
+            queue: Mutex::new(VecDeque::new()),
+            cv: Condvar::new(),
+            stop: AtomicBool::new(false),
+            writer: Mutex::new(None),
+        });
+        let fb_w = fb.clone();
+        let handle = thread::spawn(move || {
+            let fd = stream.as_raw_fd();
+            let mut current: Option<(Vec<u8>, usize)> = None;
+            loop {
+                if fb_w.stop.load(Ordering::Relaxed) {
+                    break;
+                }
+                if current.is_none() {
+                    let Ok(mut q) = fb_w.queue.lock() else { break };
+                    while q.is_empty() && !fb_w.stop.load(Ordering::Relaxed) {
+                        let Ok(next) = fb_w.cv.wait(q) else { return };
+                        q = next;
+                    }
+                    if fb_w.stop.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    current = q.pop_front().map(|v| (v, 0));
+                }
+                let Some((data, offset)) = current.as_mut() else { continue };
+                let n = unsafe {
+                    libc::send(
+                        fd,
+                        data.as_ptr().add(*offset) as *const libc::c_void,
+                        data.len() - *offset,
+                        libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL,
+                    )
+                };
+                if n > 0 {
+                    *offset += n as usize;
+                    if *offset >= data.len() {
+                        current = None;
+                    }
+                    continue;
+                }
+                if n < 0 {
+                    let e = std::io::Error::last_os_error();
+                    if e.kind() == std::io::ErrorKind::WouldBlock || e.kind() == std::io::ErrorKind::Interrupted {
+                        let mut pfd = libc::pollfd { fd, events: libc::POLLOUT, revents: 0 };
+                        let _ = unsafe { libc::poll(&mut pfd, 1, 100) };
+                        continue;
+                    }
+                }
+                // Peer closed or unrecoverable write error: stop this writer.
+                break;
+            }
+            let _ = stream;
+        });
+        if let Ok(mut w) = fb.writer.lock() {
+            *w = Some(handle);
+        }
+        fb
     }
+    fn send(&self, rec: &[u8]) {
+        let Ok(mut q) = self.queue.lock() else { return };
+        let mut bytes: usize = q.iter().map(|v| v.len()).sum();
+        while !q.is_empty() && (q.len() >= FB_MAX_RECORDS || bytes + rec.len() > FB_MAX_BYTES) {
+            if let Some(old) = q.pop_front() {
+                bytes = bytes.saturating_sub(old.len());
+            }
+        }
+        if q.is_empty() && bytes + rec.len() > FB_MAX_BYTES {
+            return;
+        }
+        q.push_back(rec.to_vec());
+        self.cv.notify_one();
+    }
+    fn close(&self) {
+        self.stop.store(true, Ordering::SeqCst);
+        self.cv.notify_all();
+        if let Ok(mut w) = self.writer.lock() {
+            if let Some(h) = w.take() {
+                let _ = h.join();
+            }
+        }
+    }
+}
+
+fn send_fb(fb: &Arc<Feedback>, rec: &[u8]) {
+    fb.send(rec);
 }
 
 // ---------------------------------------------------------------------------
@@ -198,10 +298,24 @@ fn pulse_server() -> String {
     std::env::var("PULSE_SERVER").unwrap_or_else(|_| "unix:/run/pulse/native".to_string())
 }
 
-fn read_pipe_bounded<R: Read + Send + 'static>(mut r: R, limit: usize) -> Vec<u8> {
+fn read_pipe_bounded<R: Read + AsRawFd + Send + 'static>(mut r: R, limit: usize, stop: Arc<AtomicBool>) -> Vec<u8> {
+    let _pipe = &r;
+    let fd = r.as_raw_fd();
+    set_nonblocking_fd(fd);
     let mut out = Vec::new();
     let mut buf = [0u8; 4096];
     loop {
+        let stopping = stop.load(Ordering::SeqCst);
+        if !stopping {
+            let mut pfd = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
+            let pr = unsafe { libc::poll(&mut pfd, 1, 50) };
+            if pr < 0 && std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
+                break;
+            }
+            if pr <= 0 {
+                continue;
+            }
+        }
         match r.read(&mut buf) {
             Ok(0) => break,
             Ok(n) => {
@@ -209,8 +323,17 @@ fn read_pipe_bounded<R: Read + Send + 'static>(mut r: R, limit: usize) -> Vec<u8
                 if room > 0 {
                     out.extend_from_slice(&buf[..n.min(room)]);
                 }
+                if stopping {
+                    // Drain already-buffered bytes non-blockingly, then leave.
+                    continue;
+                }
             }
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                if stopping {
+                    break;
+                }
+            }
             Err(_) => break,
         }
     }
@@ -228,8 +351,11 @@ fn pulse_command(cmd: &str, args: &[&str], timeout: Duration) -> Result<Vec<u8>,
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     let mut child = c.spawn().map_err(|_| "command_unavailable".to_string())?;
-    let out_h = child.stdout.take().map(|o| thread::spawn(move || read_pipe_bounded(o, 512 * 1024)));
-    let err_h = child.stderr.take().map(|e| thread::spawn(move || read_pipe_bounded(e, 64 * 1024)));
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_o = stop.clone();
+    let stop_e = stop.clone();
+    let out_h = child.stdout.take().map(|o| thread::spawn(move || read_pipe_bounded(o, 512 * 1024, stop_o)));
+    let err_h = child.stderr.take().map(|e| thread::spawn(move || read_pipe_bounded(e, 64 * 1024, stop_e)));
     let start = Instant::now();
     let outcome: Result<std::process::ExitStatus, &'static str> = loop {
         match child.try_wait() {
@@ -249,6 +375,7 @@ fn pulse_command(cmd: &str, args: &[&str], timeout: Duration) -> Result<Vec<u8>,
             }
         }
     };
+    stop.store(true, Ordering::SeqCst);
     let out = out_h.and_then(|h| h.join().ok()).unwrap_or_default();
     let err = err_h.and_then(|h| h.join().ok()).unwrap_or_default();
     match outcome {
@@ -429,7 +556,7 @@ impl MicStream {
     fn new() -> Self {
         Self { blocks: 0, bytes: 0, valid_blocks: 0, started: false, next_log: 500, last_valid: Instant::now() }
     }
-    fn feed(&mut self, dsp: &mut MicDsp, data: &[u8], fb: &Arc<Mutex<UnixStream>>, generation: u64, started_at: Instant) {
+    fn feed(&mut self, dsp: &mut MicDsp, data: &[u8], fb: &Arc<Feedback>, generation: u64, started_at: Instant) {
         dsp.process(data, |frame| {
             let valid = frame.iter().any(|&b| b != 0);
             if !self.started {
@@ -466,7 +593,7 @@ impl MicStream {
 
 fn run_mic_session(
     generation: u64,
-    fb: &Arc<Mutex<UnixStream>>,
+    fb: &Arc<Feedback>,
     stop: &AtomicBool,
     child_slot: &Arc<Mutex<Option<Child>>>,
     cfg: &MicConfig,
@@ -674,7 +801,7 @@ fn run_mic_session(
 
 fn mic_capture_worker(
     generation: u64,
-    fb: Arc<Mutex<UnixStream>>,
+    fb: Arc<Feedback>,
     stop: Arc<AtomicBool>,
     child_slot: Arc<Mutex<Option<Child>>>,
     cfg: MicConfig,
@@ -734,7 +861,7 @@ struct MicCapture {
 }
 
 impl MicCapture {
-    fn start(generation: u64, fb: Arc<Mutex<UnixStream>>) -> Self {
+    fn start(generation: u64, fb: Arc<Feedback>) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
         let child = Arc::new(Mutex::new(None));
         let (stop_w, child_w, fb_w) = (stop.clone(), child.clone(), fb);
@@ -922,7 +1049,7 @@ struct ProcSink {
     name: &'static str,
     cmd: String,
     envs: Vec<(String, String)>,
-    fb: Arc<Mutex<UnixStream>>,
+    fb: Arc<Feedback>,
     child: Option<Child>,
     stdin: Option<ChildStdin>,
     pending: Vec<u8>,
@@ -1044,7 +1171,7 @@ fn spawn_audio_pipe_reader<R: Read + AsRawFd + Send + 'static>(
 }
 
 impl ProcSink {
-    fn new(name: &'static str, cmd: &str, envs: &[(String, String)], fb: Arc<Mutex<UnixStream>>) -> Option<Self> {
+    fn new(name: &'static str, cmd: &str, envs: &[(String, String)], fb: Arc<Feedback>) -> Option<Self> {
         if cmd.trim().is_empty() {
             println!("[consumer] {name} sink disabled");
             return None;
@@ -1350,7 +1477,7 @@ impl Drop for ProcSink {
     }
 }
 
-fn spawn_touch(dev: String, area: TouchArea, fb: Arc<Mutex<UnixStream>>, stop: Arc<AtomicBool>, enabled: Arc<AtomicBool>) {
+fn spawn_touch(dev: String, area: TouchArea, fb: Arc<Feedback>, stop: Arc<AtomicBool>, enabled: Arc<AtomicBool>) {
     thread::spawn(move || {
         let mut f = match File::open(&dev) {
             Ok(f) => f,
@@ -1396,7 +1523,7 @@ fn spawn_touch(dev: String, area: TouchArea, fb: Arc<Mutex<UnixStream>>, stop: A
     });
 }
 
-fn spawn_key(dev: String, fb: Arc<Mutex<UnixStream>>, stop: Arc<AtomicBool>, enabled: Arc<AtomicBool>) {
+fn spawn_key(dev: String, fb: Arc<Feedback>, stop: Arc<AtomicBool>, enabled: Arc<AtomicBool>) {
     thread::spawn(move || {
         let mut f = match File::open(&dev) {
             Ok(f) => f,
@@ -1439,7 +1566,7 @@ fn serve(args: &Args, stream: UnixStream, recorder: &mut Option<Recorder>) {
     println!("[consumer] receiver connected");
     println!("[consumer] stage receiver_connected");
     let fb = match stream.try_clone() {
-        Ok(s) => Arc::new(Mutex::new(s)),
+        Ok(s) => Feedback::new(s),
         Err(e) => {
             eprintln!("[consumer] cannot clone socket: {e}");
             return;
@@ -1733,6 +1860,7 @@ fn serve(args: &Args, stream: UnixStream, recorder: &mut Option<Recorder>) {
     send_fb(&fb, &display_feedback("stopped"));
     drop(video);
     drop(audio);
+    fb.close();
     println!("[consumer] stage session=end video={n_video} audio={n_audio}");
 }
 

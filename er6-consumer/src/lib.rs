@@ -818,7 +818,7 @@ pub fn find_source_output_cid(text: &str) -> Option<String> {
 /// "HW Params ...". None of these appear on an open failure.
 pub fn is_aplay_opened_line(line: &str) -> bool {
     let l = line.to_ascii_lowercase();
-    l.contains("its setup is") || l.contains("hardware pcm") || l.contains("hardware params") || l.contains("hw params")
+    l.contains("its setup is") || l.contains("hardware pcm card") || l.contains("hardware params") || l.contains("hw params")
 }
 
 /// Classify PulseAudio client errors from stderr.
@@ -922,7 +922,9 @@ mod diagnostic_tests {
         assert!(is_aplay_opened_line("Hardware Params: Format: S16_LE"));
         assert!(is_aplay_opened_line("HW Params of link 0 - S16_LE"));
         assert!(is_aplay_opened_line("Hardware PCM card 0 'rockchip' device 0 subdevice 0"));
+        assert!(is_aplay_opened_line("Plug PCM: Hardware PCM card 0 'rockchip' device 0 subdevice 0"));
         assert!(is_aplay_opened_line("Its setup is:"));
+        assert!(!is_aplay_opened_line("unable to open hardware PCM"));
         assert!(!is_aplay_opened_line("Playing raw data 'stdin' : Signed 16 bit"));
         assert_eq!(classify_pulse_error("Connection failure: Connection refused"), "pulse_unavailable");
         assert_eq!(classify_pulse_error("Permission denied"), "permission_denied");
