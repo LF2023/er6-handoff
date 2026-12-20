@@ -150,6 +150,7 @@ fn parse_args() -> Result<Args, String> {
 
 const FB_MAX_RECORDS: usize = 256;
 const FB_MAX_BYTES: usize = 256 * 1024;
+const FB_CLOSE_GRACE_MS: u64 = 300;
 
 /// Bounded, non-blocking consumer feedback path. Callers (media loop, touch/key
 /// threads, mic worker, audio status reporter) only enqueue; a dedicated writer
@@ -160,6 +161,7 @@ struct Feedback {
     queue: Mutex<VecDeque<Vec<u8>>>,
     cv: Condvar,
     stop: AtomicBool,
+    inflight: AtomicBool,
     writer: Mutex<Option<thread::JoinHandle<()>>>,
 }
 
@@ -169,6 +171,7 @@ impl Feedback {
             queue: Mutex::new(VecDeque::new()),
             cv: Condvar::new(),
             stop: AtomicBool::new(false),
+            inflight: AtomicBool::new(false),
             writer: Mutex::new(None),
         });
         let fb_w = fb.clone();
@@ -189,6 +192,9 @@ impl Feedback {
                         break;
                     }
                     current = q.pop_front().map(|v| (v, 0));
+                    if current.is_some() {
+                        fb_w.inflight.store(true, Ordering::SeqCst);
+                    }
                 }
                 let Some((data, offset)) = current.as_mut() else { continue };
                 let n = unsafe {
@@ -203,6 +209,7 @@ impl Feedback {
                     *offset += n as usize;
                     if *offset >= data.len() {
                         current = None;
+                        fb_w.inflight.store(false, Ordering::SeqCst);
                     }
                     continue;
                 }
@@ -239,6 +246,17 @@ impl Feedback {
         self.cv.notify_one();
     }
     fn close(&self) {
+        // Graceful bounded flush: let final stopped/touch/display records leave
+        // if the peer is draining, but never block the session end for longer
+        // than FB_CLOSE_GRACE_MS under backpressure.
+        let deadline = Instant::now() + Duration::from_millis(FB_CLOSE_GRACE_MS);
+        while Instant::now() < deadline {
+            let empty = self.queue.lock().map(|q| q.is_empty()).unwrap_or(true);
+            if empty && !self.inflight.load(Ordering::SeqCst) {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
         self.stop.store(true, Ordering::SeqCst);
         self.cv.notify_all();
         if let Ok(mut w) = self.writer.lock() {
@@ -304,8 +322,15 @@ fn read_pipe_bounded<R: Read + AsRawFd + Send + 'static>(mut r: R, limit: usize,
     set_nonblocking_fd(fd);
     let mut out = Vec::new();
     let mut buf = [0u8; 4096];
+    let mut stop_at: Option<Instant> = None;
     loop {
         let stopping = stop.load(Ordering::SeqCst);
+        if stopping {
+            let at = *stop_at.get_or_insert_with(Instant::now);
+            if at.elapsed() >= Duration::from_millis(200) {
+                break;
+            }
+        }
         if !stopping {
             let mut pfd = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
             let pr = unsafe { libc::poll(&mut pfd, 1, 50) };
