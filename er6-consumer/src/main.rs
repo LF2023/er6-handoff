@@ -150,7 +150,7 @@ fn parse_args() -> Result<Args, String> {
 
 const FB_MAX_RECORDS: usize = 256;
 const FB_MAX_BYTES: usize = 256 * 1024;
-const FB_CLOSE_GRACE_MS: u64 = 300;
+const FB_CLOSE_GRACE_MS: u64 = 250;
 
 /// Bounded, non-blocking consumer feedback path. Callers (media loop, touch/key
 /// threads, mic worker, audio status reporter) only enqueue; a dedicated writer
@@ -162,6 +162,7 @@ struct Feedback {
     cv: Condvar,
     stop: AtomicBool,
     inflight: AtomicBool,
+    writer_dead: AtomicBool,
     writer: Mutex<Option<thread::JoinHandle<()>>>,
 }
 
@@ -172,6 +173,7 @@ impl Feedback {
             cv: Condvar::new(),
             stop: AtomicBool::new(false),
             inflight: AtomicBool::new(false),
+            writer_dead: AtomicBool::new(false),
             writer: Mutex::new(None),
         });
         let fb_w = fb.clone();
@@ -217,11 +219,13 @@ impl Feedback {
                     let e = std::io::Error::last_os_error();
                     if e.kind() == std::io::ErrorKind::WouldBlock || e.kind() == std::io::ErrorKind::Interrupted {
                         let mut pfd = libc::pollfd { fd, events: libc::POLLOUT, revents: 0 };
-                        let _ = unsafe { libc::poll(&mut pfd, 1, 100) };
+                        let _ = unsafe { libc::poll(&mut pfd, 1, 50) };
                         continue;
                     }
                 }
                 // Peer closed or unrecoverable write error: stop this writer.
+                fb_w.inflight.store(false, Ordering::SeqCst);
+                fb_w.writer_dead.store(true, Ordering::SeqCst);
                 break;
             }
             let _ = stream;
@@ -252,7 +256,7 @@ impl Feedback {
         let deadline = Instant::now() + Duration::from_millis(FB_CLOSE_GRACE_MS);
         while Instant::now() < deadline {
             let empty = self.queue.lock().map(|q| q.is_empty()).unwrap_or(true);
-            if empty && !self.inflight.load(Ordering::SeqCst) {
+            if self.writer_dead.load(Ordering::SeqCst) || (empty && !self.inflight.load(Ordering::SeqCst)) {
                 break;
             }
             thread::sleep(Duration::from_millis(10));
@@ -1502,7 +1506,7 @@ impl Drop for ProcSink {
     }
 }
 
-fn spawn_touch(dev: String, area: TouchArea, fb: Arc<Feedback>, stop: Arc<AtomicBool>, enabled: Arc<AtomicBool>) {
+fn spawn_touch(dev: String, area: TouchArea, fb: Arc<Feedback>, stop: Arc<AtomicBool>, enabled: Arc<AtomicBool>) -> thread::JoinHandle<()> {
     thread::spawn(move || {
         let mut f = match File::open(&dev) {
             Ok(f) => f,
@@ -1545,10 +1549,10 @@ fn spawn_touch(dev: String, area: TouchArea, fb: Arc<Feedback>, stop: Arc<Atomic
             }
         }
         println!("[consumer] touch device closed");
-    });
+    })
 }
 
-fn spawn_key(dev: String, fb: Arc<Feedback>, stop: Arc<AtomicBool>, enabled: Arc<AtomicBool>) {
+fn spawn_key(dev: String, fb: Arc<Feedback>, stop: Arc<AtomicBool>, enabled: Arc<AtomicBool>) -> thread::JoinHandle<()> {
     thread::spawn(move || {
         let mut f = match File::open(&dev) {
             Ok(f) => f,
@@ -1583,7 +1587,7 @@ fn spawn_key(dev: String, fb: Arc<Feedback>, stop: Arc<AtomicBool>, enabled: Arc
             }
         }
         println!("[consumer] key device closed");
-    });
+    })
 }
 
 /// Serve one HelloCar receiver connection until EOF/error or shutdown.
@@ -1607,9 +1611,11 @@ fn serve(args: &Args, stream: UnixStream, recorder: &mut Option<Recorder>) {
     let key_stop = Arc::new(AtomicBool::new(false));
     let mut mic: Option<MicCapture> = None;
     let input_enabled = Arc::new(AtomicBool::new(true));
+    let mut touch_thread: Option<thread::JoinHandle<()>> = None;
+    let mut key_thread: Option<thread::JoinHandle<()>> = None;
     if !args.no_input {
-        spawn_touch(args.touch_dev.clone(), args.touch_area, fb.clone(), touch_stop.clone(), input_enabled.clone());
-        spawn_key(args.key_dev.clone(), fb.clone(), key_stop.clone(), input_enabled.clone());
+        touch_thread = Some(spawn_touch(args.touch_dev.clone(), args.touch_area, fb.clone(), touch_stop.clone(), input_enabled.clone()));
+        key_thread = Some(spawn_key(args.key_dev.clone(), fb.clone(), key_stop.clone(), input_enabled.clone()));
     }
 
     let mut buf: Vec<u8> = Vec::new();
@@ -1883,6 +1889,12 @@ fn serve(args: &Args, stream: UnixStream, recorder: &mut Option<Recorder>) {
     input_enabled.store(false, Ordering::Relaxed);
     send_fb(&fb, &touch_feedback(0.0, 0.0, false));
     send_fb(&fb, &display_feedback("stopped"));
+    if let Some(h) = touch_thread.take() {
+        let _ = h.join();
+    }
+    if let Some(h) = key_thread.take() {
+        let _ = h.join();
+    }
     drop(video);
     drop(audio);
     fb.close();
