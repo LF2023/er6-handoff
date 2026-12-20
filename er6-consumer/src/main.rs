@@ -34,7 +34,7 @@ use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::io::AsRawFd;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::process::{Child, ChildStdin, ChildStderr, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -158,20 +158,55 @@ fn send_fb(fb: &Arc<Mutex<UnixStream>>, rec: &[u8]) {
 // ---------------------------------------------------------------------------
 
 const DEFAULT_MIC_CID: &str = "VR:MIC-35";
+const MIC_FORMAT: &str = "s16le";
+const MIC_RATE: u32 = 48000;
+const MIC_CHANNELS: u32 = 4;
+const MIC_STDERR_MAX_LINES: usize = 8;
+const MIC_STDERR_MAX_LINE: usize = 160;
+
+struct MicConfig {
+    device: String,
+    channel: usize,
+    gain: f32,
+    parecord: String,
+    rediscover_ms: u64,
+    no_data_ms: u64,
+    stall_ms: u64,
+    max_retries: u32,
+    retry_base_ms: u64,
+}
+
+impl MicConfig {
+    fn from_env() -> Self {
+        let env_u64 = |k: &str, d: u64| std::env::var(k).ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(d);
+        let no_data_ms = env_u64("HELLOCAR_MIC_NO_DATA_MS", 2000).clamp(100, 60000);
+        Self {
+            device: std::env::var("HELLOCAR_MIC_DEVICE").unwrap_or_else(|_| "alsa_input.multicapture".to_string()),
+            channel: std::env::var("HELLOCAR_MIC_CH").ok().and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(0) & 3,
+            gain: std::env::var("HELLOCAR_MIC_GAIN").ok().and_then(|v| v.trim().parse::<f32>().ok()).unwrap_or(0.0).clamp(0.0, 64.0),
+            parecord: std::env::var("HELLOCAR_MIC_PARECORD").ok().filter(|v| !v.trim().is_empty()).unwrap_or_else(|| "parecord".to_string()),
+            rediscover_ms: env_u64("HELLOCAR_MIC_REDISCOVER_MS", 300).min(5000),
+            no_data_ms,
+            stall_ms: env_u64("HELLOCAR_MIC_STALL_MS", no_data_ms).clamp(100, 60000),
+            max_retries: env_u64("HELLOCAR_MIC_MAX_RETRIES", 5).min(20) as u32,
+            retry_base_ms: env_u64("HELLOCAR_MIC_RETRY_MS", 500).clamp(10, 5000),
+        }
+    }
+}
 
 fn pulse_server() -> String {
     std::env::var("PULSE_SERVER").unwrap_or_else(|_| "unix:/run/pulse/native".to_string())
 }
 
-/// Run a short command with a timeout; returns (success, stdout).
-fn pulse_command(cmd: &str, args: &[&str], timeout: Duration) -> Option<(bool, Vec<u8>)> {
+/// Run a short PulseAudio client command with a timeout. Only stdout is kept.
+fn pulse_command(cmd: &str, args: &[&str], timeout: Duration) -> Result<Vec<u8>, String> {
     let mut c = Command::new(cmd);
     c.args(args)
         .env("PULSE_SERVER", pulse_server())
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
-    let mut child = c.spawn().ok()?;
+    let mut child = c.spawn().map_err(|_| "command_unavailable".to_string())?;
     let start = Instant::now();
     loop {
         match child.try_wait() {
@@ -180,53 +215,56 @@ fn pulse_command(cmd: &str, args: &[&str], timeout: Duration) -> Option<(bool, V
                 if let Some(mut o) = child.stdout.take() {
                     let _ = o.read_to_end(&mut out);
                 }
-                return Some((status.success(), out));
+                if status.success() {
+                    return Ok(out);
+                }
+                return Err("command_failed".to_string());
             }
             Ok(None) => {
                 if start.elapsed() >= timeout {
                     let _ = child.kill();
                     let _ = child.wait();
-                    return None;
+                    return Err("command_timeout".to_string());
                 }
                 thread::sleep(Duration::from_millis(50));
             }
             Err(_) => {
                 let _ = child.kill();
                 let _ = child.wait();
-                return None;
+                return Err("command_failed".to_string());
             }
         }
     }
 }
 
-/// ER6 audio_mgr only passes real capture data when the PulseAudio source-output
-/// carries a registered in-use connection_id. Discover it from an unmuted
-/// source-output, falling back to the measured default (same rule as LinuxPlay).
-fn discover_mic_cid() -> String {
+fn discover_mic_cid_now() -> Option<String> {
+    let out = pulse_command("pactl", &["list", "source-outputs"], Duration::from_secs(5)).ok()?;
+    let text = String::from_utf8_lossy(&out);
+    find_source_output_cid(&text)
+}
+
+fn resolve_initial_cid(generation: u64) -> (String, &'static str) {
     if let Ok(v) = std::env::var("HELLOCAR_MIC_CID") {
         let v = v.trim();
         if !v.is_empty() {
-            return v.to_string();
+            return (v.to_string(), "env");
         }
     }
-    if let Some((true, out)) = pulse_command("pactl", &["list", "source-outputs"], Duration::from_secs(5)) {
-        let text = String::from_utf8_lossy(&out);
-        for block in text.split("Source Output #") {
-            if !block.contains("Mute: no") {
-                continue;
-            }
-            if let Some(idx) = block.find("connection_id = \"") {
-                let rest = &block[idx + "connection_id = \"".len()..];
-                if let Some(end) = rest.find('"') {
-                    let cid = &rest[..end];
-                    if !cid.is_empty() {
-                        return cid.to_string();
-                    }
-                }
-            }
+    match discover_mic_cid_now() {
+        Some(cid) => (cid, "auto"),
+        None => {
+            println!("[consumer] mic cid source=fallback generation={generation} cid={DEFAULT_MIC_CID} (no unmuted source-output)");
+            (DEFAULT_MIC_CID.to_string(), "fallback")
         }
     }
-    DEFAULT_MIC_CID.to_string()
+}
+
+fn check_pulse_source(device: &str) -> Result<PulseSource, String> {
+    let out = pulse_command("pactl", &["list", "sources"], Duration::from_secs(5)).map_err(|e| {
+        if e == "command_failed" || e == "command_timeout" { "pulse_unavailable".to_string() } else { "pulse_unavailable".to_string() }
+    })?;
+    let text = String::from_utf8_lossy(&out);
+    find_pulse_source(&text, device).ok_or_else(|| "source_missing".to_string())
 }
 
 fn sleep_interruptible(stop: &AtomicBool, dur: Duration) {
@@ -239,11 +277,161 @@ fn sleep_interruptible(stop: &AtomicBool, dur: Duration) {
     }
 }
 
+#[derive(Default)]
+struct StderrSummary {
+    lines: Vec<String>,
+    total: u64,
+}
+
+struct StderrGuard {
+    stop: Arc<AtomicBool>,
+    handle: Option<thread::JoinHandle<()>>,
+}
+
+fn stderr_push(summary: &Arc<Mutex<StderrSummary>>, raw: &str) {
+    let t = raw.trim();
+    if t.is_empty() {
+        return;
+    }
+    let s: String = t.chars().take(MIC_STDERR_MAX_LINE).collect();
+    let Ok(mut g) = summary.lock() else { return };
+    g.total = g.total.saturating_add(1);
+    if g.lines.len() < MIC_STDERR_MAX_LINES {
+        println!("[consumer] mic parecord: {s}");
+        g.lines.push(s);
+    }
+}
+
+impl StderrGuard {
+    fn spawn(stderr: ChildStderr, summary: Arc<Mutex<StderrSummary>>) -> Self {
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_t = stop.clone();
+        let sum = summary.clone();
+        let handle = thread::spawn(move || {
+            let fd = stderr.as_raw_fd();
+            set_nonblocking_fd(fd);
+            let mut buf = [0u8; 512];
+            let mut line = String::new();
+            loop {
+                if stop_t.load(Ordering::SeqCst) {
+                    break;
+                }
+                let mut pfd = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
+                let r = unsafe { libc::poll(&mut pfd, 1, 100) };
+                if r < 0 {
+                    if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    break;
+                }
+                if r == 0 {
+                    continue;
+                }
+                let n = unsafe { libc::read(fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
+                if n == 0 {
+                    break;
+                }
+                if n < 0 {
+                    let e = std::io::Error::last_os_error();
+                    if e.kind() == std::io::ErrorKind::WouldBlock || e.kind() == std::io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    break;
+                }
+                for &b in &buf[..n as usize] {
+                    if b == b'\n' {
+                        stderr_push(&sum, &line);
+                        line.clear();
+                    } else if line.len() < MIC_STDERR_MAX_LINE * 4 {
+                        line.push(b as char);
+                    }
+                }
+            }
+            if !line.is_empty() {
+                stderr_push(&sum, &line);
+            }
+        });
+        let _ = summary;
+        Self { stop, handle: Some(handle) }
+    }
+    fn finish(mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+fn classify_parecord_stderr(summary: &StderrSummary) -> Option<&'static str> {
+    let text = summary.lines.join("\n").to_ascii_lowercase();
+    if text.contains("permission denied") || text.contains("access denied") {
+        Some("permission_denied")
+    } else if text.contains("no such entity") || text.contains("no such device") || text.contains("no such file") || text.contains("not found") {
+        Some("source_missing")
+    } else {
+        None
+    }
+}
+
 struct MicSessionEnd {
     reason: String,
     blocks: u64,
     bytes: u64,
     status: Option<String>,
+    refreshed_cid: Option<String>,
+    failed: bool,
+}
+
+fn mic_fail(reason: &str, status: Option<String>) -> MicSessionEnd {
+    MicSessionEnd { reason: reason.to_string(), blocks: 0, bytes: 0, status, refreshed_cid: None, failed: true }
+}
+
+struct MicStream {
+    blocks: u64,
+    bytes: u64,
+    valid_blocks: u64,
+    started: bool,
+    next_log: u64,
+    last_valid: Instant,
+}
+
+impl MicStream {
+    fn new() -> Self {
+        Self { blocks: 0, bytes: 0, valid_blocks: 0, started: false, next_log: 500, last_valid: Instant::now() }
+    }
+    fn feed(&mut self, dsp: &mut MicDsp, data: &[u8], fb: &Arc<Mutex<UnixStream>>, generation: u64, started_at: Instant) {
+        dsp.process(data, |frame| {
+            let valid = frame.iter().any(|&b| b != 0);
+            if !self.started {
+                if !valid {
+                    return;
+                }
+                self.started = true;
+                println!("[consumer] stage mic=streaming generation={generation} source=valid_pcm");
+                send_fb(fb, &mic_status_feedback("streaming", generation, "", 0, false));
+            }
+            if valid {
+                self.valid_blocks += 1;
+                self.last_valid = Instant::now();
+            }
+            let pts_us = started_at.elapsed().as_micros().min(u64::MAX as u128) as u64;
+            match microphone_record(generation, frame, pts_us) {
+                Ok(rec) => {
+                    send_fb(fb, &rec);
+                    self.blocks += 1;
+                    self.bytes += frame.len() as u64;
+                }
+                Err(e) => println!("[consumer] mic record error: {e}"),
+            }
+            if self.started && self.blocks >= self.next_log {
+                println!(
+                    "[consumer] stage mic=streaming generation={generation} blocks={} bytes={} valid_blocks={}",
+                    self.blocks, self.bytes, self.valid_blocks
+                );
+                self.next_log = self.blocks + 500;
+            }
+        });
+    }
 }
 
 fn run_mic_session(
@@ -251,24 +439,37 @@ fn run_mic_session(
     fb: &Arc<Mutex<UnixStream>>,
     stop: &AtomicBool,
     child_slot: &Arc<Mutex<Option<Child>>>,
+    cfg: &MicConfig,
+    cid: &str,
+    cid_source: &str,
+    allow_refresh: bool,
 ) -> MicSessionEnd {
-    let cid = discover_mic_cid();
-    let channel = std::env::var("HELLOCAR_MIC_CH")
-        .ok()
-        .and_then(|v| v.trim().parse::<usize>().ok())
-        .unwrap_or(0)
-        & 3;
-    let gain = std::env::var("HELLOCAR_MIC_GAIN")
-        .ok()
-        .and_then(|v| v.trim().parse::<f32>().ok())
-        .unwrap_or(0.0)
-        .clamp(0.0, 64.0);
-    let device = std::env::var("HELLOCAR_MIC_DEVICE").unwrap_or_else(|_| "alsa_input.multicapture".to_string());
-    let mut c = Command::new("parecord");
-    c.arg(format!("--device={device}"))
-        .arg("--format=s16le")
-        .arg("--rate=48000")
-        .arg("--channels=4")
+    let source = match check_pulse_source(&cfg.device) {
+        Ok(s) => s,
+        Err(reason) => {
+            println!(
+                "[consumer] mic source check failed generation={generation} device={} reason={reason}",
+                cfg.device
+            );
+            return mic_fail(&reason, None);
+        }
+    };
+    println!(
+        "[consumer] mic source generation={generation} name={} format={} rate={} channels={} spec={}",
+        source.name, source.sample_format, source.rate, source.channels, source.sample_spec
+    );
+    if source.sample_format != MIC_FORMAT || source.channels != MIC_CHANNELS || source.rate != MIC_RATE {
+        println!(
+            "[consumer] mic source format mismatch generation={generation} device={} got={} need={MIC_FORMAT} {MIC_CHANNELS}ch {MIC_RATE}Hz",
+            cfg.device, source.sample_spec
+        );
+        return mic_fail("format_mismatch", Some(source.sample_spec));
+    }
+    let mut c = Command::new(&cfg.parecord);
+    c.arg(format!("--device={}", cfg.device))
+        .arg(format!("--format={MIC_FORMAT}"))
+        .arg(format!("--rate={MIC_RATE}"))
+        .arg(format!("--channels={MIC_CHANNELS}"))
         .arg("--raw")
         .env("PULSE_SERVER", pulse_server())
         .env("PULSE_PROP", format!("connection_id={cid} application.name=hellocar-mic"))
@@ -278,97 +479,167 @@ fn run_mic_session(
     let mut child = match c.spawn() {
         Ok(ch) => ch,
         Err(e) => {
-            return MicSessionEnd { reason: format!("spawn_failed: {e}"), blocks: 0, bytes: 0, status: None };
+            println!(
+                "[consumer] mic spawn failed generation={generation} command={} reason=spawn_failed error={e}",
+                cfg.parecord
+            );
+            return mic_fail("spawn_failed", None);
         }
     };
     let pid = child.id();
     let Some(stdout) = child.stdout.take() else {
         let _ = child.kill();
         let _ = child.wait();
-        return MicSessionEnd { reason: "no_stdout_pipe".into(), blocks: 0, bytes: 0, status: None };
+        return mic_fail("spawn_failed", None);
     };
-    if let Some(se) = child.stderr.take() {
-        thread::spawn(move || {
-            let mut n = 0;
-            for line in BufReader::new(se).lines().map_while(Result::ok) {
-                let t = line.trim();
-                if !t.is_empty() && n < 6 {
-                    n += 1;
-                    let s: String = t.chars().take(200).collect();
-                    println!("[consumer] mic parecord: {s}");
-                }
-            }
-        });
-    }
+    let stderr_summary = Arc::new(Mutex::new(StderrSummary::default()));
+    let stderr_guard = child.stderr.take().map(|se| StderrGuard::spawn(se, stderr_summary.clone()));
     if stop.load(Ordering::SeqCst) {
         let _ = child.kill();
         let _ = child.wait();
-        return MicSessionEnd { reason: "stopped".into(), blocks: 0, bytes: 0, status: None };
+        if let Some(g) = stderr_guard {
+            g.finish();
+        }
+        return MicSessionEnd { reason: "stopped".into(), blocks: 0, bytes: 0, status: None, refreshed_cid: None, failed: false };
     }
     if let Ok(mut g) = child_slot.lock() {
         *g = Some(child);
     }
     println!(
-        "[consumer] mic capture started generation={generation} pid={pid} cid={cid} device={device} channel={channel} gain={gain}"
+        "[consumer] mic capture started generation={generation} pid={pid} cid_source={cid_source} cid={cid} device={} format={MIC_FORMAT} rate={MIC_RATE} channels={MIC_CHANNELS} channel={} gain={} source_name={} source_spec={}",
+        cfg.device, cfg.channel, cfg.gain, source.name, source.sample_spec
     );
-
-    let mut reader = BufReader::new(stdout);
+    set_nonblocking_fd(stdout.as_raw_fd());
+    let fd = stdout.as_raw_fd();
+    let mut dsp = MicDsp::new(cfg.channel, cfg.gain);
+    let mut stream = MicStream::new();
     let mut chunk = [0u8; 8192];
-    let mut dsp = MicDsp::new(channel, gain);
-    let mut blocks = 0u64;
-    let mut bytes = 0u64;
-    let mut next_log = 500u64;
-    let mut reason = "eof".to_string();
-    let started = Instant::now();
-    let mut first_logged = false;
-    loop {
+    let started_at = Instant::now();
+    let mut last_data = Instant::now();
+    let mut raw_bytes: u64 = 0;
+    let refresh_at = started_at + Duration::from_millis(cfg.rediscover_ms);
+    let mut refresh_done = !allow_refresh || cid_source != "fallback";
+    let mut exit_status: Option<std::process::ExitStatus> = None;
+    let mut exit_at: Option<Instant> = None;
+    let mut reason = String::from("eof");
+    let mut refreshed: Option<String> = None;
+    let mut done = false;
+    while !done {
         if stop.load(Ordering::SeqCst) {
             reason = "stopped".into();
             break;
         }
-        match reader.read(&mut chunk) {
-            Ok(0) => break,
-            Ok(n) => {
-                dsp.process(&chunk[..n], |frame| {
-                    if stop.load(Ordering::SeqCst) {
-                        return;
+        if exit_status.is_none() {
+            if let Ok(mut g) = child_slot.lock() {
+                if let Some(ch) = g.as_mut() {
+                    if let Ok(Some(st)) = ch.try_wait() {
+                        exit_status = Some(st);
+                        exit_at = Some(Instant::now());
                     }
-                    let pts_us = started.elapsed().as_micros().min(u64::MAX as u128) as u64;
-                    match microphone_record(generation, frame, pts_us) {
-                        Ok(rec) => {
-                            send_fb(fb, &rec);
-                            blocks += 1;
-                            bytes += frame.len() as u64;
-                        }
-                        Err(e) => println!("[consumer] mic record error: {e}"),
-                    }
-                });
-                if blocks > 0 && !first_logged {
-                    first_logged = true;
-                    println!("[consumer] stage mic=streaming generation={generation} blocks={blocks} bytes={bytes}");
-                }
-                if blocks >= next_log {
-                    println!("[consumer] stage mic=streaming generation={generation} blocks={blocks} bytes={bytes}");
-                    next_log = blocks + 500;
                 }
             }
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(e) => {
+        }
+        let wait_ms = if !refresh_done {
+            refresh_at.saturating_duration_since(Instant::now()).as_millis().min(100) as i32
+        } else {
+            100
+        };
+        let mut pfd = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
+        let r = unsafe { libc::poll(&mut pfd, 1, wait_ms.max(0)) };
+        if r < 0 && std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
+            reason = "read_error".into();
+            break;
+        }
+        if r > 0 {
+            loop {
+                let n = unsafe { libc::read(fd, chunk.as_mut_ptr() as *mut libc::c_void, chunk.len()) };
+                if n > 0 {
+                    last_data = Instant::now();
+                    raw_bytes = raw_bytes.saturating_add(n as u64);
+                    stream.feed(&mut dsp, &chunk[..n as usize], fb, generation, started_at);
+                    continue;
+                }
+                if n == 0 {
+                    reason = if exit_status.is_some() { "exited".into() } else { "eof".into() };
+                    done = true;
+                    break;
+                }
+                let e = std::io::Error::last_os_error();
+                if e.kind() == std::io::ErrorKind::WouldBlock || e.kind() == std::io::ErrorKind::Interrupted {
+                    break;
+                }
                 reason = format!("read_error: {e}");
+                done = true;
+                break;
+            }
+        }
+        if done {
+            break;
+        }
+        if !refresh_done && Instant::now() >= refresh_at {
+            refresh_done = true;
+            match discover_mic_cid_now() {
+                Some(new_cid) if new_cid != cid => {
+                    println!("[consumer] mic cid source=post_start generation={generation} cid={new_cid} (replaces fallback)");
+                    refreshed = Some(new_cid);
+                    reason = "cid_refresh".into();
+                    break;
+                }
+                Some(new_cid) => println!("[consumer] mic cid source=post_start generation={generation} cid={new_cid} confirmed"),
+                None => println!("[consumer] mic cid source=post_start generation={generation} none (keeping fallback)"),
+            }
+        }
+        let now = Instant::now();
+        if !stream.started {
+            if now.duration_since(started_at) >= Duration::from_millis(cfg.no_data_ms) {
+                reason = if raw_bytes == 0 { "no_output".into() } else { "no_valid_pcm".into() };
+                break;
+            }
+        } else if now.duration_since(last_data) >= Duration::from_millis(cfg.stall_ms)
+            || now.duration_since(stream.last_valid) >= Duration::from_millis(cfg.stall_ms)
+        {
+            reason = "stalled".into();
+            break;
+        }
+        if let Some(at) = exit_at {
+            if now.duration_since(at) >= Duration::from_millis(150) {
+                reason = if exit_status.is_some_and(|s| s.success()) { "exited".into() } else { "exited_error".into() };
                 break;
             }
         }
     }
-    let mut status = None;
+    let mut final_status = exit_status;
+    let mut status = exit_status.map(|s| s.to_string());
     if let Ok(mut g) = child_slot.lock() {
         if let Some(mut ch) = g.take() {
             let _ = ch.kill();
             if let Ok(s) = ch.wait() {
-                status = Some(s.to_string());
+                final_status = Some(s);
+                if status.is_none() {
+                    status = Some(s.to_string());
+                }
             }
         }
     }
-    MicSessionEnd { reason, blocks, bytes, status }
+    if let Some(g) = stderr_guard {
+        g.finish();
+    }
+    let summary = stderr_summary.lock().map(|g| StderrSummary { lines: g.lines.clone(), total: g.total }).unwrap_or_default();
+    let mut failed = reason != "stopped" && refreshed.is_none();
+    if failed && (reason == "exited" || reason == "exited_error" || reason == "eof") {
+        if reason == "eof" {
+            reason = if final_status.is_some_and(|s| s.success()) { "exited".into() } else { "exited_error".into() };
+        }
+        if let Some(code) = classify_parecord_stderr(&summary) {
+            reason = code.to_string();
+        } else if reason == "exited_error" {
+            reason = "parecord_failed".into();
+        }
+    }
+    if reason == "stopped" {
+        failed = false;
+    }
+    MicSessionEnd { reason, blocks: stream.blocks, bytes: stream.bytes, status, refreshed_cid: refreshed, failed }
 }
 
 fn mic_capture_worker(
@@ -376,32 +647,51 @@ fn mic_capture_worker(
     fb: Arc<Mutex<UnixStream>>,
     stop: Arc<AtomicBool>,
     child_slot: Arc<Mutex<Option<Child>>>,
+    cfg: MicConfig,
 ) {
     let mut failures = 0u32;
+    let mut current_cid: Option<(String, &'static str)> = None;
+    let max_attempts = cfg.max_retries + 1;
     loop {
         if stop.load(Ordering::SeqCst) {
             break;
         }
-        let end = run_mic_session(generation, &fb, &stop, &child_slot);
+        let (cid, cid_source, allow_refresh) = match current_cid.take() {
+            Some((c, s)) => (c, s, false),
+            None => {
+                let (c, s) = resolve_initial_cid(generation);
+                (c, s, true)
+            }
+        };
+        let end = run_mic_session(generation, &fb, &stop, &child_slot, &cfg, &cid, cid_source, allow_refresh);
         if stop.load(Ordering::SeqCst) {
             break;
         }
-        let delay_ms = if end.blocks > 0 {
+        if let Some(new_cid) = end.refreshed_cid {
+            current_cid = Some((new_cid, "post_start"));
+            continue;
+        }
+        if end.blocks > 0 {
             failures = 0;
-            500
-        } else {
-            let d = (500u64 << failures.min(3)).min(5000);
-            failures = failures.saturating_add(1);
-            d
-        };
+        }
+        if !end.failed {
+            break;
+        }
+        failures = failures.saturating_add(1);
+        let will_retry = failures < max_attempts;
+        let reason = sanitize_reason(&end.reason);
         println!(
-            "[consumer] mic capture ended generation={generation} reason={} blocks={} bytes={} status={} retry_in_ms={delay_ms}",
-            end.reason,
-            end.blocks,
-            end.bytes,
-            end.status.as_deref().unwrap_or("none")
+            "[consumer] stage mic=failed generation={generation} reason={reason} attempts={failures}/{max_attempts} will_retry={will_retry} bytes={} blocks={} status={}",
+            end.bytes, end.blocks, end.status.as_deref().unwrap_or("none")
         );
-        sleep_interruptible(&stop, Duration::from_millis(delay_ms));
+        send_fb(&fb, &mic_status_feedback("failed", generation, &reason, failures, will_retry));
+        if !will_retry {
+            println!("[consumer] mic capture giving up generation={generation} reason={reason} attempts={failures}");
+            break;
+        }
+        let exp = failures.saturating_sub(1).min(3);
+        let delay = cfg.retry_base_ms.saturating_mul(1u64 << exp).min(8000);
+        sleep_interruptible(&stop, Duration::from_millis(delay));
     }
     println!("[consumer] mic worker exit generation={generation}");
 }
@@ -418,8 +708,12 @@ impl MicCapture {
         let stop = Arc::new(AtomicBool::new(false));
         let child = Arc::new(Mutex::new(None));
         let (stop_w, child_w, fb_w) = (stop.clone(), child.clone(), fb);
-        let join = thread::spawn(move || mic_capture_worker(generation, fb_w, stop_w, child_w));
+        let cfg = MicConfig::from_env();
+        let join = thread::spawn(move || mic_capture_worker(generation, fb_w, stop_w, child_w, cfg));
         Self { generation, stop, child, join: Some(join) }
+    }
+    fn finished(&self) -> bool {
+        self.join.as_ref().is_some_and(|j| j.is_finished())
     }
     fn stop(mut self) {
         self.stop.store(true, Ordering::SeqCst);
@@ -582,7 +876,15 @@ enum SinkWrite {
 /// One child pipeline with a stdin pipe (gst-launch / aplay reading from stdin).
 /// stdin is non-blocking and buffered so a stalled child can never block the
 /// media loop. For the video sink, stdout is parsed for GStreamer's own bus
-/// messages (`-m`): state-changed / error / eos lines.
+/// messages (`-m`): state-changed / error / eos lines. For the audio sink,
+/// stderr is parsed for ALSA open errors (e.g. device busy) and the pipeline is
+/// reported as `opened` only after it stayed alive past startup.
+#[derive(Default)]
+struct AudioWatch {
+    stage: String,
+    reason: String,
+}
+
 struct ProcSink {
     name: &'static str,
     cmd: String,
@@ -591,6 +893,11 @@ struct ProcSink {
     child: Option<Child>,
     stdin: Option<ChildStdin>,
     pending: Vec<u8>,
+    audio_status: Option<Arc<Mutex<AudioWatch>>>,
+    started_at: Option<Instant>,
+    next_restart: Instant,
+    restart_failures: u32,
+    exit_at: Option<Instant>,
 }
 
 impl ProcSink {
@@ -599,18 +906,41 @@ impl ProcSink {
             println!("[consumer] {name} sink disabled");
             return None;
         }
-        let mut s = ProcSink { name, cmd: cmd.to_string(), envs: envs.to_vec(), fb, child: None, stdin: None, pending: Vec::new() };
+        let audio_status = (name == "audio").then(|| Arc::new(Mutex::new(AudioWatch::default())));
+        let mut s = ProcSink {
+            name,
+            cmd: cmd.to_string(),
+            envs: envs.to_vec(),
+            fb,
+            child: None,
+            stdin: None,
+            pending: Vec::new(),
+            audio_status,
+            started_at: None,
+            next_restart: Instant::now(),
+            restart_failures: 0,
+            exit_at: None,
+        };
         s.restart();
         Some(s)
     }
     fn spawn_once(&mut self) {
         self.kill();
+        self.exit_at = None;
+        self.started_at = Some(Instant::now());
+        self.next_restart = Instant::now();
+        if let Some(st) = &self.audio_status {
+            if let Ok(mut g) = st.lock() {
+                g.stage = "starting".into();
+                g.reason.clear();
+            }
+        }
         let mut c = Command::new("sh");
         c.arg("-c")
             .arg(&self.cmd)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::inherit());
+            .stderr(if self.name == "audio" { Stdio::piped() } else { Stdio::inherit() });
         for (k, v) in &self.envs {
             if std::env::var_os(k).is_none() {
                 c.env(k, v);
@@ -622,6 +952,38 @@ impl ProcSink {
                 self.stdin = ch.stdin.take();
                 if let Some(s) = self.stdin.as_ref() {
                     set_nonblocking_fd(s.as_raw_fd());
+                }
+                if self.name == "audio" {
+                    if let Some(err) = ch.stderr.take() {
+                        let status = self.audio_status.clone();
+                        let fb = self.fb.clone();
+                        thread::spawn(move || {
+                            for line in BufReader::new(err).lines().map_while(Result::ok) {
+                                let l = line.trim();
+                                if l.is_empty() {
+                                    continue;
+                                }
+                                let l: String = l.chars().take(300).collect();
+                                println!("[consumer] [audio] {l}");
+                                if let Some(reason) = classify_aplay_line(&l) {
+                                    if let Some(st) = status.as_ref() {
+                                        let mut emit = false;
+                                        if let Ok(mut g) = st.lock() {
+                                            if g.stage != "error" || g.reason != reason {
+                                                g.stage = "error".into();
+                                                g.reason = reason.into();
+                                                emit = true;
+                                            }
+                                        }
+                                        if emit {
+                                            println!("[consumer] stage audio=error reason={reason}");
+                                            send_fb(&fb, &audio_status_feedback("error", reason));
+                                        }
+                                    }
+                                }
+                            }
+                        });
+                    }
                 }
                 if let Some(out) = ch.stdout.take() {
                     let name = self.name;
@@ -667,7 +1029,21 @@ impl ProcSink {
                 self.child = Some(ch);
                 println!("[consumer] started {} pid={pid} : {}", self.name, self.cmd);
             }
-            Err(e) => eprintln!("[consumer] spawn {} failed: {e}", self.name),
+            Err(e) => {
+                eprintln!("[consumer] spawn {} failed: {e}", self.name);
+                if self.name == "audio" {
+                    if let Some(st) = &self.audio_status {
+                        if let Ok(mut g) = st.lock() {
+                            g.stage = "error".into();
+                            g.reason = "spawn_failed".into();
+                        }
+                    }
+                    println!("[consumer] stage audio=error reason=spawn_failed");
+                    send_fb(&self.fb, &audio_status_feedback("error", "spawn_failed"));
+                    self.started_at = None;
+                    self.schedule_audio_restart(Instant::now());
+                }
+            }
         }
     }
     fn restart(&mut self) {
@@ -684,6 +1060,20 @@ impl ProcSink {
     fn stop(&mut self) {
         self.kill();
     }
+    fn schedule_audio_restart(&mut self, now: Instant) {
+        if self.name != "audio" {
+            return;
+        }
+        let delay = Duration::from_millis((500u64 << self.restart_failures.min(3)).min(4000));
+        self.restart_failures = self.restart_failures.saturating_add(1);
+        self.next_restart = now + delay;
+    }
+    fn audio_write_failed(&mut self) {
+        println!("[consumer] stage audio=pipeline_write_failed_restart");
+        self.kill();
+        self.exit_at = Some(Instant::now());
+        self.schedule_audio_restart(Instant::now());
+    }
     fn alive(&mut self) -> bool {
         let Some(ch) = self.child.as_mut() else { return false };
         match ch.try_wait() {
@@ -692,10 +1082,70 @@ impl ProcSink {
                 self.child = None;
                 self.stdin = None;
                 self.pending.clear();
+                if self.name == "audio" {
+                    self.exit_at = Some(Instant::now());
+                    self.schedule_audio_restart(Instant::now());
+                }
                 false
             }
             Ok(None) => true,
             Err(_) => true,
+        }
+    }
+    /// Periodic audio health check: report `audio=opened` after the pipeline
+    /// survived startup, and report an exit whose stderr produced no classified
+    /// error once stderr had time to drain.
+    fn tick(&mut self, now: Instant) {
+        if self.name != "audio" {
+            return;
+        }
+        let _ = self.alive();
+        if self.child.is_some() && self.started_at.is_some_and(|t| now.duration_since(t) >= Duration::from_millis(250)) {
+            let mut opened = false;
+            if let Some(st) = &self.audio_status {
+                if let Ok(mut g) = st.lock() {
+                    if g.stage == "starting" {
+                        g.stage = "opened".into();
+                        g.reason.clear();
+                        opened = true;
+                    }
+                }
+            }
+            if opened {
+                let pid = self.child.as_ref().map(|c| c.id()).unwrap_or(0);
+                self.restart_failures = 0;
+                println!("[consumer] stage audio=opened pid={pid}");
+                send_fb(&self.fb, &audio_status_feedback("opened", ""));
+            }
+        }
+        if let Some(at) = self.exit_at {
+            if now.duration_since(at) >= Duration::from_millis(120) {
+                self.exit_at = None;
+                let (stage, reason) = if let Some(st) = &self.audio_status {
+                    match st.lock() {
+                        Ok(g) => {
+                            if g.stage == "error" {
+                                (String::from("error"), g.reason.clone())
+                            } else {
+                                (String::from("exit"), String::from("exited"))
+                            }
+                        }
+                        Err(_) => (String::from("exit"), String::from("exited")),
+                    }
+                } else {
+                    (String::from("exit"), String::from("exited"))
+                };
+                if stage != "error" {
+                    println!("[consumer] stage audio={stage} reason={reason}");
+                    send_fb(&self.fb, &audio_status_feedback(&stage, &reason));
+                    if let Some(st) = &self.audio_status {
+                        if let Ok(mut g) = st.lock() {
+                            g.stage = stage;
+                            g.reason = reason;
+                        }
+                    }
+                }
+            }
         }
     }
     /// Non-blocking write of `data` into the child's stdin. Bytes that do not
@@ -888,6 +1338,9 @@ fn serve(args: &Args, stream: UnixStream, recorder: &mut Option<Recorder>) {
                 }
             }
         }
+        if let Some(p) = audio.as_mut() {
+            p.tick(Instant::now());
+        }
         let mut pfd = libc::pollfd { fd: stream.as_raw_fd(), events: libc::POLLIN, revents: 0 };
         let r = unsafe { libc::poll(&mut pfd, 1, 100) };
         if r <= 0 {
@@ -970,13 +1423,12 @@ fn serve(args: &Args, stream: UnixStream, recorder: &mut Option<Recorder>) {
                     }
                     if audio_on {
                         if let Some(p) = audio.as_mut() {
-                            if !p.alive() {
-                                println!("[consumer] stage audio=pipeline_exited_restart");
-                                p.restart();
-                            }
-                            if p.write(&data) == SinkWrite::Failed {
-                                println!("[consumer] stage audio=pipeline_write_failed_restart");
-                                p.restart();
+                            if p.child.is_none() {
+                                if Instant::now() >= p.next_restart {
+                                    p.restart();
+                                }
+                            } else if p.write(&data) == SinkWrite::Failed {
+                                p.audio_write_failed();
                             }
                         }
                     }
@@ -1006,7 +1458,9 @@ fn serve(args: &Args, stream: UnixStream, recorder: &mut Option<Recorder>) {
                             p.stop();
                         }
                         if let Some(m) = mic.take() {
+                            let g = m.generation;
                             m.stop();
+                            send_fb(&fb, &mic_status_feedback("stopped", g, "", 0, false));
                         }
                         send_fb(&fb, &touch_feedback(0.0, 0.0, false));
                         send_fb(&fb, &display_feedback("stopped"));
@@ -1044,9 +1498,11 @@ fn serve(args: &Args, stream: UnixStream, recorder: &mut Option<Recorder>) {
                     println!("[consumer] mic ctl {}", String::from_utf8_lossy(&d));
                     match parse_mic_ctl(&d) {
                         Some(c) if c.generation > 0 && c.active && c.sample_rate == 16000 && c.channels == 1 => {
-                            if mic.as_ref().map(|m| m.generation) != Some(c.generation) {
+                            if mic.as_ref().map(|m| m.generation) != Some(c.generation) || mic.as_ref().is_some_and(|m| m.finished()) {
                                 if let Some(m) = mic.take() {
+                                    let g = m.generation;
                                     m.stop();
+                                    send_fb(&fb, &mic_status_feedback("stopped", g, "", 0, false));
                                 }
                                 println!("[consumer] mic capture start generation={}", c.generation);
                                 mic = Some(MicCapture::start(c.generation, fb.clone()));
@@ -1057,6 +1513,7 @@ fn serve(args: &Args, stream: UnixStream, recorder: &mut Option<Recorder>) {
                                 if m.generation == c.generation {
                                     println!("[consumer] mic capture stop generation={}", c.generation);
                                     m.stop();
+                                    send_fb(&fb, &mic_status_feedback("stopped", c.generation, "", 0, false));
                                 } else {
                                     mic = Some(m);
                                 }
@@ -1084,7 +1541,9 @@ fn serve(args: &Args, stream: UnixStream, recorder: &mut Option<Recorder>) {
                         p.stop();
                     }
                     if let Some(m) = mic.take() {
+                        let g = m.generation;
                         m.stop();
+                        send_fb(&fb, &mic_status_feedback("stopped", g, "", 0, false));
                     }
                     send_fb(&fb, &touch_feedback(0.0, 0.0, false));
                     send_fb(&fb, &display_feedback("stopped"));
@@ -1097,7 +1556,9 @@ fn serve(args: &Args, stream: UnixStream, recorder: &mut Option<Recorder>) {
     }
     // Release input and sinks for this session.
     if let Some(m) = mic.take() {
+        let g = m.generation;
         m.stop();
+        send_fb(&fb, &mic_status_feedback("stopped", g, "", 0, false));
     }
     touch_stop.store(true, Ordering::SeqCst);
     key_stop.store(true, Ordering::SeqCst);

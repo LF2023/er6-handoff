@@ -14,6 +14,7 @@ import socket
 import struct
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 
@@ -55,8 +56,12 @@ class Harness:
     address = '02:00:00:00:00:01'
     peer = '02:00:00:00:00:02'
 
-    def __init__(self, binary, base=None, pair_seconds=None, fail_ports=False, stall_prepare=False, managed_handoff=False, fail_auth=False, reconnect_peer=None):
+    def __init__(self, binary, base=None, pair_seconds=None, fail_ports=False, stall_prepare=False, managed_handoff=False, fail_auth=False, reconnect_peer=None, identity_dir=None):
         self.binary = str(Path(binary).resolve())
+        self._tmpdir = None if identity_dir is not None else tempfile.TemporaryDirectory(prefix="hellocar-backend-test-")
+        self.identity_dir = Path(identity_dir) if identity_dir is not None else Path(self._tmpdir.name)
+        self.identity_path = self.identity_dir / "identity.json"
+        self.last_peer_path = self.identity_dir / "last_peer"
         self.base = free_ports() if base is None else base
         self.pair_seconds = pair_seconds
         self.fail_ports = fail_ports
@@ -91,7 +96,7 @@ class Harness:
         self.command = [*json.loads(os.environ.get('HELLOCAR_RUST_RUNNER', '[]')), self.binary]
         args = [*self.command, 'run', '--test-mode',
                 '--test-listen-ip', '127.0.0.1',
-                '--test-base-port', str(self.base)]
+                '--test-base-port', str(self.base), '--identity', str(self.identity_path)]
         if managed_handoff:args.append('--managed-handoff')
         args.extend(('--peer', self.peer) if pair_seconds is None else
                     ('--pair', str(pair_seconds)))
@@ -322,6 +327,8 @@ class Harness:
             endpoint.close()
         for thread in self.threads:
             thread.join(.3)
+        if self._tmpdir is not None:
+            self._tmpdir.cleanup()
 
 
 def run(binary):
@@ -518,7 +525,71 @@ def run(binary):
         owner.close()
     owner.check()
     assert owner.process.returncode == 0
-    print('PASS: Rust backend private workers, auth EOF, duplicate control, media EOF, TIME_WAIT restart, numeric pairing window, partial-init cleanup, valid-message deadline and bounded cleanup')
+    # v15 review: last_peer is written only after successful HiChain authentication.
+    with tempfile.TemporaryDirectory(prefix='hellocar-last-peer-test-') as d:
+        ident_dir = Path(d)
+        last_peer = ident_dir / 'last_peer'
+        # Unauthenticated RFCOMM (business or control/Nearby) must not create the file.
+        h = Harness(binary, pair_seconds=120, identity_dir=ident_dir)
+        remote = None
+        try:
+            h.wait(lambda: bool(h.event('ready')))
+            remote, handed = socket.socketpair()
+            h.send_radio({'event': 'rfcomm', 'stream': 'business', 'device': '/mock/unauth',
+                          'address': h.peer}, handed.fileno())
+            handed.close()
+            time.sleep(.35)
+            assert not last_peer.exists(), 'unauthenticated RFCOMM created last_peer'
+            assert not h.event('last_peer_saved')
+            # Nearby/control rfcomm alone is also not authentication.
+            remote.close(); remote = None
+            h.wait(lambda: ('radio', 'release') in h.trace)
+            remote, handed = socket.socketpair()
+            h.send_radio({'event': 'rfcomm', 'stream': 'control', 'device': '/mock/unauth-nearby',
+                          'address': h.peer, 'initiator': False}, handed.fileno())
+            handed.close()
+            time.sleep(.25)
+            assert not last_peer.exists(), 'unauthenticated control RFCOMM created last_peer'
+        finally:
+            if remote: remote.close()
+            h.close()
+        h.check()
+        # Authentication failure must not modify an existing trusted last_peer.
+        last_peer.write_text('AA:BB:CC:DD:EE:FF\n')
+        os.chmod(last_peer, 0o600)
+        h = Harness(binary, pair_seconds=120, fail_auth=True, identity_dir=ident_dir)
+        remote = None
+        try:
+            h.wait(lambda: bool(h.event('ready')))
+            remote, handed = socket.socketpair()
+            h.send_radio({'event': 'rfcomm', 'stream': 'business', 'device': '/mock/bad-auth',
+                          'address': h.peer}, handed.fileno())
+            handed.close()
+            remote.sendall(b'{"synthetic":true}')
+            h.wait(lambda: bool(h.event('auth_parse_stopped')))
+            time.sleep(.15)
+            assert last_peer.read_text() == 'AA:BB:CC:DD:EE:FF\n', 'failed auth changed last_peer'
+            assert (last_peer.stat().st_mode & 0o777) == 0o600
+            assert not h.event('last_peer_saved')
+        finally:
+            if remote: remote.close()
+            h.close()
+        h.check()
+        # Successful authentication writes the accepted peer with mode 0600, no MAC in events.
+        last_peer.unlink()
+        h = Harness(binary, pair_seconds=120, identity_dir=ident_dir)
+        try:
+            h.authenticate()
+            h.wait(lambda: bool(h.event('last_peer_saved')))
+            assert last_peer.read_text() == h.peer.upper() + '\n'
+            assert (last_peer.stat().st_mode & 0o777) == 0o600
+            assert not (ident_dir / 'last_peer.tmp').exists()
+            events = json.dumps(h.events)
+            assert h.peer not in events and h.peer.replace(':', '_') not in events
+        finally:
+            h.close()
+        h.check()
+    print('PASS: Rust backend private workers, auth EOF, duplicate control, media EOF, TIME_WAIT restart, numeric pairing window, partial-init cleanup, valid-message deadline, bounded cleanup and authenticated last_peer')
 
 
 if __name__ == '__main__':

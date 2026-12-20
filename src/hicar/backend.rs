@@ -341,11 +341,11 @@ impl Radio{
 }
 impl Drop for Radio{fn drop(&mut self){self.close();}}
 #[derive(Clone,Copy,PartialEq)]enum Kind{Nearby,Business,Data,Control,Sight}
-struct Channel{fd:OwnedFd,kind:Kind,decoder:Decoder,json:strict::Stream,token:Option<u64>,device:Option<String>,radio_stream:Option<String>,
+struct Channel{fd:OwnedFd,kind:Kind,decoder:Decoder,json:strict::Stream,token:Option<u64>,device:Option<String>,radio_stream:Option<String>,peer_address:Option<String>,
     output:VecDeque<(Vec<u8>,usize)>,queued:usize,created:Instant,last_valid:Instant,last_heartbeat:Instant,epoch:u64,closing:bool,negotiated:bool}
 impl Channel{
     fn new(fd:OwnedFd,kind:Kind,epoch:u64)->Result<Self>{let flags=unsafe{libc::fcntl(fd.as_raw_fd(),libc::F_GETFL)};if flags<0||unsafe{libc::fcntl(fd.as_raw_fd(),libc::F_SETFL,flags|libc::O_NONBLOCK)}<0{return Err("cannot configure backend transport".into());}
-        Ok(Self{fd,kind,decoder:Decoder::new(if kind==Kind::Data{Format::Module}else{Format::Nearby}),json:strict::Stream::new(),token:None,device:None,radio_stream:None,output:VecDeque::new(),queued:0,created:Instant::now(),last_valid:Instant::now(),last_heartbeat:Instant::now()-Duration::from_secs(1),epoch,closing:false,negotiated:false})}
+        Ok(Self{fd,kind,decoder:Decoder::new(if kind==Kind::Data{Format::Module}else{Format::Nearby}),json:strict::Stream::new(),token:None,device:None,radio_stream:None,peer_address:None,output:VecDeque::new(),queued:0,created:Instant::now(),last_valid:Instant::now(),last_heartbeat:Instant::now()-Duration::from_secs(1),epoch,closing:false,negotiated:false})}
     fn enqueue(&mut self,data:Vec<u8>)->Result<()>{if data.is_empty(){return Ok(());}if self.output.len()>=64||self.queued+data.len()>QUEUE{return Err("backend transport backpressure".into());}self.queued+=data.len();self.output.push_back((data,0));Ok(())}
     fn flush(&mut self)->Result<()>{for _ in 0..16{let Some((data,offset))=self.output.front_mut()else{break;};let n=unsafe{libc::send(self.fd.as_raw_fd(),data[*offset..].as_ptr() as *const _,data.len()-*offset,libc::MSG_DONTWAIT|libc::MSG_NOSIGNAL)};
         if n<0{if std::io::Error::last_os_error().kind()==ErrorKind::WouldBlock{break;}return Err("backend transport write failed".into());}if n==0{return Err("backend transport write EOF".into());}*offset+=n as usize;self.queued-=n as usize;if *offset==data.len(){let (mut data,_)=self.output.pop_front().unwrap();wipe(&mut data);}else{break;}}Ok(())}
@@ -383,7 +383,7 @@ fn admit_peer(offered:Ipv4Addr,local:Ipv4Addr,bound:&mut bool,peer:&mut Ipv4Addr
 }
 struct Owner{config:Config,radio:Radio,worker:Rpc,media:Option<Rpc>,mock_media:Option<i32>,channels:Vec<Channel>,listeners:Vec<TcpListener>,
     offer:Value,address:String,own:String,local:Ipv4Addr,peer_ip:Ipv4Addr,base:u16,auth:Option<u64>,authenticated:bool,key:Vec<u8>,epoch:u64,
-    audio_services:AudioServices,return_projection:u64,video_set:bool,clock_set:bool,last_stats:Instant,last_poll:Instant,closing:bool,stage_bits:u64,offered_peer_ip:Ipv4Addr,peer_bound:bool,mock_media_expected:bool}
+    audio_services:AudioServices,return_projection:u64,video_set:bool,clock_set:bool,last_stats:Instant,last_poll:Instant,closing:bool,stage_bits:u64,offered_peer_ip:Ipv4Addr,peer_bound:bool,mock_media_expected:bool,mic_consumer_stage:String}
 impl Owner{
     fn start(config:Config)->Result<Self>{
         // Validate every inherited mock endpoint before opening any real worker.
@@ -416,7 +416,7 @@ impl Owner{
         event("ready",0);
         let preauth=config.test&&config.test_preauth;let mock_media_expected=config.test&&config.fds[2].is_some();
         Ok(Self{mock_media:config.fds[2],config,radio,worker,media:None,channels:vec![],listeners,offer,address,own,local,peer_ip,base,
-            auth:None,authenticated:preauth,key:if preauth{vec![3u8;16]}else{vec![]},epoch:0,audio_services:AudioServices::default(),return_projection:0,video_set:false,clock_set:false,last_stats:Instant::now(),last_poll:Instant::now(),closing:false,stage_bits:0,offered_peer_ip:peer_ip,peer_bound:false,mock_media_expected})
+            auth:None,authenticated:preauth,key:if preauth{vec![3u8;16]}else{vec![]},epoch:0,audio_services:AudioServices::default(),return_projection:0,video_set:false,clock_set:false,last_stats:Instant::now(),last_poll:Instant::now(),closing:false,stage_bits:0,offered_peer_ip:peer_ip,peer_bound:false,mock_media_expected,mic_consumer_stage:String::new()})
     }
     fn next_epoch(&mut self)->Result<()>{self.epoch=self.epoch.checked_add(1).ok_or("projection epoch exhausted")?;self.stage_bits=0;Ok(())}
     /// Emit a staged readiness event at most once per projection epoch.
@@ -436,11 +436,10 @@ impl Owner{
                 if !matches!(stream,"control"|"business")||self.config.peer.as_ref().is_some_and(|p|p!=&address)||self.config.excluded.contains(&address){return Err("unselected RFCOMM descriptor".into());}
                 let fd=packet.fd.ok_or("missing RFCOMM descriptor")?;
                 if self.channels.len()>=8||self.channels.iter().any(|c|c.radio_stream.as_deref()==Some(stream)){let _=self.radio.call(json!({"op":"release","stream":stream,"device":device}),Duration::from_secs(1));return Ok(());}
-                persist_last_peer(&self.config.identity,&address);
                 if self.config.peer.is_none(){self.config.peer=Some(address.clone());emit(json!({"event":"target_selected","address":address,"session_epoch":self.epoch}));}
                 let kind=if stream=="business"{Kind::Business}else{Kind::Nearby};
                 if kind==Kind::Business{self.stop_projection();self.auth_close();self.next_epoch()?;self.auth=Some(num(&self.worker.call(&json!({"op":"auth-open"}))?,"generation")?);}
-                let mut channel=Channel::new(fd,kind,self.epoch)?;channel.device=Some(device);channel.radio_stream=Some(stream.into());
+                let mut channel=Channel::new(fd,kind,self.epoch)?;channel.device=Some(device);channel.radio_stream=Some(stream.into());channel.peer_address=Some(address.clone());
                 if kind==Kind::Business{channel.token=self.auth;}else{let opened=self.worker.call(&json!({"op":"open","business":true,"initiator":v["initiator"]==true}))?;channel.token=Some(num(&opened,"channel")?);if let Some(initial)=opened["initial"].as_str(){channel.enqueue(Frame{kind:0,flags:0,options:vec![],payload:unhex(initial)?}.encode(Format::Nearby)?)?;}}
                 self.channels.push(channel);event("rfcomm_connected",self.epoch);
             },
@@ -500,7 +499,7 @@ impl Owner{
         if let Some(reply)=result["reply"].as_str(){c.enqueue(unhex(reply)?)?;}
         // op4 is a post-authentication notification: key_ready reflects the
         // existing HiChain session but no key is re-exported.
-        if result["metadata"]["key_ready"]==true&&result["metadata"]["operation"].as_u64()!=Some(4){let decoded=unhex(text(&result,"key")?)?;if !matches!(decoded.len(),16|32){return Err("invalid authenticated key size".into());}wipe(&mut self.key);self.key=decoded;self.authenticated=true;}
+        if result["metadata"]["key_ready"]==true&&result["metadata"]["operation"].as_u64()!=Some(4){let decoded=unhex(text(&result,"key")?)?;if !matches!(decoded.len(),16|32){return Err("invalid authenticated key size".into());}wipe(&mut self.key);self.key=decoded;self.authenticated=true;if let Some(address)=c.peer_address.clone(){persist_last_peer(&self.config.identity,&address);}}
         wipe_field(&mut result,"key");
     }Ok(())}
     fn receive_control(&mut self,c:&mut Channel,bytes:&[u8])->Result<()>{let result=self.worker.call(&json!({"op":"dmsdp-receive","session":c.token,"data":hex(bytes),"now_us":now_us(),"capture":false}))?;
@@ -562,6 +561,10 @@ impl Owner{
     fn stats(&mut self,force:bool)->Result<()>{if self.media.is_none()||!force&&self.last_poll.elapsed()<Duration::from_millis(250){return Ok(());}self.last_poll=Instant::now();
         let response=self.media_call(json!({"op":"status"}))?;let state=&response["state"];
         let video_this_epoch=state["epoch_video_frames"].as_u64().unwrap_or(0)>0;
+        let mic_stage=state["microphone_consumer_stage"].as_str().unwrap_or("");
+        if mic_stage=="failed"&&self.mic_consumer_stage!="failed"{emit(json!({"event":"mic_failed","session_epoch":self.epoch,"reason":state["microphone_consumer_reason"].as_str().unwrap_or(""),"attempts":state["microphone_consumer_attempts"].as_u64().unwrap_or(0)}));}
+        else if mic_stage=="streaming"&&self.mic_consumer_stage!="streaming"{emit(json!({"event":"mic_streaming","session_epoch":self.epoch}));}
+        if !mic_stage.is_empty(){self.mic_consumer_stage=mic_stage.to_string();}
         if video_this_epoch{self.emit_stage_once(2,"media_received","video_frames",self.epoch);}
         match state["consumer_display"].as_str(){Some("playing") if video_this_epoch=>self.emit_stage_once(4,"display_ready","pipeline_playing_after_video",self.epoch),Some("error")=>{if self.stage_bits&8==0{self.stage_bits|=8;emit(json!({"event":"stage","stage":"display_ready","ok":false,"reason":"pipeline_error","session_epoch":self.epoch}));}},None|Some("none")|Some("stopped")|Some("exit")|Some("prerolled")|Some("playing")=>{},_=>{}}
         if let Some(request)=state["return_projection"].as_u64(){if request!=self.return_projection{
@@ -578,7 +581,7 @@ impl Owner{
         for c in &mut self.channels{if c.kind==Kind::Sight&&!c.closing{if let Ok(v)=self.worker.call(&json!({"op":"hisight-teardown","session":c.token})){if let Some(w)=v["teardown"].as_str(){if let Ok(w)=unhex(w){let _=c.enqueue(w);}}let _=pending(c,&v);}let until=Instant::now()+Duration::from_millis(150);while !c.output.is_empty()&&Instant::now()<until{let _=c.flush();std::thread::sleep(Duration::from_millis(2));}let _=self.worker.call(&json!({"op":"hisight-close","session":c.token}));c.closing=true;}}
         for c in &mut self.channels{if c.kind==Kind::Control&&!c.closing{if let Ok(v)=self.worker.call(&json!({"op":"dmsdp-stop-audio","session":c.token})){let _=pending(c,&v);let _=c.flush();}let _=self.worker.call(&json!({"op":"dmsdp-close","session":c.token}));c.closing=true;}}
         if let Some(mut media)=self.media.take(){media.close();if !self.config.test{let _=self.radio.call(json!({"op":"projection","active":false}),Duration::from_secs(1));}emit(json!({"event":"bridge_stats","session_epoch":self.epoch,"active":false,"connected":false,"video_frames":0,"epoch_video_frames":0}));event("hisight_closed",self.epoch);}
-        self.video_set=false;self.clock_set=false;self.audio_services=AudioServices::default();self.closing=false;
+        self.video_set=false;self.clock_set=false;self.audio_services=AudioServices::default();self.closing=false;self.mic_consumer_stage.clear();
         self.peer_ip=self.offered_peer_ip;self.peer_bound=false;
     }
     fn run(&mut self)->Result<()>{let started=Instant::now();loop{
@@ -658,6 +661,11 @@ impl Drop for Owner{fn drop(&mut self){self.shutdown();}}
         assert!(!dir.join("last_peer.tmp").exists());
         persist_last_peer(&identity,"11:22:33:44:55:66");
         assert_eq!(std::fs::read_to_string(&path).unwrap(),"11:22:33:44:55:66\n");
+        // A failing temporary path must never damage the trusted file.
+        std::fs::create_dir(&dir.join("last_peer.tmp")).unwrap();
+        persist_last_peer(&identity,"22:33:44:55:66:77");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(),"11:22:33:44:55:66\n");
+        assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode()&0o777,0o600);
         let _=std::fs::remove_dir_all(&dir);
     }
     #[test]fn authentication_progress_exports_only_known_numeric_metadata(){

@@ -189,7 +189,7 @@ struct Engine{
     video:Option<TcpStream>,video_bytes:Vec<u8>,video_decoder:media::Video,video_open:bool,video_ended:bool,
     input:Option<TcpStream>,input_port:Option<u16>,input_queue:VecDeque<InputPacket>,contact:Option<(u16,u16)>,keys:BTreeSet<String>,input_next:Instant,input_start:Instant,input_dropped:u64,
     audio_ports:BTreeMap<String,u16>,audio:media::Audio,audio_ready:bool,audio_generation:u64,decoders:BTreeMap<u32,Decoder>,playout:AudioPlayout,parameters:[Option<Vec<u8>>;2],
-    clock:Option<Clock>,clock_offset:Option<i64>,clock_updated:Option<u64>,clock_rtt:Option<i64>,video_frames:u64,epoch_video_frames:u64,key_frames:u64,input_events:u64,return_projection:u64,audio_frames:u64,pcm_blocks:u64,invalid:u64,audio_resets:u64,consumer_display:String,
+    clock:Option<Clock>,clock_offset:Option<i64>,clock_updated:Option<u64>,clock_rtt:Option<i64>,video_frames:u64,epoch_video_frames:u64,key_frames:u64,input_events:u64,return_projection:u64,audio_frames:u64,pcm_blocks:u64,invalid:u64,audio_resets:u64,consumer_display:String,consumer_mic_stage:String,consumer_mic_reason:String,consumer_mic_attempts:u64,consumer_audio_stage:String,consumer_audio_reason:String,
 }
 impl Drop for Engine{fn drop(&mut self){self.stop_video();self.decoders.clear();self.link.session(false);let until=Instant::now()+Duration::from_millis(100);while !self.link.queue.is_empty()&&Instant::now()<until{let _=self.link.step();std::thread::sleep(Duration::from_millis(2));}wipe(&mut self.key);}}
 impl Engine{
@@ -202,9 +202,9 @@ impl Engine{
         let mut key=unhex(string(config,"key")?)?;if !matches!(key.len(),16|32){wipe(&mut key);return Err("invalid authenticated media key".into());}
         if let Some(Value::String(text))=config.get_mut("key"){unsafe{wipe(text.as_bytes_mut());}}
         if key.len()>16{wipe(&mut key[16..]);key.truncate(16);}
-        Ok(Self{uplink:None,mic_generation:0,mic_packets:0,mic_service:None,mic_port:None,mic_retry:None,mic_failures:0,mic_epoch_packets:0,mic_next_sequence:0,mic_next_capture_us:None,key,crypto,local,peer,audio_binary,udp,link:Link::new(source),video:None,video_bytes:vec![],video_decoder:media::Video::new(),video_open:false,video_ended:false,input:None,input_port:None,input_queue:VecDeque::new(),contact:None,keys:BTreeSet::new(),input_next:Instant::now(),input_start:Instant::now(),input_dropped:0,audio_ports:BTreeMap::new(),audio:media::Audio::new(),audio_ready:false,audio_generation:0,decoders:BTreeMap::new(),playout:AudioPlayout::default(),parameters:[None,None],clock:None,clock_offset:None,clock_updated:None,clock_rtt:None,video_frames:0,epoch_video_frames:0,key_frames:0,input_events:0,return_projection:0,audio_frames:0,pcm_blocks:0,invalid:0,audio_resets:0,consumer_display:"none".into()})
+        Ok(Self{uplink:None,mic_generation:0,mic_packets:0,mic_service:None,mic_port:None,mic_retry:None,mic_failures:0,mic_epoch_packets:0,mic_next_sequence:0,mic_next_capture_us:None,key,crypto,local,peer,audio_binary,udp,link:Link::new(source),video:None,video_bytes:vec![],video_decoder:media::Video::new(),video_open:false,video_ended:false,input:None,input_port:None,input_queue:VecDeque::new(),contact:None,keys:BTreeSet::new(),input_next:Instant::now(),input_start:Instant::now(),input_dropped:0,audio_ports:BTreeMap::new(),audio:media::Audio::new(),audio_ready:false,audio_generation:0,decoders:BTreeMap::new(),playout:AudioPlayout::default(),parameters:[None,None],clock:None,clock_offset:None,clock_updated:None,clock_rtt:None,video_frames:0,epoch_video_frames:0,key_frames:0,input_events:0,return_projection:0,audio_frames:0,pcm_blocks:0,invalid:0,audio_resets:0,consumer_display:"none".into(),consumer_mic_stage:String::new(),consumer_mic_reason:String::new(),consumer_mic_attempts:0,consumer_audio_stage:String::new(),consumer_audio_reason:String::new()})
     }
-    fn state(&self)->Value{json!({"active":self.link.active&&self.link.socket.is_some()&&self.link.established,"connected":self.link.socket.is_some(),"waiting_key":self.link.wait_key,"video_open":self.video_open,"video_ended":self.video_ended,"input_connected":self.input.is_some(),"input_port":self.input_port,"input_dropped":self.input_dropped,"video_frames":self.video_frames,"epoch_video_frames":self.epoch_video_frames,"key_frames":self.key_frames,"audio_frames":self.audio_frames,"pcm_blocks":self.pcm_blocks,"input_events":self.input_events,"return_projection":self.return_projection,"audio_generation":self.audio_generation,"audio_ready":self.audio_ready,"audio_packets":self.audio.packets,"audio_lost":self.audio.lost,"audio_duplicates":self.audio.duplicates,"rejected":self.invalid,"audio_resets":self.audio_resets,"audio_underruns":self.playout.underruns,"mix_late":self.playout.late,"pcm_queued_blocks":self.decoders.values().map(|d|d.pcm.len()/PCM).sum::<usize>(),"pending":self.link.queue.len(),"pending_bytes":self.link.size,"sent":self.link.sent,"dropped":self.link.dropped,"reconnects":self.link.reconnects,"clock_offset_us":self.clock_offset,"clock_updated_us":self.clock_updated,"clock_rtt_us":self.clock_rtt,"microphone_active":self.uplink.is_some(),"microphone_retry_pending":self.mic_retry.is_some(),"microphone_retry_failures":self.mic_failures,"microphone_packets":self.mic_packets,"audio_streams":self.decoders.len(),"call_active":self.link.audio_role==3&&(self.audio_ready||self.mic_service.as_deref()==Some("modemMic")),"consumer_display":self.consumer_display})}
+    fn state(&self)->Value{json!({"active":self.link.active&&self.link.socket.is_some()&&self.link.established,"connected":self.link.socket.is_some(),"waiting_key":self.link.wait_key,"video_open":self.video_open,"video_ended":self.video_ended,"input_connected":self.input.is_some(),"input_port":self.input_port,"input_dropped":self.input_dropped,"video_frames":self.video_frames,"epoch_video_frames":self.epoch_video_frames,"key_frames":self.key_frames,"audio_frames":self.audio_frames,"pcm_blocks":self.pcm_blocks,"input_events":self.input_events,"return_projection":self.return_projection,"audio_generation":self.audio_generation,"audio_ready":self.audio_ready,"audio_packets":self.audio.packets,"audio_lost":self.audio.lost,"audio_duplicates":self.audio.duplicates,"rejected":self.invalid,"audio_resets":self.audio_resets,"audio_underruns":self.playout.underruns,"mix_late":self.playout.late,"pcm_queued_blocks":self.decoders.values().map(|d|d.pcm.len()/PCM).sum::<usize>(),"pending":self.link.queue.len(),"pending_bytes":self.link.size,"sent":self.link.sent,"dropped":self.link.dropped,"reconnects":self.link.reconnects,"clock_offset_us":self.clock_offset,"clock_updated_us":self.clock_updated,"clock_rtt_us":self.clock_rtt,"microphone_active":self.uplink.is_some(),"microphone_retry_pending":self.mic_retry.is_some(),"microphone_retry_failures":self.mic_failures,"microphone_packets":self.mic_packets,"audio_streams":self.decoders.len(),"call_active":self.link.audio_role==3&&(self.audio_ready||self.mic_service.as_deref()==Some("modemMic")),"consumer_display":self.consumer_display,"microphone_consumer_stage":self.consumer_mic_stage,"microphone_consumer_reason":self.consumer_mic_reason,"microphone_consumer_attempts":self.consumer_mic_attempts,"consumer_audio_stage":self.consumer_audio_stage,"consumer_audio_reason":self.consumer_audio_reason})}
     fn stop_audio(&mut self){self.audio_ready=false;self.decoders.clear();self.playout.reset();self.link.audio(false);}
     fn reset_decoder(&mut self,id:u32){self.decoders.remove(&id);self.audio_resets+=1;if self.decoders.is_empty()&&self.link.audio_role!=3{self.link.audio(false);}}
     fn stop_microphone(&mut self){self.mic_service=None;self.mic_port=None;self.mic_retry=None;self.mic_failures=0;self.mic_next_sequence=0;self.mic_next_capture_us=None;if self.uplink.take().is_some(){self.link.microphone(self.mic_generation,false);}self.link.mic_pcm.clear();}
@@ -229,7 +229,7 @@ impl Engine{
             if self.mic_service.is_some(){if self.restart_microphone().is_err(){self.microphone_fault();}else{println!("{}",json!({"event":"microphone_recovered"}));}}
         }
     }
-    fn stop_video(&mut self){self.consumer_display="none".into();self.stop_microphone();self.release_inputs();self.flush_input();self.video=None;self.video_bytes.clear();self.video_open=false;self.video_ended=true;self.input=None;self.input_queue.clear();self.contact=None;self.keys.clear();self.stop_audio();self.link.session(false);}
+    fn stop_video(&mut self){self.consumer_display="none".into();self.consumer_mic_stage.clear();self.consumer_mic_reason.clear();self.consumer_mic_attempts=0;self.stop_microphone();self.release_inputs();self.flush_input();self.video=None;self.video_bytes.clear();self.video_open=false;self.video_ended=true;self.input=None;self.input_queue.clear();self.contact=None;self.keys.clear();self.stop_audio();self.link.session(false);}
     fn command(&mut self,v:&Value)->Result<Value>{match string(v,"op")?{
         "microphone-start"=>{
             let service=v["service"].as_str().unwrap_or("mic1");if !matches!(service,"mic1"|"modemMic"){return Err("invalid microphone service".into());}
@@ -327,6 +327,25 @@ impl Engine{
         // er6-consumer reports its display pipeline stage (P0-3): playing /
         // prerolled / error / stopped / exit. Unknown values are ignored.
         if v["type"]=="display-status"{let stage=v["stage"].as_str().unwrap_or("");if matches!(stage,"playing"|"prerolled"|"error"|"stopped"|"exit"){self.consumer_display=stage.to_string();}return;}
+        if v["type"]=="mic-status"{
+            let stage=v["stage"].as_str().unwrap_or("");
+            if matches!(stage,"starting"|"streaming"|"failed"|"stopped"){
+                let reason:String=v["reason"].as_str().unwrap_or("").chars().filter(|c|c.is_ascii_alphanumeric()||*c=='_'||*c=='-').take(40).collect();
+                let attempts=v["attempts"].as_u64().unwrap_or(0);
+                if stage=="failed"||self.consumer_mic_stage!=stage{eprintln!("[media] mic_{stage} generation={} reason={} attempts={} will_retry={}",v["generation"].as_u64().unwrap_or(0),reason,attempts,v["will_retry"].as_bool().unwrap_or(false));}
+                self.consumer_mic_stage=stage.to_string();self.consumer_mic_reason=reason;self.consumer_mic_attempts=attempts;
+            }
+            return;
+        }
+        if v["type"]=="audio-status"{
+            let stage=v["stage"].as_str().unwrap_or("");
+            if matches!(stage,"opened"|"error"|"exit"|"stopped"){
+                let reason:String=v["reason"].as_str().unwrap_or("").chars().filter(|c|c.is_ascii_alphanumeric()||*c=='_'||*c=='-').take(40).collect();
+                if self.consumer_audio_stage!=stage||self.consumer_audio_reason!=reason{eprintln!("[media] audio_consumer stage={} reason={}",stage,reason);}
+                self.consumer_audio_stage=stage.to_string();self.consumer_audio_reason=reason;
+            }
+            return;
+        }
         if v["type"]=="return-projection"{self.return_projection=self.return_projection.wrapping_add(1);self.link.recover();return;}
         if v["type"]=="keyframe"{self.link.recover();return;}
         if self.input.is_none(){
@@ -390,6 +409,19 @@ fn audio_port_allowed(ports:&BTreeMap<String,u16>,role:u8,port:u16,call_stream:b
     assert_eq!(engine.link.queue.iter().filter(|p|p.kind==8).count(),1);assert!(engine.audio_ready);assert!(engine.link.active);assert!(engine.link.audio);assert_eq!(engine.link.audio_role,3);
     let packet=&engine.link.queue.back().unwrap().wire;assert_eq!(packet.len(),16);assert_eq!(&packet[4..8],&[8,0,0,0]);
     engine.feedback(json!({"type":"return-projection"}));assert_eq!(engine.return_projection,1);assert!(engine.link.wait_key);assert_eq!(engine.audio_generation,generation);assert!(engine.audio_ready);assert!(engine.link.audio);
+}
+#[test]fn consumer_mic_and_audio_feedback_updates_status(){
+    let mut config=json!({"local_ip":"127.0.0.1","peer_ip":"127.0.0.1","audio_binary":"/unused-audio","live_socket":"/unused-live","key":"03030303030303030303030303030303"});
+    let mut engine=Engine::new(&mut config).unwrap();
+    engine.feedback(json!({"type":"mic-status","stage":"failed","generation":9,"reason":"source_missing","attempts":2,"will_retry":true}));
+    assert_eq!(engine.consumer_mic_stage,"failed");assert_eq!(engine.consumer_mic_reason,"source_missing");assert_eq!(engine.consumer_mic_attempts,2);
+    let state=engine.state();assert_eq!(state["microphone_consumer_stage"],"failed");assert_eq!(state["microphone_consumer_reason"],"source_missing");assert_eq!(state["microphone_consumer_attempts"],2);
+    engine.feedback(json!({"type":"mic-status","stage":"streaming","generation":9,"reason":"","attempts":0,"will_retry":false}));
+    assert_eq!(engine.consumer_mic_stage,"streaming");
+    engine.feedback(json!({"type":"audio-status","stage":"error","reason":"device_busy"}));
+    assert_eq!(engine.consumer_audio_stage,"error");assert_eq!(engine.consumer_audio_reason,"device_busy");
+    engine.feedback(json!({"type":"audio-status","stage":"opened","reason":"ignored!\"\n"}));
+    assert_eq!(engine.consumer_audio_stage,"opened");assert_eq!(engine.consumer_audio_reason,"ignored");
 }
 #[test]fn microphone_recovery_backoff_is_bounded_and_stop_cancels_missing_encoder(){
     let mut config=json!({"local_ip":"127.0.0.1","peer_ip":"127.0.0.1","audio_binary":"/nonexistent/hellocar-test-encoder","live_socket":"/unused-live","key":"03030303030303030303030303030303"});

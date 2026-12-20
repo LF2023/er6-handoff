@@ -704,3 +704,193 @@ mod mic_tests {
         assert!(out.iter().any(|b| *b != 0));
     }
 }
+
+// ---------------------------------------------------------------------------
+// PulseAudio / aplay diagnostics and consumer -> receiver status feedback
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PulseSource {
+    pub name: String,
+    pub sample_format: String,
+    pub channels: u32,
+    pub rate: u32,
+    pub sample_spec: String,
+}
+
+/// Parse a PulseAudio sample specification such as `s16le 4ch 48000Hz`.
+pub fn parse_sample_spec(spec: &str) -> Option<(String, u32, u32)> {
+    let mut tokens = spec.split_whitespace();
+    let format = tokens.next()?.to_string();
+    let mut channels = None;
+    let mut rate = None;
+    for token in tokens {
+        if let Some(n) = token.strip_suffix("ch") {
+            if let Ok(v) = n.parse::<u32>() {
+                channels = Some(v);
+            }
+        } else if let Some(n) = token.strip_suffix("Hz") {
+            if let Ok(v) = n.parse::<u32>() {
+                rate = Some(v);
+            }
+        }
+    }
+    Some((format, channels?, rate?))
+}
+
+/// Find the named source in `pactl list sources` output and record its actual format.
+pub fn find_pulse_source(text: &str, device: &str) -> Option<PulseSource> {
+    for block in text.split("Source #").skip(1) {
+        let mut name = None;
+        let mut spec = None;
+        for line in block.lines() {
+            let t = line.trim();
+            if let Some(v) = t.strip_prefix("Name:") {
+                if name.is_none() {
+                    name = Some(v.trim().to_string());
+                }
+            } else if let Some(v) = t.strip_prefix("Sample Specification:") {
+                if spec.is_none() {
+                    spec = Some(v.trim().to_string());
+                }
+            }
+        }
+        let Some(name) = name else { continue };
+        if name != device {
+            continue;
+        }
+        let sample_spec = spec.unwrap_or_default();
+        let (sample_format, channels, rate) = parse_sample_spec(&sample_spec).unwrap_or_default();
+        return Some(PulseSource { name, sample_format, channels, rate, sample_spec });
+    }
+    None
+}
+
+impl Default for PulseSource {
+    fn default() -> Self {
+        Self { name: String::new(), sample_format: String::new(), channels: 0, rate: 0, sample_spec: String::new() }
+    }
+}
+
+/// First unmuted `Source Output` block carrying a `connection_id` property.
+/// Only this single identifier is returned; raw pactl output is never logged.
+pub fn find_source_output_cid(text: &str) -> Option<String> {
+    for block in text.split("Source Output #").skip(1) {
+        let unmuted = block.lines().any(|l| l.trim() == "Mute: no");
+        if !unmuted {
+            continue;
+        }
+        let Some(idx) = block.find("connection_id = \"") else { continue };
+        let rest = &block[idx + "connection_id = \"".len()..];
+        let Some(end) = rest.find('"') else { continue };
+        let cid = &rest[..end];
+        if !cid.is_empty() && !cid.chars().any(|c| c.is_control()) {
+            return Some(cid.to_string());
+        }
+    }
+    None
+}
+
+/// Classify ALSA `aplay` stderr lines. Device occupancy is reported separately
+/// from mixer/route problems (the latter are the audio keeper's domain).
+pub fn classify_aplay_line(line: &str) -> Option<&'static str> {
+    let l = line.to_ascii_lowercase();
+    if l.contains("device or resource busy") || l.contains("resource busy") || l.contains("device busy") {
+        Some("device_busy")
+    } else if l.contains("permission denied") || l.contains("access denied") {
+        Some("permission_denied")
+    } else if l.contains("no such file") || l.contains("no such device") {
+        Some("device_missing")
+    } else if l.contains("audio open error") || l.contains("open error") || l.contains("cannot open") || l.contains("failed to open") {
+        Some("open_error")
+    } else {
+        None
+    }
+}
+
+pub fn sanitize_reason(reason: &str) -> String {
+    reason
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+        .take(40)
+        .collect()
+}
+
+/// Consumer -> receiver microphone state notification (kind 129 JSON).
+pub fn mic_status_feedback(stage: &str, generation: u64, reason: &str, attempts: u32, will_retry: bool) -> Vec<u8> {
+    let stage = match stage {
+        "starting" | "streaming" | "failed" | "stopped" => stage,
+        _ => "failed",
+    };
+    let reason = sanitize_reason(reason);
+    let retry = if will_retry { "true" } else { "false" };
+    feedback_record(&format!(
+        "{{\"type\":\"mic-status\",\"stage\":\"{stage}\",\"generation\":{generation},\"reason\":\"{reason}\",\"attempts\":{attempts},\"will_retry\":{retry}}}"
+    ))
+}
+
+/// Consumer -> receiver audio pipeline state notification (kind 129 JSON).
+pub fn audio_status_feedback(stage: &str, reason: &str) -> Vec<u8> {
+    let stage = match stage {
+        "opened" | "error" | "exit" | "stopped" => stage,
+        _ => "error",
+    };
+    let reason = sanitize_reason(reason);
+    feedback_record(&format!("{{\"type\":\"audio-status\",\"stage\":\"{stage}\",\"reason\":\"{reason}\"}}"))
+}
+
+#[cfg(test)]
+mod diagnostic_tests {
+    use super::*;
+
+    const SOURCES: &str = "Source #0\n\tState: SUSPENDED\n\tName: alsa_output.foo\n\tSample Specification: float32le 2ch 48000Hz\nSource #1\n\tState: RUNNING\n\tName: alsa_input.multicapture\n\tSample Specification: s16le 4ch 48000Hz\n\tMute: no\n";
+
+    #[test]
+    fn pulse_source_parses_actual_format() {
+        let s = find_pulse_source(SOURCES, "alsa_input.multicapture").unwrap();
+        assert_eq!(s.name, "alsa_input.multicapture");
+        assert_eq!(s.sample_format, "s16le");
+        assert_eq!(s.channels, 4);
+        assert_eq!(s.rate, 48000);
+        assert!(find_pulse_source(SOURCES, "missing").is_none());
+        assert_eq!(parse_sample_spec("s16le 2ch 44100Hz"), Some(("s16le".into(), 2, 44100)));
+        assert!(parse_sample_spec("garbage").is_none());
+    }
+
+    #[test]
+    fn source_output_cid_skips_muted_blocks_and_uses_first_unmuted() {
+        let out = "Source Output #1\n\tMute: yes\n\tProperties:\n\t\tconnection_id = \"WRONG:1\"\nSource Output #2\n\tMute: no\n\tProperties:\n\t\tapplication.name = \"vr\"\n\t\tconnection_id = \"VR:MIC-35\"\nSource Output #3\n\tMute: no\n\tProperties:\n\t\tconnection_id = \"SECOND:2\"\n";
+        assert_eq!(find_source_output_cid(out), Some("VR:MIC-35".into()));
+        let muted = "Source Output #1\n\tMute: yes\n\t\tconnection_id = \"MUTED:1\"\nSource Output #2\n\tMute: yes\n\t\tconnection_id = \"MUTED:2\"\n";
+        assert_eq!(find_source_output_cid(muted), None);
+        assert_eq!(find_source_output_cid(""), None);
+    }
+
+    #[test]
+    fn aplay_errors_are_classified() {
+        assert_eq!(classify_aplay_line("audio open error: Device or resource busy"), Some("device_busy"));
+        assert_eq!(classify_aplay_line("audio open error: Permission denied"), Some("permission_denied"));
+        assert_eq!(classify_aplay_line("audio open error: No such file or directory"), Some("device_missing"));
+        assert_eq!(classify_aplay_line("audio open error: Invalid argument"), Some("open_error"));
+        assert_eq!(classify_aplay_line("Playing raw data 'stdin' : Signed 16 bit"), None);
+    }
+
+    #[test]
+    fn status_feedback_layout_is_kind129_json() {
+        let r = mic_status_feedback("streaming", 7, "source_missing", 2, true);
+        assert_eq!(&r[0..4], &((r.len() - 4) as u32).to_le_bytes());
+        assert_eq!(&r[4..8], &[129, 0, 0, 0]);
+        assert_eq!(&r[8..16], &0u64.to_le_bytes());
+        assert_eq!(
+            &r[16..],
+            br#"{"type":"mic-status","stage":"streaming","generation":7,"reason":"source_missing","attempts":2,"will_retry":true}"#
+        );
+        let bad = mic_status_feedback("bogus", 1, "bad reason\"\n", 1, false);
+        assert_eq!(
+            &bad[16..],
+            br#"{"type":"mic-status","stage":"failed","generation":1,"reason":"badreason","attempts":1,"will_retry":false}"#
+        );
+        let a = audio_status_feedback("error", "device_busy");
+        assert_eq!(&a[16..], br#"{"type":"audio-status","stage":"error","reason":"device_busy"}"#);
+    }
+}
