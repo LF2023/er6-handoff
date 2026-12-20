@@ -153,6 +153,288 @@ fn send_fb(fb: &Arc<Mutex<UnixStream>>, rec: &[u8]) {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Microphone capture (kind 7 MicCtl -> parecord 4ch/48k -> DSP -> kind 130)
+// ---------------------------------------------------------------------------
+
+const DEFAULT_MIC_CID: &str = "VR:MIC-35";
+
+fn pulse_server() -> String {
+    std::env::var("PULSE_SERVER").unwrap_or_else(|_| "unix:/run/pulse/native".to_string())
+}
+
+/// Run a short command with a timeout; returns (success, stdout).
+fn pulse_command(cmd: &str, args: &[&str], timeout: Duration) -> Option<(bool, Vec<u8>)> {
+    let mut c = Command::new(cmd);
+    c.args(args)
+        .env("PULSE_SERVER", pulse_server())
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    let mut child = c.spawn().ok()?;
+    let start = Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let mut out = Vec::new();
+                if let Some(mut o) = child.stdout.take() {
+                    let _ = o.read_to_end(&mut out);
+                }
+                return Some((status.success(), out));
+            }
+            Ok(None) => {
+                if start.elapsed() >= timeout {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+                thread::sleep(Duration::from_millis(50));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
+}
+
+/// ER6 audio_mgr only passes real capture data when the PulseAudio source-output
+/// carries a registered in-use connection_id. Discover it from an unmuted
+/// source-output, falling back to the measured default (same rule as LinuxPlay).
+fn discover_mic_cid() -> String {
+    if let Ok(v) = std::env::var("HELLOCAR_MIC_CID") {
+        let v = v.trim();
+        if !v.is_empty() {
+            return v.to_string();
+        }
+    }
+    if let Some((true, out)) = pulse_command("pactl", &["list", "source-outputs"], Duration::from_secs(5)) {
+        let text = String::from_utf8_lossy(&out);
+        for block in text.split("Source Output #") {
+            if !block.contains("Mute: no") {
+                continue;
+            }
+            if let Some(idx) = block.find("connection_id = \"") {
+                let rest = &block[idx + "connection_id = \"".len()..];
+                if let Some(end) = rest.find('"') {
+                    let cid = &rest[..end];
+                    if !cid.is_empty() {
+                        return cid.to_string();
+                    }
+                }
+            }
+        }
+    }
+    DEFAULT_MIC_CID.to_string()
+}
+
+fn sleep_interruptible(stop: &AtomicBool, dur: Duration) {
+    let start = Instant::now();
+    while start.elapsed() < dur {
+        if stop.load(Ordering::SeqCst) {
+            break;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+
+struct MicSessionEnd {
+    reason: String,
+    blocks: u64,
+    bytes: u64,
+    status: Option<String>,
+}
+
+fn run_mic_session(
+    generation: u64,
+    fb: &Arc<Mutex<UnixStream>>,
+    stop: &AtomicBool,
+    child_slot: &Arc<Mutex<Option<Child>>>,
+) -> MicSessionEnd {
+    let cid = discover_mic_cid();
+    let channel = std::env::var("HELLOCAR_MIC_CH")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .unwrap_or(0)
+        & 3;
+    let gain = std::env::var("HELLOCAR_MIC_GAIN")
+        .ok()
+        .and_then(|v| v.trim().parse::<f32>().ok())
+        .unwrap_or(0.0)
+        .clamp(0.0, 64.0);
+    let device = std::env::var("HELLOCAR_MIC_DEVICE").unwrap_or_else(|_| "alsa_input.multicapture".to_string());
+    let mut c = Command::new("parecord");
+    c.arg(format!("--device={device}"))
+        .arg("--format=s16le")
+        .arg("--rate=48000")
+        .arg("--channels=4")
+        .arg("--raw")
+        .env("PULSE_SERVER", pulse_server())
+        .env("PULSE_PROP", format!("connection_id={cid} application.name=hellocar-mic"))
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = match c.spawn() {
+        Ok(ch) => ch,
+        Err(e) => {
+            return MicSessionEnd { reason: format!("spawn_failed: {e}"), blocks: 0, bytes: 0, status: None };
+        }
+    };
+    let pid = child.id();
+    let Some(stdout) = child.stdout.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return MicSessionEnd { reason: "no_stdout_pipe".into(), blocks: 0, bytes: 0, status: None };
+    };
+    if let Some(se) = child.stderr.take() {
+        thread::spawn(move || {
+            let mut n = 0;
+            for line in BufReader::new(se).lines().map_while(Result::ok) {
+                let t = line.trim();
+                if !t.is_empty() && n < 6 {
+                    n += 1;
+                    let s: String = t.chars().take(200).collect();
+                    println!("[consumer] mic parecord: {s}");
+                }
+            }
+        });
+    }
+    if stop.load(Ordering::SeqCst) {
+        let _ = child.kill();
+        let _ = child.wait();
+        return MicSessionEnd { reason: "stopped".into(), blocks: 0, bytes: 0, status: None };
+    }
+    if let Ok(mut g) = child_slot.lock() {
+        *g = Some(child);
+    }
+    println!(
+        "[consumer] mic capture started generation={generation} pid={pid} cid={cid} device={device} channel={channel} gain={gain}"
+    );
+
+    let mut reader = BufReader::new(stdout);
+    let mut chunk = [0u8; 8192];
+    let mut dsp = MicDsp::new(channel, gain);
+    let mut blocks = 0u64;
+    let mut bytes = 0u64;
+    let mut next_log = 500u64;
+    let mut reason = "eof".to_string();
+    let started = Instant::now();
+    let mut first_logged = false;
+    loop {
+        if stop.load(Ordering::SeqCst) {
+            reason = "stopped".into();
+            break;
+        }
+        match reader.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                dsp.process(&chunk[..n], |frame| {
+                    if stop.load(Ordering::SeqCst) {
+                        return;
+                    }
+                    let pts_us = started.elapsed().as_micros().min(u64::MAX as u128) as u64;
+                    match microphone_record(generation, frame, pts_us) {
+                        Ok(rec) => {
+                            send_fb(fb, &rec);
+                            blocks += 1;
+                            bytes += frame.len() as u64;
+                        }
+                        Err(e) => println!("[consumer] mic record error: {e}"),
+                    }
+                });
+                if blocks > 0 && !first_logged {
+                    first_logged = true;
+                    println!("[consumer] stage mic=streaming generation={generation} blocks={blocks} bytes={bytes}");
+                }
+                if blocks >= next_log {
+                    println!("[consumer] stage mic=streaming generation={generation} blocks={blocks} bytes={bytes}");
+                    next_log = blocks + 500;
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => {
+                reason = format!("read_error: {e}");
+                break;
+            }
+        }
+    }
+    let mut status = None;
+    if let Ok(mut g) = child_slot.lock() {
+        if let Some(mut ch) = g.take() {
+            let _ = ch.kill();
+            if let Ok(s) = ch.wait() {
+                status = Some(s.to_string());
+            }
+        }
+    }
+    MicSessionEnd { reason, blocks, bytes, status }
+}
+
+fn mic_capture_worker(
+    generation: u64,
+    fb: Arc<Mutex<UnixStream>>,
+    stop: Arc<AtomicBool>,
+    child_slot: Arc<Mutex<Option<Child>>>,
+) {
+    let mut failures = 0u32;
+    loop {
+        if stop.load(Ordering::SeqCst) {
+            break;
+        }
+        let end = run_mic_session(generation, &fb, &stop, &child_slot);
+        if stop.load(Ordering::SeqCst) {
+            break;
+        }
+        let delay_ms = if end.blocks > 0 {
+            failures = 0;
+            500
+        } else {
+            let d = (500u64 << failures.min(3)).min(5000);
+            failures = failures.saturating_add(1);
+            d
+        };
+        println!(
+            "[consumer] mic capture ended generation={generation} reason={} blocks={} bytes={} status={} retry_in_ms={delay_ms}",
+            end.reason,
+            end.blocks,
+            end.bytes,
+            end.status.as_deref().unwrap_or("none")
+        );
+        sleep_interruptible(&stop, Duration::from_millis(delay_ms));
+    }
+    println!("[consumer] mic worker exit generation={generation}");
+}
+
+struct MicCapture {
+    generation: u64,
+    stop: Arc<AtomicBool>,
+    child: Arc<Mutex<Option<Child>>>,
+    join: Option<thread::JoinHandle<()>>,
+}
+
+impl MicCapture {
+    fn start(generation: u64, fb: Arc<Mutex<UnixStream>>) -> Self {
+        let stop = Arc::new(AtomicBool::new(false));
+        let child = Arc::new(Mutex::new(None));
+        let (stop_w, child_w, fb_w) = (stop.clone(), child.clone(), fb);
+        let join = thread::spawn(move || mic_capture_worker(generation, fb_w, stop_w, child_w));
+        Self { generation, stop, child, join: Some(join) }
+    }
+    fn stop(mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Ok(mut g) = self.child.lock() {
+            if let Some(mut c) = g.take() {
+                let _ = c.kill();
+                let _ = c.wait();
+            }
+        }
+        if let Some(j) = self.join.take() {
+            let _ = j.join();
+        }
+    }
+}
+
 /// Bounded debug recorder (P1-4). One instance lives for the whole consumer
 /// process so byte/time budgets persist across receiver reconnects; existing
 /// target files count toward the byte budget. Created only with --record DIR.
@@ -563,6 +845,7 @@ fn serve(args: &Args, stream: UnixStream, recorder: &mut Option<Recorder>) {
     let mut audio = ProcSink::new("audio", &args.audio_cmd, &env_pairs, fb.clone());
     let touch_stop = Arc::new(AtomicBool::new(false));
     let key_stop = Arc::new(AtomicBool::new(false));
+    let mut mic: Option<MicCapture> = None;
     let input_enabled = Arc::new(AtomicBool::new(true));
     if !args.no_input {
         spawn_touch(args.touch_dev.clone(), args.touch_area, fb.clone(), touch_stop.clone(), input_enabled.clone());
@@ -722,6 +1005,9 @@ fn serve(args: &Args, stream: UnixStream, recorder: &mut Option<Recorder>) {
                         if let Some(p) = video.as_mut() {
                             p.stop();
                         }
+                        if let Some(m) = mic.take() {
+                            m.stop();
+                        }
                         send_fb(&fb, &touch_feedback(0.0, 0.0, false));
                         send_fb(&fb, &display_feedback("stopped"));
                         println!("[consumer] stage source=inactive display=stopped");
@@ -754,7 +1040,37 @@ fn serve(args: &Args, stream: UnixStream, recorder: &mut Option<Recorder>) {
                         next_video_restart = Instant::now() + RESTART_INTERVAL;
                     }
                 }
-                Record::MicCtl(d) => println!("[consumer] mic ctl {}", String::from_utf8_lossy(&d)),
+                Record::MicCtl(d) => {
+                    println!("[consumer] mic ctl {}", String::from_utf8_lossy(&d));
+                    match parse_mic_ctl(&d) {
+                        Some(c) if c.generation > 0 && c.active && c.sample_rate == 16000 && c.channels == 1 => {
+                            if mic.as_ref().map(|m| m.generation) != Some(c.generation) {
+                                if let Some(m) = mic.take() {
+                                    m.stop();
+                                }
+                                println!("[consumer] mic capture start generation={}", c.generation);
+                                mic = Some(MicCapture::start(c.generation, fb.clone()));
+                            }
+                        }
+                        Some(c) if !c.active => {
+                            if let Some(m) = mic.take() {
+                                if m.generation == c.generation {
+                                    println!("[consumer] mic capture stop generation={}", c.generation);
+                                    m.stop();
+                                } else {
+                                    mic = Some(m);
+                                }
+                            }
+                        }
+                        Some(c) => {
+                            println!(
+                                "[consumer] mic ctl ignored generation={} active={} sample_rate={} channels={}",
+                                c.generation, c.active, c.sample_rate, c.channels
+                            );
+                        }
+                        None => println!("[consumer] mic ctl ignored: invalid json"),
+                    }
+                }
                 Record::ReturnToCar => {
                     // Phone returned to the native car UI: release the video
                     // overlay, stop forwarding input and lock both until an
@@ -767,6 +1083,9 @@ fn serve(args: &Args, stream: UnixStream, recorder: &mut Option<Recorder>) {
                     if let Some(p) = video.as_mut() {
                         p.stop();
                     }
+                    if let Some(m) = mic.take() {
+                        m.stop();
+                    }
                     send_fb(&fb, &touch_feedback(0.0, 0.0, false));
                     send_fb(&fb, &display_feedback("stopped"));
                 }
@@ -777,6 +1096,9 @@ fn serve(args: &Args, stream: UnixStream, recorder: &mut Option<Recorder>) {
         }
     }
     // Release input and sinks for this session.
+    if let Some(m) = mic.take() {
+        m.stop();
+    }
     touch_stop.store(true, Ordering::SeqCst);
     key_stop.store(true, Ordering::SeqCst);
     input_enabled.store(false, Ordering::Relaxed);

@@ -481,3 +481,226 @@ mod tests {
         assert_eq!(classify_gst_line("[consumer] random text"), None);
     }
 }
+
+// ---------------------------------------------------------------------------
+// Microphone uplink (kind 7 request -> kind 130 PCM records)
+// ---------------------------------------------------------------------------
+
+pub const KIND_MIC_PCM: u8 = 130;
+
+/// Encode one kind 130 microphone record: payload is generation (u64 LE) + PCM16.
+pub fn microphone_record(generation: u64, pcm: &[u8], pts_us: u64) -> Result<Vec<u8>, String> {
+    if generation == 0 || pcm.is_empty() || pcm.len() > 16384 || pcm.len() % 2 != 0 {
+        return Err("invalid microphone generation, timestamp or PCM".into());
+    }
+    let payload = 8 + pcm.len();
+    let n = 12 + payload;
+    let mut out = Vec::with_capacity(n);
+    out.extend_from_slice(&(n as u32).to_le_bytes());
+    out.push(KIND_MIC_PCM);
+    out.push(0);
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&pts_us.to_le_bytes());
+    out.extend_from_slice(&generation.to_le_bytes());
+    out.extend_from_slice(pcm);
+    Ok(out)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MicCtl {
+    pub generation: u64,
+    pub active: bool,
+    pub sample_rate: u32,
+    pub channels: u16,
+}
+
+fn json_value<'a>(s: &'a str, key: &str) -> Option<&'a str> {
+    let pat = format!("\"{key}\"");
+    let idx = s.find(&pat)?;
+    let rest = s[idx + pat.len()..].trim_start();
+    let rest = rest.strip_prefix(':')?.trim_start();
+    Some(rest)
+}
+
+fn json_u64(s: &str, key: &str) -> Option<u64> {
+    let r = json_value(s, key)?;
+    let end = r.find(|c: char| !c.is_ascii_digit()).unwrap_or(r.len());
+    if end == 0 {
+        return None;
+    }
+    r[..end].parse().ok()
+}
+
+fn json_bool(s: &str, key: &str) -> Option<bool> {
+    let r = json_value(s, key)?;
+    if r.starts_with("true") {
+        Some(true)
+    } else if r.starts_with("false") {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+/// Parse the kind 7 mic ctl JSON (`{"generation":N,"active":bool,"sample_rate":16000,"channels":1}`).
+pub fn parse_mic_ctl(data: &[u8]) -> Option<MicCtl> {
+    let s = std::str::from_utf8(data).ok()?;
+    let generation = json_u64(s, "generation")?;
+    let active = json_bool(s, "active")?;
+    let sample_rate = json_u64(s, "sample_rate").unwrap_or(16000) as u32;
+    let channels = json_u64(s, "channels").unwrap_or(1) as u16;
+    Some(MicCtl { generation, active, sample_rate, channels })
+}
+
+/// ER6 microphone DSP: 4ch 48 kHz s16le (PulseAudio `alsa_input.multicapture`) ->
+/// mono 16 kHz s16le: channel 0 only (main mic per ER6 measurements), ~80 Hz
+/// first-order high-pass, 3-sample average downsampling, frame-level AGC.
+pub struct MicDsp {
+    hx: f32,
+    hy: f32,
+    acc: f32,
+    nacc: u8,
+    gain: f32,
+    fixed_gain: f32,
+    channel: usize,
+    rem: Vec<u8>,
+    pcm: Vec<u8>,
+}
+
+impl MicDsp {
+    pub fn new(channel: usize, fixed_gain: f32) -> Self {
+        Self {
+            hx: 0.0,
+            hy: 0.0,
+            acc: 0.0,
+            nacc: 0,
+            gain: if fixed_gain > 0.0 { fixed_gain } else { 4.0 },
+            fixed_gain,
+            channel: channel.min(3),
+            rem: Vec::new(),
+            pcm: Vec::new(),
+        }
+    }
+
+    /// Feed raw 4ch 48k s16le bytes; emits 640-byte (20 ms) 16k mono PCM frames.
+    pub fn process(&mut self, data: &[u8], mut emit: impl FnMut(&[u8])) {
+        self.rem.extend_from_slice(data);
+        let unit = 8usize;
+        let full = self.rem.len() / unit * unit;
+        let a = 1.0 / (1.0 + 2.0 * std::f32::consts::PI * 80.0 / 48000.0);
+        let off = self.channel * 2;
+        for i in 0..(full / unit) {
+            let base = i * unit + off;
+            let x = i16::from_le_bytes([self.rem[base], self.rem[base + 1]]) as f32;
+            let y = a * (self.hy + x - self.hx);
+            self.hx = x;
+            self.hy = y;
+            self.acc += y;
+            self.nacc += 1;
+            if self.nacc == 3 {
+                let v = (self.acc / 3.0).round().clamp(-32768.0, 32767.0) as i16;
+                self.pcm.extend_from_slice(&v.to_le_bytes());
+                self.acc = 0.0;
+                self.nacc = 0;
+            }
+        }
+        if full > 0 {
+            self.rem.drain(..full);
+        }
+        while self.pcm.len() >= 640 {
+            let frame: Vec<u8> = self.pcm.drain(..640).collect();
+            let processed = self.agc(&frame);
+            emit(&processed);
+        }
+    }
+
+    fn agc(&mut self, frame: &[u8]) -> Vec<u8> {
+        let n = frame.len() / 2;
+        let mut out = Vec::with_capacity(frame.len());
+        if self.fixed_gain > 0.0 {
+            for i in 0..n {
+                let x = i16::from_le_bytes([frame[i * 2], frame[i * 2 + 1]]) as f32;
+                let v = (x * self.fixed_gain).round().clamp(-30000.0, 30000.0);
+                out.extend_from_slice(&(v as i16).to_le_bytes());
+            }
+            return out;
+        }
+        let mut sum_sq = 0.0f64;
+        for i in 0..n {
+            let x = i16::from_le_bytes([frame[i * 2], frame[i * 2 + 1]]) as f64;
+            sum_sq += x * x;
+        }
+        let rms = (sum_sq / n.max(1) as f64).sqrt() as f32;
+        if rms > 30.0 {
+            let desired = (3500.0 / rms).clamp(1.0, 40.0);
+            let k = if desired < self.gain { 0.35 } else { 0.08 };
+            self.gain = (self.gain + (desired - self.gain) * k).clamp(1.0, 40.0);
+        }
+        let g = self.gain;
+        for i in 0..n {
+            let x = i16::from_le_bytes([frame[i * 2], frame[i * 2 + 1]]) as f32;
+            let mut v = (x * g).round();
+            let av = v.abs();
+            if av > 24000.0 {
+                let over = av - 24000.0;
+                let lim = 24000.0 + (7000.0 * over / (over + 7000.0)).floor();
+                v = if v < 0.0 { -lim } else { lim };
+            }
+            out.extend_from_slice(&(v as i16).to_le_bytes());
+        }
+        out
+    }
+}
+
+#[cfg(test)]
+mod mic_tests {
+    use super::*;
+
+    #[test]
+    fn microphone_record_layout_matches_protocol() {
+        let pcm = [1u8, 2, 3, 4];
+        let r = microphone_record(7, &pcm, 0x0102030405060708).unwrap();
+        assert_eq!(r.len(), 4 + 12 + 8 + 4);
+        assert_eq!(&r[0..4], &((12u32 + 8 + 4).to_le_bytes()));
+        assert_eq!(&r[4..8], &[130, 0, 0, 0]);
+        assert_eq!(&r[8..16], &0x0102030405060708u64.to_le_bytes());
+        assert_eq!(&r[16..24], &7u64.to_le_bytes());
+        assert_eq!(&r[24..], &pcm);
+        assert!(microphone_record(0, &pcm, 0).is_err());
+        assert!(microphone_record(1, &[], 0).is_err());
+        assert!(microphone_record(1, &[1, 2, 3], 0).is_err());
+        assert!(microphone_record(1, &vec![0u8; 16386], 0).is_err());
+    }
+
+    #[test]
+    fn mic_ctl_json_parses_generation_and_active() {
+        let on = br#"{"generation":123456789,"active":true,"sample_rate":16000,"channels":1}"#;
+        assert_eq!(parse_mic_ctl(on), Some(MicCtl { generation: 123456789, active: true, sample_rate: 16000, channels: 1 }));
+        let off = br#"{"generation":5,"active":false}"#;
+        assert_eq!(parse_mic_ctl(off), Some(MicCtl { generation: 5, active: false, sample_rate: 16000, channels: 1 }));
+        assert!(parse_mic_ctl(b"not json").is_none());
+    }
+
+    #[test]
+    fn mic_dsp_downmixes_4ch48k_to_640_byte_frames() {
+        // 320 output samples at 16 kHz = 960 input 4ch/48k frames = 7680 bytes.
+        let mut input = Vec::new();
+        for i in 0..960 {
+            let v = ((i as f32 * 0.1).sin() * 12000.0) as i16;
+            input.extend_from_slice(&v.to_le_bytes()); // ch0 main mic
+            input.extend_from_slice(&0i16.to_le_bytes());
+            input.extend_from_slice(&(-v).to_le_bytes());
+            input.extend_from_slice(&0i16.to_le_bytes());
+        }
+        // Split across arbitrary chunks (7 bytes leftovers must be preserved).
+        let mut dsp = MicDsp::new(0, 0.0);
+        let mut out = Vec::new();
+        let mut calls = 0;
+        for chunk in input.chunks(777) {
+            dsp.process(chunk, |frame| { calls += 1; out.extend_from_slice(frame); });
+        }
+        assert_eq!(calls, 1);
+        assert_eq!(out.len(), 640);
+        assert!(out.iter().any(|b| *b != 0));
+    }
+}

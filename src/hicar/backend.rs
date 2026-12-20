@@ -173,6 +173,30 @@ impl AudioServices{
     }
 }
 fn mac(s:&str)->Result<String>{let p:Vec<_>=s.split(':').collect();if p.len()!=6||p.iter().any(|s|s.len()!=2||!s.bytes().all(|b|b.is_ascii_hexdigit())){return Err("invalid peer address".into());}Ok(s.to_ascii_uppercase())}
+/// Remember the last accepted phone next to identity.json so the session script can
+/// start the receiver with --peer on the next boot (no pairing-window deadline).
+/// Contains only the phone Bluetooth address; mode 0600, atomic rename, never logged.
+fn persist_last_peer(identity:&Path,address:&str){
+    use std::os::unix::fs::{OpenOptionsExt,PermissionsExt};
+    let dir=identity.parent().unwrap_or_else(||Path::new("."));
+    let path=dir.join("last_peer");
+    let tmp=dir.join("last_peer.tmp");
+    if let Ok(old)=std::fs::read_to_string(&path){if old.trim().eq_ignore_ascii_case(address){return;}}
+    let result=(||->std::io::Result<()>{
+        std::fs::create_dir_all(dir)?;
+        let mut f=std::fs::OpenOptions::new().create(true).write(true).truncate(true).mode(0o600).open(&tmp)?;
+        let _=f.set_permissions(std::fs::Permissions::from_mode(0o600));
+        f.write_all(format!("{address}\n").as_bytes())?;
+        let _=f.sync_all();
+        std::fs::rename(&tmp,&path)?;
+        let _=std::fs::set_permissions(&path,std::fs::Permissions::from_mode(0o600));
+        Ok(())
+    })();
+    match result{
+        Ok(())=>emit(json!({"event":"last_peer_saved"})),
+        Err(e)=>emit(json!({"event":"last_peer_save_failed","error":e.to_string()})),
+    }
+}
 struct Config{model:String,identity:PathBuf,library:PathBuf,store:PathBuf,interface:String,live:PathBuf,audio_binary:PathBuf,
     adapter:String,peer:Option<String>,reconnect_peer:Option<String>,excluded:Vec<String>,pair:bool,pair_seconds:u64,sequence:u8,duration:u64,power:i16,channel:u16,
     managed_handoff:bool,test:bool,test_preauth:bool,fds:[Option<i32>;3],test_ip:Option<Ipv4Addr>,test_port:Option<u16>}
@@ -412,6 +436,7 @@ impl Owner{
                 if !matches!(stream,"control"|"business")||self.config.peer.as_ref().is_some_and(|p|p!=&address)||self.config.excluded.contains(&address){return Err("unselected RFCOMM descriptor".into());}
                 let fd=packet.fd.ok_or("missing RFCOMM descriptor")?;
                 if self.channels.len()>=8||self.channels.iter().any(|c|c.radio_stream.as_deref()==Some(stream)){let _=self.radio.call(json!({"op":"release","stream":stream,"device":device}),Duration::from_secs(1));return Ok(());}
+                persist_last_peer(&self.config.identity,&address);
                 if self.config.peer.is_none(){self.config.peer=Some(address.clone());emit(json!({"event":"target_selected","address":address,"session_epoch":self.epoch}));}
                 let kind=if stream=="business"{Kind::Business}else{Kind::Nearby};
                 if kind==Kind::Business{self.stop_projection();self.auth_close();self.next_epoch()?;self.auth=Some(num(&self.worker.call(&json!({"op":"auth-open"}))?,"generation")?);}
@@ -621,6 +646,19 @@ impl Drop for Owner{fn drop(&mut self){self.shutdown();}}
         // Next session (stop_projection resets bound/peer to offered) can bind a new DHCP address.
         let (mut bound,mut peer)=(false,offered);
         assert_eq!(admit_peer(offered,local,&mut bound,&mut peer,Ipv4Addr::new(192,168,49,40),true),Some(true));
+    }
+    #[test]fn last_peer_is_persisted_private_and_updated_atomically(){
+        use std::os::unix::fs::PermissionsExt;
+        let dir=std::env::temp_dir().join(format!("hellocar-last-peer-{}-{}",std::process::id(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        let identity=dir.join("identity.json");
+        persist_last_peer(&identity,"AA:BB:CC:DD:EE:FF");
+        let path=dir.join("last_peer");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(),"AA:BB:CC:DD:EE:FF\n");
+        assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode()&0o777,0o600);
+        assert!(!dir.join("last_peer.tmp").exists());
+        persist_last_peer(&identity,"11:22:33:44:55:66");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(),"11:22:33:44:55:66\n");
+        let _=std::fs::remove_dir_all(&dir);
     }
     #[test]fn authentication_progress_exports_only_known_numeric_metadata(){
         let result=authentication_progress(7,&json!({"operation":3,"message":17,"native_code":-4,"key_ready":true,"pin":"123456","envelope":"private"}));

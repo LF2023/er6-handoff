@@ -246,3 +246,41 @@ v10 实车已完整投屏（`tcp_connected` → `session_established` → `hisig
 - 测试：hellocar `--lib` 79/79；backend harness PASS；dmsdp 182、hisight 145、live 差分 harness PASS；ARMv7 qemu `spawn-selftest` ok。
 
 Artifacts: armv7 hellocar 1,342,724 B sha256 `13f3720fdfca946e3291b4181a1216ba883cc9dd43e8c5e017c6686cee8d469d`；hicar-consumer 不变（669,268 B sha256 `824a7cfd…`）。包文件名 `hicar/er6-hellocar-m3-20261220e.tar.gz`。
+
+## 2026-12-20 v12–v14（仅包脚本；HelloCar 代码与二进制未变）
+
+- v12：daily 默认改为启动前断开外部 Wi-Fi 一次；v13 修正为 `HELLOCAR_DAILY_DISCONNECT_WIFI=0` 默认从不断开（保住经 wlan0 的 4445 维护壳），`once` 只在启动前断一次、之后手动重连不再断；移除 2 s 重连循环；`HELLOCAR_BOOT_WAIT_SECS=0` 默认无限等待出厂 bt.service + P2P-GO 热点；保留 v11 二进制。
+- v14：新增 `hellocar-audiokeep.sh`（每 ~0.3 s 以 `amixer -c 0` 保持 `Asp Primary-Route=3`、`Asp Primary-Mute` 按 AudioManager、`Asp Primary-VolumeDb` 按 Media 音量；由 session 在 consumer listening 后启动、stop/restore 停止），解决冷启动无声与原生音乐播放器抢路由/静音；见私有仓 `docs/V14-AUDIOKEEP-HANDOFF-20261220.md`。
+
+## 2026-12-20 v15：手机开机自动回连 + 麦克风上行转发（电脑侧，待实车验证）
+
+### 自动回连
+
+- `src/hicar/backend.rs`：新增 `persist_last_peer(identity, address)`。每次接受 RFCOMM（control/business）连接并通过 peer 校验后，将已接受手机的蓝牙地址（大写、仅地址）原子写入 `identity.json` 同目录的 `last_peer`（临时文件 + rename，0600；内容未变时不重写），成功打印 `{"event":"last_peer_saved"}`，失败打印 `{"event":"last_peer_save_failed","error":…}`；不打印地址。`--peer` 模式同样刷新该文件；`--pair` 模式下首个被接受的手机即被记住。
+- 包内 `hellocar-session.sh`：新增 `norm_mac()`；`do_start` 选择手机优先级为 `PHONE_MAC`（hellocar.env，非空且合法）→ `$BASE/state/last_peer`（第一行，转大写并校验 MAC）→ `--pair PAIR_SECS`。日志只写来源 `PEER=<peer:env>` / `<peer:stored>` / `<pair-window Ns>`，不输出 MAC；非法 `PHONE_MAC` 警告后继续按 stored/pair 选择，非法/空 `last_peer` 警告后回退配对窗口。`last_peer` 存在时 `hellocar` 以 `--peer` 启动，该手机可在任意时刻回连（无 120 s 配对窗口期限）。
+- 实车注意：升级到 v15 后首次连接时 `state/last_peer` 尚不存在，需在 120 s 配对窗口内连接一次；后端接受后写入 `last_peer`，之后重启/冷启动即按 stored peer 等待回连。手机侧需开启蓝牙与 HiCar 自动连接。切换手机：删除 `/data/hellocar/state/last_peer` 或在 hellocar.env 设置 `PHONE_MAC`。`last_peer` 属车机私有（仅手机蓝牙地址，0600），不入库、不写入文档。
+
+### 麦克风上行（ER6 实车采集 → kind 130）
+
+- `er6-consumer/src/lib.rs`：新增 `KIND_MIC_PCM=130`、`microphone_record(generation, pcm, pts_us)`（`N=12+8+pcm`，payload=`u64 LE generation` + PCM16LE；拒绝 generation=0、空/奇数/超 16384 字节）、`parse_mic_ctl()`（解析 kind 7 JSON `generation/active/sample_rate/channels`）、`MicDsp`（4ch 48k s16le → 单声道 16k：默认 ch0 主麦，80 Hz 一阶高通，3 点平均降采样，20 ms 640 字节帧；帧级 AGC 目标 RMS 3500、增益 1..40、attack 0.08/release 0.35 与软限幅；`fixed_gain>0` 时固定增益上限 30000）。
+- `er6-consumer/src/main.rs`：`MicCapture` 工作线程（临时代替主循环，停止时 kill+wait+join）：
+  - 收到 kind 7 `active=true, 16000 Hz, 1 ch, generation>0` 且 generation 变化时启动/替换采集；`active=false` 仅当 generation 匹配当前采集时才停止；保留旧 generation 的 inactive 与新 generation 的 active 不会误停；同 generation 重复 active 不重启；不支持的格式忽略并记日志。
+  - `discover_mic_cid()`：`HELLOCAR_MIC_CID` 覆盖；否则 `pactl list source-outputs`（5 s 超时）取第一个 `Mute: no` 块中的 `connection_id = "…"`；失败/为空回退 `VR:MIC-35`（与 LinuxPlay 实车规则一致）。
+  - 启动 `parecord --device=$HELLOCAR_MIC_DEVICE(默认 alsa_input.multicapture) --format=s16le --rate=48000 --channels=4 --raw`，环境 `PULSE_SERVER`（默认 `unix:/run/pulse/native`）、`PULSE_PROP="connection_id=<cid> application.name=hellocar-mic"`；stdout 读入 `MicDsp`，每 640 字节通过 `send_fb` 发送一条 kind 130（`pts_us` = 采集开始后的单调微秒）；每块 20 ms。`HELLOCAR_MIC_CH`(0..3)、`HELLOCAR_MIC_GAIN`(0=AGC)、`HELLOCAR_MIC_DEVICE` 可由 hellocar.env 覆盖。
+  - `parecord` 退出/失败（非停止状态）按 0.5→1→2→4→5 s 退避重试，保持同一 generation；有数据后重置退避；stderr 前 6 条非空行记入 consumer 日志（截 200 字符）。
+  - 停止路径：kind 7 inactive（匹配 generation）、新 generation、`Source active=false`、`return_to_car`、socket EOF/协议错误、consumer 退出；停止时先 kill parecord 并 join 工作线程，旧 generation 不再发送。
+  - 日志：`[consumer] mic ctl …`、`[consumer] mic capture start/stop generation=…`、`[consumer] mic capture started/ended generation=… pid=… cid=…`、`[consumer] stage mic=streaming generation=… blocks=… bytes=…`（首帧及每 500 块）。
+- 包内 `hellocar-session.sh`：consumer 启动前把 hellocar.env 中非空的 `HELLOCAR_MIC_CID/CH/GAIN/DEVICE` 导出给 consumer。
+- 已知边界：未改 HelloCar 的 live.rs/uplink.rs（kind 130 解析、6 块上限、AAC/RTP 已有）；手机侧回声消除/通话焦点由手机与 DMSDP 控制；实际通话/语音助手录音与回连需实车验证。
+
+### 其它修正
+
+- `do_status` 末尾显式 `return 0`（此前缺少 audio.log 等情况下 `status` 返回 1，影响脚本调用方/测试）。
+- `hellocar.env.sample`：更新 `PHONE_MAC` 说明（空 → 使用 `state/last_peer` → 配对窗口），新增 `HELLOCAR_MIC_*` 注释与空值。
+- 测试：
+  - hellocar `--lib` 80/80（新增 `last_peer_is_persisted_private_and_updated_atomically`）；backend harness PASS；live harness PASS；dmsdp 182、hisight 145 PASS；ARM qemu `spawn-selftest` rc=0（3 worker）；ARM `hicar-consumer --help` 可启动。
+  - hicar-consumer `--lib` 14/14（新增 kind 130 布局/边界、MicCtl JSON、4ch48k→640 字节帧 DSP 测试）。
+  - 主机端 consumer 麦克风集成测试 `m3/tests/test-consumer-mic.py`（fake pactl/parecord）：PASS（kind 130 generation/640 字节 PCM、connection_id 发现、同 generation 不重启、停止/替换/重连、EOF 清理）。
+  - session fake-process 测试 16/16（新增 stored peer 大写选择与日志不含 MAC、hellocar.env PHONE_MAC 覆盖 stored、非法 last_peer 回退配对窗口）。
+
+Artifacts: armv7 hellocar 1,346,820 B sha256 `3acd6d6d0c228245aa28b6141aeb76a6541924e4338a12eed5073a2363f17c24`；hicar-consumer 741,840 B sha256 `7f063f4e42ad614fb29451aeb18f707c6b50330954d643b612eab691c8c3d45c`。包文件名 `hicar/er6-hellocar-m3-20261220i.tar.gz`。
