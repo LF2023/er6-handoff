@@ -339,7 +339,7 @@ impl Engine{
         }
         if v["type"]=="audio-status"{
             let stage=v["stage"].as_str().unwrap_or("");
-            if matches!(stage,"opened"|"error"|"exit"|"stopped"){
+            if matches!(stage,"alive"|"opened"|"error"|"exit"|"stopped"){
                 let reason:String=v["reason"].as_str().unwrap_or("").chars().filter(|c|c.is_ascii_alphanumeric()||*c=='_'||*c=='-').take(40).collect();
                 if self.consumer_audio_stage!=stage||self.consumer_audio_reason!=reason{eprintln!("[media] audio_consumer stage={} reason={}",stage,reason);}
                 self.consumer_audio_stage=stage.to_string();self.consumer_audio_reason=reason;

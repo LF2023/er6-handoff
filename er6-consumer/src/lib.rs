@@ -772,23 +772,63 @@ impl Default for PulseSource {
     }
 }
 
-/// First unmuted `Source Output` block carrying a `connection_id` property.
-/// Only this single identifier is returned; raw pactl output is never logged.
+fn quoted_prop<'a>(line: &'a str, key: &str) -> Option<&'a str> {
+    let needle = format!("{key} = \"");
+    let idx = line.find(&needle)?;
+    let rest = &line[idx + needle.len()..];
+    let end = rest.find('"')?;
+    let value = &rest[..end];
+    if value.is_empty() || value.chars().any(|c| c.is_control()) { None } else { Some(value) }
+}
+
+/// Select an unmuted `Source Output` carrying a `connection_id`. Only streams
+/// that look like the ER6 natp/VR voice source are accepted (application.name
+/// contains natp/vr, or connection_id starts with VR:); unrelated unmuted
+/// streams are skipped so other audio applications cannot donate their id.
+/// Raw pactl output is never logged.
 pub fn find_source_output_cid(text: &str) -> Option<String> {
     for block in text.split("Source Output #").skip(1) {
         let unmuted = block.lines().any(|l| l.trim() == "Mute: no");
         if !unmuted {
             continue;
         }
-        let Some(idx) = block.find("connection_id = \"") else { continue };
-        let rest = &block[idx + "connection_id = \"".len()..];
-        let Some(end) = rest.find('"') else { continue };
-        let cid = &rest[..end];
-        if !cid.is_empty() && !cid.chars().any(|c| c.is_control()) {
-            return Some(cid.to_string());
+        let mut cid = None;
+        let mut app = None;
+        for line in block.lines() {
+            if cid.is_none() {
+                cid = quoted_prop(line, "connection_id").map(str::to_string);
+            }
+            if app.is_none() {
+                app = quoted_prop(line, "application.name").map(str::to_string);
+            }
+        }
+        let Some(cid) = cid else { continue };
+        let app_l = app.unwrap_or_default().to_ascii_lowercase();
+        let cid_l = cid.to_ascii_lowercase();
+        if app_l.contains("natp") || app_l.contains("vr") || cid_l.starts_with("vr:") {
+            return Some(cid);
         }
     }
     None
+}
+
+/// Positive aplay verbose marker printed only after the PCM device was opened
+/// and hardware parameters were established.
+pub fn is_aplay_opened_line(line: &str) -> bool {
+    let l = line.to_ascii_lowercase();
+    l.contains("hardware params") || l.contains("hw params")
+}
+
+/// Classify PulseAudio client errors from stderr.
+pub fn classify_pulse_error(stderr: &str) -> &'static str {
+    let l = stderr.to_ascii_lowercase();
+    if l.contains("permission denied") || l.contains("access denied") {
+        "permission_denied"
+    } else if l.contains("connection failure") || l.contains("connection refused") || l.contains("no such file") || l.contains("daemon") {
+        "pulse_unavailable"
+    } else {
+        "pactl_failed"
+    }
 }
 
 /// Classify ALSA `aplay` stderr lines. Device occupancy is reported separately
@@ -832,7 +872,7 @@ pub fn mic_status_feedback(stage: &str, generation: u64, reason: &str, attempts:
 /// Consumer -> receiver audio pipeline state notification (kind 129 JSON).
 pub fn audio_status_feedback(stage: &str, reason: &str) -> Vec<u8> {
     let stage = match stage {
-        "opened" | "error" | "exit" | "stopped" => stage,
+        "alive" | "opened" | "error" | "exit" | "stopped" => stage,
         _ => "error",
     };
     let reason = sanitize_reason(reason);
@@ -864,6 +904,10 @@ mod diagnostic_tests {
         let muted = "Source Output #1\n\tMute: yes\n\t\tconnection_id = \"MUTED:1\"\nSource Output #2\n\tMute: yes\n\t\tconnection_id = \"MUTED:2\"\n";
         assert_eq!(find_source_output_cid(muted), None);
         assert_eq!(find_source_output_cid(""), None);
+        let unrelated = "Source Output #1\n\tMute: no\n\tProperties:\n\t\tapplication.name = \"music\"\n\t\tconnection_id = \"MUSIC:1\"\nSource Output #2\n\tMute: no\n\tProperties:\n\t\tapplication.name = \"natp.exe\"\n\t\tconnection_id = \"CUSTOM:9\"\n";
+        assert_eq!(find_source_output_cid(unrelated), Some("CUSTOM:9".into()));
+        let only_unrelated = "Source Output #1\n\tMute: no\n\tProperties:\n\t\tapplication.name = \"music\"\n\t\tconnection_id = \"MUSIC:1\"\n";
+        assert_eq!(find_source_output_cid(only_unrelated), None);
     }
 
     #[test]
@@ -873,6 +917,12 @@ mod diagnostic_tests {
         assert_eq!(classify_aplay_line("audio open error: No such file or directory"), Some("device_missing"));
         assert_eq!(classify_aplay_line("audio open error: Invalid argument"), Some("open_error"));
         assert_eq!(classify_aplay_line("Playing raw data 'stdin' : Signed 16 bit"), None);
+        assert!(is_aplay_opened_line("Hardware Params: Format: S16_LE"));
+        assert!(is_aplay_opened_line("HW Params of link 0 - S16_LE"));
+        assert!(!is_aplay_opened_line("Playing raw data 'stdin' : Signed 16 bit"));
+        assert_eq!(classify_pulse_error("Connection failure: Connection refused"), "pulse_unavailable");
+        assert_eq!(classify_pulse_error("Permission denied"), "permission_denied");
+        assert_eq!(classify_pulse_error("weird error"), "pactl_failed");
     }
 
     #[test]

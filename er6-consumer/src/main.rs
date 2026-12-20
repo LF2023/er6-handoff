@@ -46,7 +46,7 @@ const DEFAULT_VIDEO_CMD: &str =
     "gst-launch-1.0 -m fdsrc ! video/x-h264,stream-format=byte-stream ! h264parse ! \
      ducatih264decvpe ! videoconvert ! waylandsink sync=false";
 const DEFAULT_AUDIO_CMD: &str =
-    "aplay -q -D default -f S16_LE -r 44100 -c 2 -t raw -";
+    "aplay -v -D default -f S16_LE -r 44100 -c 2 -t raw -";
 const VIDEO_PENDING_LIMIT: usize = 256 * 1024;
 const RESTART_INTERVAL: Duration = Duration::from_secs(2);
 
@@ -198,14 +198,15 @@ fn pulse_server() -> String {
     std::env::var("PULSE_SERVER").unwrap_or_else(|_| "unix:/run/pulse/native".to_string())
 }
 
-/// Run a short PulseAudio client command with a timeout. Only stdout is kept.
+/// Run a short PulseAudio client command with a timeout. Stdout is returned on
+/// success; stderr is classified (permission_denied/pulse_unavailable/pactl_failed).
 fn pulse_command(cmd: &str, args: &[&str], timeout: Duration) -> Result<Vec<u8>, String> {
     let mut c = Command::new(cmd);
     c.args(args)
         .env("PULSE_SERVER", pulse_server())
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null());
+        .stderr(Stdio::piped());
     let mut child = c.spawn().map_err(|_| "command_unavailable".to_string())?;
     let start = Instant::now();
     loop {
@@ -215,23 +216,27 @@ fn pulse_command(cmd: &str, args: &[&str], timeout: Duration) -> Result<Vec<u8>,
                 if let Some(mut o) = child.stdout.take() {
                     let _ = o.read_to_end(&mut out);
                 }
+                let mut err = Vec::new();
+                if let Some(mut e) = child.stderr.take() {
+                    let _ = e.read_to_end(&mut err);
+                }
                 if status.success() {
                     return Ok(out);
                 }
-                return Err("command_failed".to_string());
+                return Err(classify_pulse_error(&String::from_utf8_lossy(&err)).to_string());
             }
             Ok(None) => {
                 if start.elapsed() >= timeout {
                     let _ = child.kill();
                     let _ = child.wait();
-                    return Err("command_timeout".to_string());
+                    return Err("timeout".to_string());
                 }
                 thread::sleep(Duration::from_millis(50));
             }
             Err(_) => {
                 let _ = child.kill();
                 let _ = child.wait();
-                return Err("command_failed".to_string());
+                return Err("pactl_failed".to_string());
             }
         }
     }
@@ -253,15 +258,19 @@ fn resolve_initial_cid(generation: u64) -> (String, &'static str) {
     match discover_mic_cid_now() {
         Some(cid) => (cid, "auto"),
         None => {
-            println!("[consumer] mic cid source=fallback generation={generation} cid={DEFAULT_MIC_CID} (no unmuted source-output)");
+            println!("[consumer] mic cid source=fallback generation={generation} cid={DEFAULT_MIC_CID} (no matching source-output)");
             (DEFAULT_MIC_CID.to_string(), "fallback")
         }
     }
 }
 
 fn check_pulse_source(device: &str) -> Result<PulseSource, String> {
-    let out = pulse_command("pactl", &["list", "sources"], Duration::from_secs(5)).map_err(|e| {
-        if e == "command_failed" || e == "command_timeout" { "pulse_unavailable".to_string() } else { "pulse_unavailable".to_string() }
+    let out = pulse_command("pactl", &["list", "sources"], Duration::from_secs(5)).map_err(|e| match e.as_str() {
+        "command_unavailable" => "pactl_missing".to_string(),
+        "timeout" => "pactl_timeout".to_string(),
+        "permission_denied" => "permission_denied".to_string(),
+        "pulse_unavailable" => "pulse_unavailable".to_string(),
+        _ => "pactl_failed".to_string(),
     })?;
     let text = String::from_utf8_lossy(&out);
     find_pulse_source(&text, device).ok_or_else(|| "source_missing".to_string())
@@ -877,8 +886,9 @@ enum SinkWrite {
 /// stdin is non-blocking and buffered so a stalled child can never block the
 /// media loop. For the video sink, stdout is parsed for GStreamer's own bus
 /// messages (`-m`): state-changed / error / eos lines. For the audio sink,
-/// stderr is parsed for ALSA open errors (e.g. device busy) and the pipeline is
-/// reported as `opened` only after it stayed alive past startup.
+/// stdout/stderr readers are lifecycle-managed (poll + stop + join), ALSA open
+/// errors are classified, and `audio=opened` is reported only after aplay's
+/// verbose hardware-params line proves the device opened.
 #[derive(Default)]
 struct AudioWatch {
     stage: String,
@@ -894,10 +904,110 @@ struct ProcSink {
     stdin: Option<ChildStdin>,
     pending: Vec<u8>,
     audio_status: Option<Arc<Mutex<AudioWatch>>>,
+    audio_threads: Vec<(Arc<AtomicBool>, thread::JoinHandle<()>)>,
     started_at: Option<Instant>,
     next_restart: Instant,
     restart_failures: u32,
     exit_at: Option<Instant>,
+}
+
+fn set_audio_stage(status: &Option<Arc<Mutex<AudioWatch>>>, stage: &str, reason: &str) -> bool {
+    let Some(st) = status else { return false };
+    let Ok(mut g) = st.lock() else { return false };
+    if g.stage == stage && g.reason == reason {
+        return false;
+    }
+    g.stage = stage.to_string();
+    g.reason = reason.to_string();
+    true
+}
+
+fn audio_line(st: &mut String, buf: &[u8], status: &Option<Arc<Mutex<AudioWatch>>>, is_stderr: bool, pid: u32, fb: &Arc<Mutex<UnixStream>>, logged: &mut u32) {
+    for &b in buf {
+        if b == b'\n' {
+            let line = std::mem::take(st);
+            handle_audio_line(&line, status, is_stderr, pid, fb, logged);
+        } else if st.len() < 1200 {
+            st.push(b as char);
+        }
+    }
+}
+
+fn handle_audio_line(line: &str, status: &Option<Arc<Mutex<AudioWatch>>>, is_stderr: bool, pid: u32, fb: &Arc<Mutex<UnixStream>>, logged: &mut u32) {
+    let l = line.trim();
+    if l.is_empty() {
+        return;
+    }
+    let l: String = l.chars().take(300).collect();
+    if *logged < 64 {
+        *logged += 1;
+        println!("[consumer] [audio] {l}");
+    }
+    if is_aplay_opened_line(&l) {
+        let stage = status.as_ref().and_then(|st| st.lock().ok().map(|g| g.stage.clone())).unwrap_or_default();
+        if (stage == "starting" || stage == "alive") && set_audio_stage(status, "opened", "") {
+            println!("[consumer] stage audio=opened pid={pid} source=aplay_params");
+            send_fb(fb, &audio_status_feedback("opened", ""));
+        }
+    }
+    if is_stderr {
+        if let Some(reason) = classify_aplay_line(&l) {
+            if set_audio_stage(status, "error", reason) {
+                println!("[consumer] stage audio=error reason={reason}");
+                send_fb(fb, &audio_status_feedback("error", reason));
+            }
+        }
+    }
+}
+
+fn spawn_audio_pipe_reader<R: Read + AsRawFd + Send + 'static>(
+    pipe: R,
+    is_stderr: bool,
+    pid: u32,
+    status: Arc<Mutex<AudioWatch>>,
+    fb: Arc<Mutex<UnixStream>>,
+    stop: Arc<AtomicBool>,
+) -> thread::JoinHandle<()> {
+    thread::spawn(move || {
+        let fd = pipe.as_raw_fd();
+        set_nonblocking_fd(fd);
+        let mut buf = [0u8; 512];
+        let mut line = String::new();
+        let mut logged = 0u32;
+        let status = Some(status);
+        loop {
+            if stop.load(Ordering::SeqCst) {
+                break;
+            }
+            let mut pfd = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
+            let r = unsafe { libc::poll(&mut pfd, 1, 100) };
+            if r < 0 {
+                if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                break;
+            }
+            if r == 0 {
+                continue;
+            }
+            let n = unsafe { libc::read(fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
+            if n == 0 {
+                break;
+            }
+            if n < 0 {
+                let e = std::io::Error::last_os_error();
+                if e.kind() == std::io::ErrorKind::WouldBlock || e.kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                break;
+            }
+            audio_line(&mut line, &buf[..n as usize], &status, is_stderr, pid, &fb, &mut logged);
+        }
+        if !line.is_empty() {
+            handle_audio_line(&line, &status, is_stderr, pid, &fb, &mut logged);
+        }
+        let _ = pipe;
+    })
 }
 
 impl ProcSink {
@@ -916,6 +1026,7 @@ impl ProcSink {
             stdin: None,
             pending: Vec::new(),
             audio_status,
+            audio_threads: Vec::new(),
             started_at: None,
             next_restart: Instant::now(),
             restart_failures: 0,
@@ -954,39 +1065,19 @@ impl ProcSink {
                     set_nonblocking_fd(s.as_raw_fd());
                 }
                 if self.name == "audio" {
-                    if let Some(err) = ch.stderr.take() {
-                        let status = self.audio_status.clone();
-                        let fb = self.fb.clone();
-                        thread::spawn(move || {
-                            for line in BufReader::new(err).lines().map_while(Result::ok) {
-                                let l = line.trim();
-                                if l.is_empty() {
-                                    continue;
-                                }
-                                let l: String = l.chars().take(300).collect();
-                                println!("[consumer] [audio] {l}");
-                                if let Some(reason) = classify_aplay_line(&l) {
-                                    if let Some(st) = status.as_ref() {
-                                        let mut emit = false;
-                                        if let Ok(mut g) = st.lock() {
-                                            if g.stage != "error" || g.reason != reason {
-                                                g.stage = "error".into();
-                                                g.reason = reason.into();
-                                                emit = true;
-                                            }
-                                        }
-                                        if emit {
-                                            println!("[consumer] stage audio=error reason={reason}");
-                                            send_fb(&fb, &audio_status_feedback("error", reason));
-                                        }
-                                    }
-                                }
-                            }
-                        });
+                    if let Some(status) = self.audio_status.clone() {
+                        if let Some(err) = ch.stderr.take() {
+                            let stop = Arc::new(AtomicBool::new(false));
+                            let h = spawn_audio_pipe_reader(err, true, pid, status.clone(), self.fb.clone(), stop.clone());
+                            self.audio_threads.push((stop, h));
+                        }
+                        if let Some(out) = ch.stdout.take() {
+                            let stop = Arc::new(AtomicBool::new(false));
+                            let h = spawn_audio_pipe_reader(out, false, pid, status, self.fb.clone(), stop.clone());
+                            self.audio_threads.push((stop, h));
+                        }
                     }
-                }
-                if let Some(out) = ch.stdout.take() {
-                    let name = self.name;
+                } else if let Some(out) = ch.stdout.take() {
                     let fb = self.fb.clone();
                     thread::spawn(move || {
                         let reader = BufReader::new(out);
@@ -997,33 +1088,31 @@ impl ProcSink {
                             if l.is_empty() {
                                 continue;
                             }
-                            println!("[consumer] [{name}] {l}");
-                            if name == "video" {
-                                if let Some(stage) = classify_gst_line(l) {
-                                    if last != Some(stage) {
-                                        last = Some(stage);
-                                        match stage {
-                                            GstStage::Prerolled => {
-                                                println!("[consumer] stage video=prerolled");
-                                                send_fb(&fb, &display_feedback("prerolled"));
-                                            }
-                                            GstStage::Playing => {
-                                                println!("[consumer] stage video=playing");
-                                                send_fb(&fb, &display_feedback("playing"));
-                                            }
-                                            GstStage::Error => {
-                                                println!("[consumer] stage video=error");
-                                                send_fb(&fb, &display_feedback("error"));
-                                            }
-                                            GstStage::Eos => {
-                                                println!("[consumer] stage video=eos");
-                                            }
+                            println!("[consumer] [video] {l}");
+                            if let Some(stage) = classify_gst_line(l) {
+                                if last != Some(stage) {
+                                    last = Some(stage);
+                                    match stage {
+                                        GstStage::Prerolled => {
+                                            println!("[consumer] stage video=prerolled");
+                                            send_fb(&fb, &display_feedback("prerolled"));
+                                        }
+                                        GstStage::Playing => {
+                                            println!("[consumer] stage video=playing");
+                                            send_fb(&fb, &display_feedback("playing"));
+                                        }
+                                        GstStage::Error => {
+                                            println!("[consumer] stage video=error");
+                                            send_fb(&fb, &display_feedback("error"));
+                                        }
+                                        GstStage::Eos => {
+                                            println!("[consumer] stage video=eos");
                                         }
                                     }
                                 }
                             }
                         }
-                        println!("[consumer] [{name}] output closed");
+                        println!("[consumer] [video] output closed");
                     });
                 }
                 self.child = Some(ch);
@@ -1032,12 +1121,7 @@ impl ProcSink {
             Err(e) => {
                 eprintln!("[consumer] spawn {} failed: {e}", self.name);
                 if self.name == "audio" {
-                    if let Some(st) = &self.audio_status {
-                        if let Ok(mut g) = st.lock() {
-                            g.stage = "error".into();
-                            g.reason = "spawn_failed".into();
-                        }
-                    }
+                    let _ = set_audio_stage(&self.audio_status, "error", "spawn_failed");
                     println!("[consumer] stage audio=error reason=spawn_failed");
                     send_fb(&self.fb, &audio_status_feedback("error", "spawn_failed"));
                     self.started_at = None;
@@ -1056,6 +1140,11 @@ impl ProcSink {
         }
         self.stdin = None;
         self.pending.clear();
+        let threads = std::mem::take(&mut self.audio_threads);
+        for (stop, handle) in threads {
+            stop.store(true, Ordering::SeqCst);
+            let _ = handle.join();
+        }
     }
     fn stop(&mut self) {
         self.kill();
@@ -1068,10 +1157,23 @@ impl ProcSink {
         self.restart_failures = self.restart_failures.saturating_add(1);
         self.next_restart = now + delay;
     }
-    fn audio_write_failed(&mut self) {
-        println!("[consumer] stage audio=pipeline_write_failed_restart");
+    fn stop_audio_output(&mut self) {
         self.kill();
-        self.exit_at = Some(Instant::now());
+        self.started_at = None;
+        self.exit_at = None;
+        self.restart_failures = 0;
+        self.next_restart = Instant::now();
+        let _ = set_audio_stage(&self.audio_status, "stopped", "");
+        println!("[consumer] stage audio=stopped");
+        send_fb(&self.fb, &audio_status_feedback("stopped", ""));
+    }
+    fn audio_write_failed(&mut self) {
+        self.kill();
+        self.started_at = None;
+        self.exit_at = None;
+        let _ = set_audio_stage(&self.audio_status, "error", "write_failed");
+        println!("[consumer] stage audio=error reason=write_failed");
+        send_fb(&self.fb, &audio_status_feedback("error", "write_failed"));
         self.schedule_audio_restart(Instant::now());
     }
     fn alive(&mut self) -> bool {
@@ -1092,30 +1194,27 @@ impl ProcSink {
             Err(_) => true,
         }
     }
-    /// Periodic audio health check: report `audio=opened` after the pipeline
-    /// survived startup, and report an exit whose stderr produced no classified
-    /// error once stderr had time to drain.
+    /// Periodic audio health check: report `audio=alive` (process-only) after
+    /// startup, and report an exit whose stderr produced no classified error.
     fn tick(&mut self, now: Instant) {
         if self.name != "audio" {
             return;
         }
         let _ = self.alive();
-        if self.child.is_some() && self.started_at.is_some_and(|t| now.duration_since(t) >= Duration::from_millis(250)) {
-            let mut opened = false;
-            if let Some(st) = &self.audio_status {
-                if let Ok(mut g) = st.lock() {
-                    if g.stage == "starting" {
-                        g.stage = "opened".into();
-                        g.reason.clear();
-                        opened = true;
-                    }
-                }
+        let mut stage = String::new();
+        if let Some(st) = &self.audio_status {
+            if let Ok(g) = st.lock() {
+                stage = g.stage.clone();
             }
-            if opened {
+        }
+        if stage == "opened" {
+            self.restart_failures = 0;
+        }
+        if self.child.is_some() && stage == "starting" && self.started_at.is_some_and(|t| now.duration_since(t) >= Duration::from_millis(250)) {
+            if set_audio_stage(&self.audio_status, "alive", "") {
                 let pid = self.child.as_ref().map(|c| c.id()).unwrap_or(0);
-                self.restart_failures = 0;
-                println!("[consumer] stage audio=opened pid={pid}");
-                send_fb(&self.fb, &audio_status_feedback("opened", ""));
+                println!("[consumer] stage audio=alive pid={pid}");
+                send_fb(&self.fb, &audio_status_feedback("alive", ""));
             }
         }
         if let Some(at) = self.exit_at {
@@ -1126,6 +1225,8 @@ impl ProcSink {
                         Ok(g) => {
                             if g.stage == "error" {
                                 (String::from("error"), g.reason.clone())
+                            } else if g.stage == "opened" || g.stage == "alive" {
+                                (String::from("exit"), String::from("exited"))
                             } else {
                                 (String::from("exit"), String::from("exited"))
                             }
@@ -1138,12 +1239,7 @@ impl ProcSink {
                 if stage != "error" {
                     println!("[consumer] stage audio={stage} reason={reason}");
                     send_fb(&self.fb, &audio_status_feedback(&stage, &reason));
-                    if let Some(st) = &self.audio_status {
-                        if let Ok(mut g) = st.lock() {
-                            g.stage = stage;
-                            g.reason = reason;
-                        }
-                    }
+                    let _ = set_audio_stage(&self.audio_status, &stage, &reason);
                 }
             }
         }
@@ -1470,8 +1566,10 @@ fn serve(args: &Args, stream: UnixStream, recorder: &mut Option<Recorder>) {
                 Record::AudioCtl { on, flags } => {
                     println!("[consumer] audio ctl on={on} flags={flags}");
                     audio_on = on;
-                    if !on {
-                        if let Some(p) = audio.as_mut() {
+                    if let Some(p) = audio.as_mut() {
+                        if !on {
+                            p.stop_audio_output();
+                        } else if p.child.is_none() {
                             p.restart();
                         }
                     }
