@@ -1515,6 +1515,7 @@ fn spawn_touch(dev: String, area: TouchArea, fb: Arc<Feedback>, stop: Arc<Atomic
                 return;
             }
         };
+        set_nonblocking_fd(f.as_raw_fd());
         println!("[consumer] touch device {dev} area {}..{}, {}..{}", area.min_x, area.max_x, area.min_y, area.max_y);
         let mut st = TouchState::new();
         let mut last: Option<(f64, f64, bool)> = None;
@@ -1524,12 +1525,18 @@ fn spawn_touch(dev: String, area: TouchArea, fb: Arc<Feedback>, stop: Arc<Atomic
                 break;
             }
             let mut p = libc::pollfd { fd: f.as_raw_fd(), events: libc::POLLIN, revents: 0 };
-            let r = unsafe { libc::poll(&mut p, 1, 200) };
+            let r = unsafe { libc::poll(&mut p, 1, 50) };
             if r <= 0 {
                 continue;
             }
-            if f.read_exact(&mut b).is_err() {
-                break;
+            let n = match f.read(&mut b) {
+                Ok(n) => n,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock || e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            };
+            if n != b.len() {
+                // Short/non-event read must never block the loop or cleanup.
+                continue;
             }
             if !enabled.load(Ordering::Relaxed) {
                 // Input forwarding disabled (return_to_car / inactive source):
@@ -1561,6 +1568,7 @@ fn spawn_key(dev: String, fb: Arc<Feedback>, stop: Arc<AtomicBool>, enabled: Arc
                 return;
             }
         };
+        set_nonblocking_fd(f.as_raw_fd());
         println!("[consumer] key device {dev}");
         let mut b = [0u8; 16];
         loop {
@@ -1568,12 +1576,17 @@ fn spawn_key(dev: String, fb: Arc<Feedback>, stop: Arc<AtomicBool>, enabled: Arc
                 break;
             }
             let mut p = libc::pollfd { fd: f.as_raw_fd(), events: libc::POLLIN, revents: 0 };
-            let r = unsafe { libc::poll(&mut p, 1, 200) };
+            let r = unsafe { libc::poll(&mut p, 1, 50) };
             if r <= 0 {
                 continue;
             }
-            if f.read_exact(&mut b).is_err() {
-                break;
+            let n = match f.read(&mut b) {
+                Ok(n) => n,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock || e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            };
+            if n != b.len() {
+                continue;
             }
             if !enabled.load(Ordering::Relaxed) {
                 continue;
@@ -1889,11 +1902,17 @@ fn serve(args: &Args, stream: UnixStream, recorder: &mut Option<Recorder>) {
     input_enabled.store(false, Ordering::Relaxed);
     send_fb(&fb, &touch_feedback(0.0, 0.0, false));
     send_fb(&fb, &display_feedback("stopped"));
-    if let Some(h) = touch_thread.take() {
-        let _ = h.join();
-    }
-    if let Some(h) = key_thread.take() {
-        let _ = h.join();
+    {
+        let kt = key_thread.take();
+        let joiner = thread::spawn(move || {
+            if let Some(h) = kt {
+                let _ = h.join();
+            }
+        });
+        if let Some(h) = touch_thread.take() {
+            let _ = h.join();
+        }
+        let _ = joiner.join();
     }
     drop(video);
     drop(audio);

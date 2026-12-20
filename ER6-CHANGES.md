@@ -372,3 +372,14 @@ Codex 对包 n（HelloCar `5ab78bc` / 公开 `2a7649c`）复审确认 pactl read
 - `spawn_touch`/`spawn_key` 返回 `JoinHandle<()>`；`serve()` 保存句柄，清理时在 `fb.close()` 前先 join（200 ms poll），确保关闭阶段生产者已退出、不再向关闭后队列入队。
 - 测试（home-ai，fake/合成，非实车，作者报告）：hellocar `--lib` 81/81；hicar-consumer `--lib` 18/18；backend harness PASS；live harness PASS；`test-consumer-mic.py` 27/27（含 t26/t27）；`test-consumer-audio.py` 5/5；`test-audiokeep.py` 8/8；`test-hellocar-session.py` 19/19（脚本未变，最终脚本全量结果）；ARMv7 consumer 重编（hellocar 未变）+ qemu `spawn-selftest` rc=0、`hicar-consumer --help`、qemu `consumer_tests2.py` 8/8；`sh -n` 通过。
 - **Artifacts**：hellocar 1,355,012 B sha256 `97cdda41dada71969b06bcff9113e7e20f890185e453170ab6226a2aeaedc70c`（未变）；hicar-consumer 832,112 B sha256 `2c2b33ee39e6717aeb00ecb494a88149a6e1c94206615d0279bc99b4c3ab63a1`；新包 `hicar/er6-hellocar-m3-20261220o.tar.gz` 13,299,441 B，sha256 `ed285023fa1ffacf514555f1159f126cefbda4553c08dd3c491db7942ca87fb4`；回滚包 i/j/k/l/m/n/h 保留。**未实车验证；Codex 复审环境无法独立运行 Cargo/Python/QEMU/Git Bash 测试，作者测试仍标注为作者报告；ER6 现场证据（实际 aplay -v/pactl source-output/音频听感/回连）需实车确认。**
+
+## 2026-12-20 v15-r2p：Codex 对包 o 复审的剩余代码侧 P2 修复（电脑侧；未实车验证）
+
+Codex 对包 o（HelloCar `c75f027` / 公开 `30b95d0`）复审：writer_dead/inflight、pactl reader 有界 join、反馈 close 上界、touch/key join 名义修复已确认；仍为暂缓实车，代码侧 P2：`its setup is:` 仍任意位置 contains（错误前缀行可误报）、`Plug PCM:` marker 非结构化；touch/key 顺序 join 使整个 session 清理在反馈 writer 上界之外再多约 400 ms；`read_exact` 异常短读可阻塞线程退出；P3 文档表述偏强。
+
+本轮修复：
+- `is_aplay_opened_line` 改为 `trim_start()` 后结构匹配：行首 `Its setup is:`、行首 `Hardware PCM card`、`Plug PCM:` 后 trim_start 仅允许以 `Hardware PCM card` 开头、行首 `Hardware Params`/`HW Params`；新增反例 `error: its setup is:`、`audio open error: its setup is:`、`Plug PCM: error: Hardware PCM card`、`Plug PCM: unable to open hardware PCM card` 等，正例覆盖缩进。
+- `spawn_touch`/`spawn_key`：打开后设 fd 非阻塞，poll 超时 200→50 ms，单次 `read` 且仅接受恰好 16 字节事件（短读/WouldBlock 忽略，不再使用 `read_exact`）；`serve()` 清理时 touch/key 并行 join（key 在辅助线程 join，touch 在主线程 join），再 `fb.close()`。README 明确区分 feedback writer 关闭上界 ≤~300 ms 与 session 清理额外输入 join ~50–100 ms。
+- 新增 `m3/tests/test-consumer-input.py`：FIFO 假 touch/key 设备持续写 8 字节短读事件，客户端半关闭后 session 必须在 <1 s 内结束且 consumer 保持存活（实测 0.02 s）。
+- 测试（home-ai，fake/合成，非实车，作者报告）：hellocar `--lib` 81/81；hicar-consumer `--lib` 18/18；backend/live harness PASS；`test-consumer-input.py` PASS；`test-consumer-mic.py` 27/27；`test-consumer-audio.py` 5/5；`test-audiokeep.py` 8/8；`test-hellocar-session.py` 19/19（脚本未变，最终脚本全量）；ARMv7 consumer 重编（hellocar 未变）+ qemu `spawn-selftest` rc=0、`hicar-consumer --help`、qemu `consumer_tests2.py` 8/8；`sh -n` 通过。
+- **Artifacts**：hellocar 1,355,012 B sha256 `97cdda41dada71969b06bcff9113e7e20f890185e453170ab6226a2aeaedc70c`（未变）；hicar-consumer 837,264 B sha256 `1bcee2b4d0ec8516a7d57eb0394651849454c07dafd78b635c9f4eadda406a4a`；新包 `hicar/er6-hellocar-m3-20261220p.tar.gz` 13,297,944 B，sha256 `e98485045d72a1d8381b28f1c6494e75b36df881a6c0604f548c718b9c82f8fc`；回滚包 i/j/k/l/m/n/o/h 保留。**未实车验证。**
