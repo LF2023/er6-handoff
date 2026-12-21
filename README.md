@@ -1,5 +1,11 @@
 # 荣威 飞凡ER6 车机系统升级华为HiCar作业包（macOS / DSH）
 
+## 演示视频
+
+https://github.com/user-attachments/assets/47529d42-cb40-4205-aafa-818eeccdcc8f
+
+[直接打开视频](media/er6-hicar-demo.mp4)（31 秒，608×1080 H.264，5.2 MB）：车上装的 v13 包，ER6 车机 960×1280 竖屏 HiCar 投屏 + 触摸操作。
+
 **工具列表**
 
 1. ESP32（ESP32-S3 开发板）
@@ -8,12 +14,6 @@
 4. 手机（华为，开 HiCar）
 
 2020 款荣威 飞凡ER6（车机Alios 斑马系统V3.1.0 / 770883P，Linux 4.4.84 ARMv7）的公开作业材料。给 DSH 用：**先读 [HANDOFF-MAC-DSH.md](HANDOFF-MAC-DSH.md)**，照第 4、5 节执行（阶段 1 取 root + HiCar 车机只读核对）。
-
-## 演示视频
-
-https://github.com/user-attachments/assets/47529d42-cb40-4205-aafa-818eeccdcc8f
-
-[直接打开视频](media/er6-hicar-demo.mp4)（31 秒，608×1080 H.264，5.2 MB）：车上装的 v13 包，ER6 车机 960×1280 竖屏 HiCar 投屏 + 触摸操作。
 
 ## 升级步骤
 
