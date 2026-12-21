@@ -649,8 +649,11 @@ fn audio_port_allowed(ports:&BTreeMap<String,u16>,role:u8,port:u16,call_stream:b
     assert_eq!(link.deferred.len(),4);
     link.disconnect();
     assert_eq!(link.deferred.len(),4,"deferred records must survive disconnect()");
-    // Unbounded growth would be a leak; the cap keeps the worst case bounded.
-    assert!(DEFERRED_LIMIT>=8);
+    // The cap must actually hold: an earlier version only asserted the constant was
+    // large enough, so removing the cap left this test green.
+    for _ in 0..(DEFERRED_LIMIT+8){for _ in 0..128{assert!(link.push(1,0,&[0u8;4096],0));}link.microphone(7,false);}
+    assert_eq!(link.deferred.len(),DEFERRED_LIMIT,"deferred growth must be capped at DEFERRED_LIMIT");
+    assert!(link.dropped>0,"records beyond the cap must be counted as dropped");
 }
 #[test]fn session_false_tells_the_consumer_to_stop_capturing(){
     // Regression (v15-r2s review): session(false) is reached from the video-rollback
