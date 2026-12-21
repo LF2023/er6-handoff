@@ -22,12 +22,13 @@
 | `hicar/m2-bluez.tar.gz` | BlueZ 5.66 二进制（bluetoothd、btmgmt、bluetoothctl、hcitool、hciconfig、sdptool、btmon）+ 配置，供 M2 临时运行 |
 | `hicar/scripts/m2-run.sh`、`m2-restore.sh` | M2 车机运行态验证（停 bt.service→hci0→BlueZ 5.66→恢复）与应急恢复 |
 | `hicar/er6-hellocar-m3-20261219.tar.gz` | M3 手动试验部署包（13.1 MB，解压得 `er6-hellocar-m3/`）：fork 版 hellocar + hicar-consumer（armv7）、HelloCar 包 lib、glibc 2.36 sysroot、BlueZ 5.66、`install.sh`、`hellocar-session.sh`（start/stop/status/restore） |
+| `hicar/er6-hellocar-m3-20261221t.tar.gz` | **当前候选**（v15-r2t，13.3 MB，sha256 `5a6be28f4ba5e0781f2078cd34e28e576425ef4e61f7ac7821ed9bb0e8d66ad9`）：Codex 独立复审包 s 的 10 条 P1 + 10 条 P2 全部修复；hellocar 1,367,300 B `846dd3ea…e757556`、hicar-consumer 844,320 B `34f7315a…b851e3d`；回滚包 i–s 与 h 均保留。**未实车验证。** |
 | `hicar/hellocar-validation.json`、`hellocar-SHA256SUMS.txt`、`debian12-debs.txt` | 校验与依赖清单 |
 
 ## 相关仓库
 
 - `https://github.com/LF2023/er6play` — `banma-er6-linuxplay` 的 fork（root-tools 全量源码、LinuxPlay 适配源码、补丁、releases）
-- `https://github.com/Aki894/HelloCar` — HelloCar（Linux 无线 HiCar 接收端，本包对应提交 `fc4eae2`）
+- `https://github.com/Aki894/HelloCar` — HelloCar（Linux 无线 HiCar 接收端；当前候选包 t 对应提交 `ff906e0`）
 
 ## 不在本仓库里的
 
