@@ -110,6 +110,11 @@ pub fn keyframe_feedback() -> Vec<u8> {
     feedback_record("{\"type\":\"keyframe\"}")
 }
 
+/// Consumer -> receiver "return to projection" request. The receiver side handles
+/// this message (live.rs bumps `return_projection`, which makes the owner send
+/// `dmsdp-display-resume` and recover the video link), but the consumer has no
+/// trigger for it yet: nothing in the ER6 input mapping asks to leave the native
+/// car UI. Kept so the protocol stays complete and the gap is explicit.
 pub fn return_projection_feedback() -> Vec<u8> {
     feedback_record("{\"type\":\"return-projection\"}")
 }
@@ -565,6 +570,8 @@ pub struct MicDsp {
     channel: usize,
     rem: Vec<u8>,
     pcm: Vec<u8>,
+    /// Reused 640-byte frame buffer (avoids two allocations per 20 ms frame).
+    frame: Vec<u8>,
 }
 
 impl MicDsp {
@@ -579,6 +586,7 @@ impl MicDsp {
             channel: channel.min(3),
             rem: Vec::new(),
             pcm: Vec::new(),
+            frame: Vec::with_capacity(640),
         }
     }
 
@@ -608,26 +616,43 @@ impl MicDsp {
             self.rem.drain(..full);
         }
         while self.pcm.len() >= 640 {
-            let frame: Vec<u8> = self.pcm.drain(..640).collect();
-            let processed = self.agc(&frame);
-            emit(&processed);
+            // Process in place: this runs every 20 ms (50x/s), and the previous
+            // drain(..640).collect() plus the agc() return allocated twice per frame.
+            self.frame.clear();
+            self.frame.extend_from_slice(&self.pcm[..640]);
+            self.pcm.drain(..640);
+            self.agc_in_place();
+            emit(&self.frame);
         }
     }
 
-    fn agc(&mut self, frame: &[u8]) -> Vec<u8> {
-        let n = frame.len() / 2;
-        let mut out = Vec::with_capacity(frame.len());
+    /// Soft limiter shared by the AGC and fixed-gain paths: linear below 24000,
+    /// asymptotically approaching 31000 above it. The fixed-gain path used to hard
+    /// clamp at 30000, which clips loud speech and adds harmonics.
+    fn soft_limit(v: f32) -> f32 {
+        let av = v.abs();
+        if av <= 24000.0 {
+            return v;
+        }
+        let over = av - 24000.0;
+        let lim = 24000.0 + (7000.0 * over / (over + 7000.0)).floor();
+        if v < 0.0 { -lim } else { lim }
+    }
+
+    /// Apply gain to `self.frame` in place.
+    fn agc_in_place(&mut self) {
+        let n = self.frame.len() / 2;
         if self.fixed_gain > 0.0 {
             for i in 0..n {
-                let x = i16::from_le_bytes([frame[i * 2], frame[i * 2 + 1]]) as f32;
-                let v = (x * self.fixed_gain).round().clamp(-30000.0, 30000.0);
-                out.extend_from_slice(&(v as i16).to_le_bytes());
+                let x = i16::from_le_bytes([self.frame[i * 2], self.frame[i * 2 + 1]]) as f32;
+                let v = Self::soft_limit((x * self.fixed_gain).round());
+                self.frame[i * 2..i * 2 + 2].copy_from_slice(&(v as i16).to_le_bytes());
             }
-            return out;
+            return;
         }
         let mut sum_sq = 0.0f64;
         for i in 0..n {
-            let x = i16::from_le_bytes([frame[i * 2], frame[i * 2 + 1]]) as f64;
+            let x = i16::from_le_bytes([self.frame[i * 2], self.frame[i * 2 + 1]]) as f64;
             sum_sq += x * x;
         }
         let rms = (sum_sq / n.max(1) as f64).sqrt() as f32;
@@ -638,17 +663,10 @@ impl MicDsp {
         }
         let g = self.gain;
         for i in 0..n {
-            let x = i16::from_le_bytes([frame[i * 2], frame[i * 2 + 1]]) as f32;
-            let mut v = (x * g).round();
-            let av = v.abs();
-            if av > 24000.0 {
-                let over = av - 24000.0;
-                let lim = 24000.0 + (7000.0 * over / (over + 7000.0)).floor();
-                v = if v < 0.0 { -lim } else { lim };
-            }
-            out.extend_from_slice(&(v as i16).to_le_bytes());
+            let x = i16::from_le_bytes([self.frame[i * 2], self.frame[i * 2 + 1]]) as f32;
+            let v = Self::soft_limit((x * g).round());
+            self.frame[i * 2..i * 2 + 2].copy_from_slice(&(v as i16).to_le_bytes());
         }
-        out
     }
 }
 

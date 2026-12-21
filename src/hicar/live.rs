@@ -38,7 +38,15 @@ struct Link{path:PathBuf,socket:Option<UnixStream>,input:Vec<u8>,queue:VecDeque<
 impl Link{
     fn new(path:PathBuf)->Self{Self{path,socket:None,input:vec![],queue:VecDeque::new(),size:0,retry:Instant::now(),wait_key:true,established:false,active:false,audio:false,audio_role:0,microphone:None,mic_pcm:VecDeque::new(),sent:0,dropped:0,reconnects:0}}
     fn clear(&mut self){self.queue.clear();self.size=0;self.wait_key=true;}
-    fn push(&mut self,kind:u8,flags:u8,data:&[u8],pts:u64){let wire=live(kind,flags,data,pts);if self.queue.len()>=128||self.size+wire.len()>MAX_QUEUE{self.disconnect();}self.size+=wire.len();self.queue.push_back(Queued{kind,wire,offset:0,at:Instant::now()});}
+    /// Queue one record. Returns false when the queue is full: the link is reset
+    /// and the record is dropped. Pushing it anyway after `disconnect()` (which
+    /// clears the queue and zeroes `size`) left the queue and the byte counter
+    /// inconsistent and let `media()` mark the link established on a dead socket.
+    fn push(&mut self,kind:u8,flags:u8,data:&[u8],pts:u64)->bool{
+        let wire=live(kind,flags,data,pts);
+        if self.queue.len()>=128||self.size+wire.len()>MAX_QUEUE{self.disconnect();return false;}
+        self.size+=wire.len();self.queue.push_back(Queued{kind,wire,offset:0,at:Instant::now()});true
+    }
     fn prune(&mut self,kind:u8){self.queue.retain(|v|v.kind!=kind||v.offset>0);self.size=self.queue.iter().map(|v|v.wire.len()-v.offset).sum();}
     fn recover(&mut self){
         // Finish a partially written record before the reset marker. Keeping
@@ -62,7 +70,10 @@ impl Link{
     fn media(&mut self,kind:u8,data:&[u8],pts:u64,key:bool)->bool{
         if self.socket.is_none()||!self.active||kind==2&&self.wait_key&&!key{self.dropped+=1;return false;}
         if self.size+data.len()+16>MAX_QUEUE||self.queue.iter().filter(|v|v.kind==kind).count()>=if kind==2{4}else{6}{self.dropped+=1;if kind==2{self.recover();}return false;}
-        self.push(kind,if kind==3{self.audio_role}else{u8::from(kind==2&&key)},data,pts);if kind==2{self.wait_key=false;self.established=true;}true
+        // push() resets the link when the queue is full; marking it established
+        // anyway would advertise a session on a socket that is already gone.
+        if !self.push(kind,if kind==3{self.audio_role}else{u8::from(kind==2&&key)},data,pts){self.dropped+=1;return false;}
+        if kind==2{self.wait_key=false;self.established=true;}true
     }
     fn disconnect(&mut self){self.established=false;self.socket=None;self.input.clear();self.mic_pcm.clear();self.clear();self.retry=Instant::now()+Duration::from_millis(250);}
     fn step(&mut self)->Vec<Value>{

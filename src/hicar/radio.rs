@@ -66,10 +66,16 @@ fn parse_ifconfig_ipv4(text:&str)->Option<String>{
     }
     None
 }
-fn hotspot_ipv4_ready(addresses:&Value,interface:&str)->bool{
+/// True when `interface` carries an IPv4 address on a /24.
+///
+/// The owner's peer admission (backend `admit_peer`) decides "same hotspot" by
+/// comparing the first three octets, so a hotspot that is not a /24 would admit
+/// or reject the wrong peers. This used to be dead code with a hardcoded
+/// 192.168.49.1; it is now wired into `hotspot()` against the address actually found.
+fn hotspot_ipv4_ready(addresses:&Value,interface:&str,owner:&str)->bool{
     addresses.as_array().is_some_and(|links|links.iter().any(|link|link["ifname"]==interface
         &&link["addr_info"].as_array().is_some_and(|addresses|addresses.iter().any(|address|
-            address["family"]=="inet"&&address["local"]=="192.168.49.1"&&address["prefixlen"]==24))))
+            address["family"]=="inet"&&address["local"]==owner&&address["prefixlen"]==24))))
 }
 /// P1-1: derive/validate the client address offered to the phone from the
 /// hotspot owner address; it must be another host in the same /24.
@@ -499,7 +505,7 @@ impl State{
 
 #[derive(Serialize)]struct Offer{ssid:String,bssid:String,password:String,owner_ip:String,client_ip:String,frequency:u32,port:u16}
 /* user-space RFCOMM/SDP bridge: see hicar::user_rfcomm (hicar-rfcomm crate) */
-struct Radio{bus:Bus,state:State,ipc:Ipc,c:Config,device:Option<String>,connection:Option<String>,previous:Option<String>,offer:Option<Offer>,agent:bool,profile:bool,business:bool,advertisement:bool,restore_connectable:bool,restore_bondable:bool,activated:bool,le_adv:bool,startup_cancelled:bool,startup_close_id:Option<Value>,reconnect_at:Instant,reconnect_attempts:u8,projection_active:bool,reconnect_allowed:bool,listeners:Option<Listeners>,business_connect:Option<(Dial,Instant)>,sdp_query:Option<UserSdpQuery>,control_connect:Option<(Dial,Instant,String)>}
+struct Radio{bus:Bus,state:State,ipc:Ipc,c:Config,device:Option<String>,connection:Option<String>,previous:Option<String>,offer:Option<Offer>,agent:bool,profile:bool,business:bool,advertisement:bool,restore_connectable:bool,restore_bondable:bool,activated:bool,le_adv:bool,startup_cancelled:bool,startup_close_id:Option<Value>,reconnect_at:Instant,reconnect_attempts:u8,projection_active:bool,reconnect_allowed:bool,listeners:Option<Listeners>,business_connect:Option<(Dial,Instant)>,sdp_query:Option<UserSdpQuery>,control_connect:Option<(Dial,String)>}
 impl Radio{
     fn call(&mut self,d:&str,p:&str,i:&str,m:&str,a:Vec<Arg>,timeout:Duration)->Result<Vec<Arg>>{self.bus.call(&mut self.state,&mut self.ipc,d,p,i,m,a,timeout)}
     fn bluez(&mut self,p:&str,i:&str,m:&str,a:Vec<Arg>)->Result<Vec<Arg>>{self.call("org.bluez",p,i,m,a,Duration::from_secs(5))}
@@ -590,6 +596,14 @@ impl Radio{
         }
         if owner.is_none(){if let Ok(out)=command("ifconfig",&[&interface]){owner=parse_ifconfig_ipv4(&String::from_utf8_lossy(&out));}}
         let owner=owner.ok_or("hotspot ipv4 unavailable")?;
+        // Peer admission assumes a /24 (first three octets identify the hotspot).
+        // A different prefix length would silently admit or reject the wrong peers,
+        // so fail the stage instead of running with a wrong assumption.
+        if let Some(links)=addresses.as_ref(){
+            if !hotspot_ipv4_ready(links,&interface,&owner){
+                return self.fail_stage("network_ready","hotspot_prefix_not_24");
+            }
+        }
         let password=std::env::var("HELLOCAR_AP_PASSWORD").map_err(|_|"HELLOCAR_AP_PASSWORD required for the vendor hotspot")?;
         let configured=std::env::var("HELLOCAR_CLIENT_IP").ok();
         let client=client_ip_for(&owner,configured.as_deref())?;
@@ -654,12 +668,12 @@ impl Radio{
             let device=query.device.clone();let allowed=control_reconnect_allowed(self.projection_active,self.state.slots.is_empty(),self.state.selection.allows(&device,false,self.state.origin.elapsed().as_millis() as u64));
             if !allowed{self.sdp_query=None;return Ok(());}
             match query.poll(){Ok(None)=>{},Ok(Some(port))=>{let address=query.address.clone();self.sdp_query=None;
-                match dial(&address,port){Ok(fd)=>self.control_connect=Some((fd,Instant::now(),device)),Err(_)=>{let _=self.ipc.send(&json!({"event":"reconnect-result","success":false,"reason":"rfcomm_connect"}),None);}}
+                match dial(&address,port){Ok(fd)=>self.control_connect=Some((fd,device)),Err(_)=>{let _=self.ipc.send(&json!({"event":"reconnect-result","success":false,"reason":"rfcomm_connect"}),None);}}
             },Err(error)=>{self.sdp_query=None;let _=self.ipc.send(&json!({"event":"reconnect-result","success":false,"reason":reconnect_failure(&error)}),None);}}
         }
-        if let Some((d,started,peer))=self.control_connect.as_ref(){
+        if let Some((d,peer))=self.control_connect.as_ref(){
             if !control_reconnect_allowed(self.projection_active,self.state.slots.is_empty(),self.state.selection.allows(peer,false,self.state.origin.elapsed().as_millis() as u64)){self.control_connect=None;return Ok(());}
-            if let Some(ready)=d.ready(){let (dial,_,peer)=self.control_connect.take().unwrap();let fd=dial.into_fd();
+            if let Some(ready)=d.ready(){let (dial,peer)=self.control_connect.take().unwrap();let fd=dial.into_fd();
                 if ready&&control_reconnect_allowed(self.projection_active,self.state.slots.is_empty(),self.state.selection.allows(&peer,true,self.state.origin.elapsed().as_millis() as u64)){let address=self.state.selection.address(&peer).ok_or("invalid reconnect peer")?;
                     self.ipc.send(&json!({"event":"rfcomm","stream":"control","device":peer,"address":address,"initiator":true}),Some(fd.as_raw_fd()))?;self.state.slots.insert(("control".into(),peer));
                     let _=self.ipc.send(&json!({"event":"reconnect-result","success":true}),None);
@@ -790,11 +804,16 @@ pub fn run(fd:i32)->Result<()>{#[cfg(unix)]{linux::run(fd)}#[cfg(not(unix))]{let
     #[test]fn ifconfig_ipv4_parse(){assert_eq!(parse_ifconfig_ipv4("p2p-wlan0-0 Link encap:Ethernet HWaddr AA:BB\n          inet addr:192.168.161.1 Bcast:192.168.161.255 Mask:255.255.255.0").as_deref(),Some("192.168.161.1"));assert_eq!(parse_ifconfig_ipv4("wlan0: flags=4163\n        inet 192.168.43.10  netmask 255.255.255.0").as_deref(),Some("192.168.43.10"));assert_eq!(parse_ifconfig_ipv4("inet6 addr: fe80::1/64").as_deref(),None);}
     fn sdp_record(uuid:&str,protocol:&str)->String{format!("Service RecHandle: 0x10011\nService Class ID List:\n UUID 128: {uuid}\nProtocol Descriptor List:\n{protocol}\n")}
     #[test]fn hotspot_requires_target_interface_ipv4_and_prefix(){
+        // The check is against the address actually found, not a hardcoded subnet.
         let mut addresses=json!([{"ifname":"other0","addr_info":[{"family":"inet","local":"192.168.49.1","prefixlen":24}]},{"ifname":"wlan0","addr_info":[]}]);
-        assert!(!hotspot_ipv4_ready(&addresses,"wlan0"));
-        addresses[1]["addr_info"]=json!([{"family":"inet","local":"192.168.49.1","prefixlen":16}]);assert!(!hotspot_ipv4_ready(&addresses,"wlan0"));
-        addresses[1]["addr_info"][0]["prefixlen"]=24.into();assert!(hotspot_ipv4_ready(&addresses,"wlan0"));
-        addresses[1]["addr_info"][0]["family"]="inet6".into();assert!(!hotspot_ipv4_ready(&addresses,"wlan0"));
+        assert!(!hotspot_ipv4_ready(&addresses,"wlan0","192.168.49.1"));
+        addresses[1]["addr_info"]=json!([{"family":"inet","local":"192.168.49.1","prefixlen":16}]);assert!(!hotspot_ipv4_ready(&addresses,"wlan0","192.168.49.1"));
+        addresses[1]["addr_info"][0]["prefixlen"]=24.into();assert!(hotspot_ipv4_ready(&addresses,"wlan0","192.168.49.1"));
+        addresses[1]["addr_info"][0]["family"]="inet6".into();assert!(!hotspot_ipv4_ready(&addresses,"wlan0","192.168.49.1"));
+        // A different hotspot subnet is accepted as long as it is a /24.
+        let other=json!([{"ifname":"wlan0","addr_info":[{"family":"inet","local":"192.168.161.1","prefixlen":24}]}]);
+        assert!(hotspot_ipv4_ready(&other,"wlan0","192.168.161.1"));
+        assert!(!hotspot_ipv4_ready(&other,"wlan0","192.168.49.1"));
     }
     #[test]fn reconnect_hint_does_not_select_or_steal_a_pairing_window(){
         let c:Config=serde_json::from_value(json!({"model":"00040A00","network":false,"manage_controller":false,"pair_seconds":120,"reconnect_peer":"02:00:00:00:00:01"})).unwrap();validate(&c).unwrap();

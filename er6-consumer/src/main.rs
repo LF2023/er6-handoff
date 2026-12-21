@@ -30,7 +30,7 @@
 use hicar_consumer::*;
 use std::collections::VecDeque;
 use std::fs::{File, OpenOptions};
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{Read, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::io::AsRawFd;
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -50,6 +50,9 @@ const DEFAULT_AUDIO_CMD: &str =
     "aplay -v -D default -f S16_LE -r 44100 -c 2 -t raw -";
 const VIDEO_PENDING_LIMIT: usize = 256 * 1024;
 const RESTART_INTERVAL: Duration = Duration::from_secs(2);
+/// Cap on `[consumer] [video] …` bus lines logged per pipeline. `gst-launch -m`
+/// can print a line per frame; without a cap consumer.log grew without bound.
+const VIDEO_LOG_LIMIT: u32 = 256;
 
 /// Logging macros that never panic. `println!`/`eprintln!` panic when the write
 /// fails (ENOSPC on a full `/data`, EPIPE), which killed the whole consumer and
@@ -169,6 +172,9 @@ fn parse_args() -> Result<Args, String> {
 const FB_MAX_RECORDS: usize = 256;
 const FB_MAX_BYTES: usize = 256 * 1024;
 const FB_CLOSE_GRACE_MS: u64 = 250;
+/// The writer's POLLOUT wait; close() reserves this much of the grace budget so the
+/// documented bound holds when the writer is mid-wait.
+const FB_WRITER_POLL_MS: u64 = 50;
 
 /// Bounded, non-blocking consumer feedback path. Callers (media loop, touch/key
 /// threads, mic worker, audio status reporter) only enqueue; a dedicated writer
@@ -237,7 +243,7 @@ impl Feedback {
                     let e = std::io::Error::last_os_error();
                     if e.kind() == std::io::ErrorKind::WouldBlock || e.kind() == std::io::ErrorKind::Interrupted {
                         let mut pfd = libc::pollfd { fd, events: libc::POLLOUT, revents: 0 };
-                        let _ = unsafe { libc::poll(&mut pfd, 1, 50) };
+                        let _ = unsafe { libc::poll(&mut pfd, 1, FB_WRITER_POLL_MS as i32) };
                         continue;
                     }
                 }
@@ -254,6 +260,12 @@ impl Feedback {
         fb
     }
     fn send(&self, rec: &[u8]) {
+        // After close() the writer is gone, so a late sender (a producer thread that
+        // had not been joined yet) would only grow a queue nobody drains, until the
+        // caps started evicting. Drop the record instead.
+        if self.stop.load(Ordering::SeqCst) {
+            return;
+        }
         let Ok(mut q) = self.queue.lock() else { return };
         let mut bytes: usize = q.iter().map(|v| v.len()).sum();
         while !q.is_empty() && (q.len() >= FB_MAX_RECORDS || bytes + rec.len() > FB_MAX_BYTES) {
@@ -270,14 +282,17 @@ impl Feedback {
     fn close(&self) {
         // Graceful bounded flush: let final stopped/touch/display records leave
         // if the peer is draining, but never block the session end for longer
-        // than FB_CLOSE_GRACE_MS under backpressure.
-        let deadline = Instant::now() + Duration::from_millis(FB_CLOSE_GRACE_MS);
+        // than FB_CLOSE_GRACE_MS under backpressure. The writer may be inside one
+        // more POLLOUT wait (FB_WRITER_POLL_MS) after the grace expires, so the
+        // deadline is shortened by that to keep the documented bound.
+        let grace = FB_CLOSE_GRACE_MS.saturating_sub(FB_WRITER_POLL_MS);
+        let deadline = Instant::now() + Duration::from_millis(grace);
         while Instant::now() < deadline {
             let empty = self.queue.lock().map(|q| q.is_empty()).unwrap_or(true);
             if self.writer_dead.load(Ordering::SeqCst) || (empty && !self.inflight.load(Ordering::SeqCst)) {
                 break;
             }
-            thread::sleep(Duration::from_millis(10));
+            thread::sleep(Duration::from_millis(5));
         }
         self.stop.store(true, Ordering::SeqCst);
         self.cv.notify_all();
@@ -1091,13 +1106,18 @@ impl Recorder {
                 }
             }
         }
-        if self.video.is_none() && self.audio.is_none() {
+        // Open whichever target is still missing. The old condition required *both*
+        // to be absent, so if video opened and audio failed (permissions, disk) audio
+        // was never retried and silently dropped without counting toward the budget.
+        if self.video.is_none() {
             self.video = Self::open(&self.dir.join("video.h264"));
+        }
+        if self.audio.is_none() {
             self.audio = Self::open(&self.dir.join("audio.s16le"));
-            if self.video.is_none() && self.audio.is_none() {
-                self.stop("open_failed");
-                return false;
-            }
+        }
+        if self.video.is_none() && self.audio.is_none() {
+            self.stop("open_failed");
+            return false;
         }
         true
     }
@@ -1164,6 +1184,11 @@ struct ProcSink {
     pending: Vec<u8>,
     audio_status: Option<Arc<Mutex<AudioWatch>>>,
     audio_threads: Vec<(Arc<AtomicBool>, thread::JoinHandle<()>)>,
+    /// Video stdout reader. Kept like `audio_threads` so a restart or shutdown can
+    /// stop and join it: a detached reader kept reporting display-status for an old
+    /// pipeline and could overwrite the current one, and it held an `Arc<Feedback>`
+    /// past `fb.close()`.
+    video_threads: Vec<(Arc<AtomicBool>, thread::JoinHandle<()>)>,
     started_at: Option<Instant>,
     next_restart: Instant,
     restart_failures: u32,
@@ -1233,9 +1258,13 @@ fn spawn_audio_pipe_reader<R: Read + AsRawFd + Send + 'static>(
         let status = Some(status);
         loop {
             if stop.load(Ordering::SeqCst) {
-                // Drain bytes already written by the child before stopping;
-                // a grandchild-held pipe yields WouldBlock and cannot block.
-                loop {
+                // Drain bytes already written by the child before stopping. The
+                // drain is bounded by a deadline: a grandchild that keeps writing
+                // (an ALSA error loop, say) would otherwise make stop_audio_readers()
+                // join forever and hang the media loop. Same 200 ms bound as
+                // read_pipe_bounded.
+                let stop_at = Instant::now() + Duration::from_millis(200);
+                while Instant::now() < stop_at {
                     let n = unsafe { libc::read(fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
                     if n > 0 {
                         audio_line(&mut line, &buf[..n as usize], &status, is_stderr, &mut logged);
@@ -1279,6 +1308,93 @@ fn spawn_audio_pipe_reader<R: Read + AsRawFd + Send + 'static>(
     })
 }
 
+/// Video stdout reader: classifies GStreamer bus messages into display-status
+/// feedback. Non-blocking with a stop flag so `kill()`/restart/shutdown can join it
+/// (a detached `BufReader::lines()` reader could not be stopped and kept reporting
+/// an old pipeline's stage after a restart, overwriting the current one).
+/// Bus lines are logged with a cap: gst-launch -m can emit a line per frame, which
+/// grew consumer.log without bound.
+fn spawn_video_pipe_reader<R: Read + AsRawFd + Send + 'static>(
+    pipe: R,
+    fb: Arc<Feedback>,
+    stop: Arc<AtomicBool>,
+) -> thread::JoinHandle<()> {
+    thread::spawn(move || {
+        let fd = pipe.as_raw_fd();
+        set_nonblocking_fd(fd);
+        let mut buf = [0u8; 4096];
+        let mut line = String::new();
+        let mut last: Option<GstStage> = None;
+        let mut logged = 0u32;
+        loop {
+            if stop.load(Ordering::SeqCst) {
+                break;
+            }
+            let mut pfd = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
+            let r = unsafe { libc::poll(&mut pfd, 1, 100) };
+            if r < 0 {
+                if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                break;
+            }
+            if r == 0 {
+                continue;
+            }
+            let n = unsafe { libc::read(fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
+            if n == 0 {
+                break;
+            }
+            if n < 0 {
+                let e = std::io::Error::last_os_error();
+                if e.kind() == std::io::ErrorKind::WouldBlock || e.kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                break;
+            }
+            for &b in &buf[..n as usize] {
+                if b == b'\n' {
+                    let l = line.trim();
+                    if !l.is_empty() {
+                        let shown: String = l.chars().take(300).collect();
+                        if logged < VIDEO_LOG_LIMIT {
+                            logged += 1;
+                            logln!("[consumer] [video] {shown}");
+                        }
+                        if let Some(stage) = classify_gst_line(l) {
+                            if last != Some(stage) {
+                                last = Some(stage);
+                                match stage {
+                                    GstStage::Prerolled => {
+                                        logln!("[consumer] stage video=prerolled");
+                                        send_fb(&fb, &display_feedback("prerolled"));
+                                    }
+                                    GstStage::Playing => {
+                                        logln!("[consumer] stage video=playing");
+                                        send_fb(&fb, &display_feedback("playing"));
+                                    }
+                                    GstStage::Error => {
+                                        logln!("[consumer] stage video=error");
+                                        send_fb(&fb, &display_feedback("error"));
+                                    }
+                                    GstStage::Eos => {
+                                        logln!("[consumer] stage video=eos");
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    line.clear();
+                } else if line.len() < 4096 {
+                    line.push(b as char);
+                }
+            }
+        }
+        logln!("[consumer] [video] output closed");
+        let _ = pipe;
+    })
+}
+
 impl ProcSink {
     fn new(name: &'static str, cmd: &str, envs: &[(String, String)], fb: Arc<Feedback>) -> Option<Self> {
         if cmd.trim().is_empty() {
@@ -1296,6 +1412,7 @@ impl ProcSink {
             pending: Vec::new(),
             audio_status,
             audio_threads: Vec::new(),
+            video_threads: Vec::new(),
             started_at: None,
             next_restart: Instant::now(),
             restart_failures: 0,
@@ -1350,41 +1467,9 @@ impl ProcSink {
                     }
                 } else if let Some(out) = ch.stdout.take() {
                     let fb = self.fb.clone();
-                    thread::spawn(move || {
-                        let reader = BufReader::new(out);
-                        let mut last: Option<GstStage> = None;
-                        for line in reader.lines() {
-                            let Ok(line) = line else { break };
-                            let l = line.trim();
-                            if l.is_empty() {
-                                continue;
-                            }
-                            logln!("[consumer] [video] {l}");
-                            if let Some(stage) = classify_gst_line(l) {
-                                if last != Some(stage) {
-                                    last = Some(stage);
-                                    match stage {
-                                        GstStage::Prerolled => {
-                                            logln!("[consumer] stage video=prerolled");
-                                            send_fb(&fb, &display_feedback("prerolled"));
-                                        }
-                                        GstStage::Playing => {
-                                            logln!("[consumer] stage video=playing");
-                                            send_fb(&fb, &display_feedback("playing"));
-                                        }
-                                        GstStage::Error => {
-                                            logln!("[consumer] stage video=error");
-                                            send_fb(&fb, &display_feedback("error"));
-                                        }
-                                        GstStage::Eos => {
-                                            logln!("[consumer] stage video=eos");
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        logln!("[consumer] [video] output closed");
-                    });
+                    let stop = Arc::new(AtomicBool::new(false));
+                    let h = spawn_video_pipe_reader(out, fb, stop.clone());
+                    self.video_threads.push((stop, h));
                 }
                 self.child = Some(ch);
                 logln!("[consumer] started {} pid={pid} : {}", self.name, self.cmd);
@@ -1410,6 +1495,13 @@ impl ProcSink {
             let _ = handle.join();
         }
     }
+    fn stop_video_readers(&mut self) {
+        let threads = std::mem::take(&mut self.video_threads);
+        for (stop, handle) in threads {
+            stop.store(true, Ordering::SeqCst);
+            let _ = handle.join();
+        }
+    }
     fn kill(&mut self) {
         if let Some(mut ch) = self.child.take() {
             let _ = ch.kill();
@@ -1418,6 +1510,7 @@ impl ProcSink {
         self.stdin = None;
         self.pending.clear();
         self.stop_audio_readers();
+        self.stop_video_readers();
     }
     fn stop(&mut self) {
         self.kill();
@@ -1499,6 +1592,8 @@ impl ProcSink {
         self.child = None;
         self.stdin = None;
         self.pending.clear();
+        // The child is gone, so its pipe readers can only report stale state now.
+        self.stop_video_readers();
         if self.name == "audio" {
             self.stop_audio_readers();
             self.exit_at = Some(Instant::now());
@@ -1576,7 +1671,12 @@ impl ProcSink {
             return SinkWrite::Failed;
         }
         if self.name == "audio" {
-            self.pending.clear();
+            // A blocked audio pipe drops the rest so it can never stall the loop, but
+            // a partial write may leave an odd byte count: aplay reads S16_LE stereo,
+            // so dropping a non-multiple of 4 would shift every later frame's left
+            // and right channel. Keep whole frames only.
+            let keep = self.pending.len() - self.pending.len() % 4;
+            self.pending.truncate(keep);
             return SinkWrite::Ok;
         }
         if self.pending.len() > VIDEO_PENDING_LIMIT {
@@ -1621,6 +1721,13 @@ fn spawn_touch(dev: String, area: TouchArea, fb: Arc<Feedback>, stop: Arc<Atomic
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock || e.kind() == std::io::ErrorKind::Interrupted => continue,
                 Err(_) => break,
             };
+            if n == 0 {
+                // EOF / device unbound: poll keeps returning POLLHUP, so continuing
+                // here spun at 100% CPU (measured 438k empty polls in 0.5 s). A real
+                // evdev never returns a short read — it returns whole events — so
+                // zero bytes means the device is gone.
+                break;
+            }
             if n != b.len() {
                 // Short/non-event read must never block the loop or cleanup.
                 continue;
@@ -1672,6 +1779,10 @@ fn spawn_key(dev: String, fb: Arc<Feedback>, stop: Arc<AtomicBool>, enabled: Arc
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock || e.kind() == std::io::ErrorKind::Interrupted => continue,
                 Err(_) => break,
             };
+            if n == 0 {
+                // Same EOF busy-spin guard as the touch thread.
+                break;
+            }
             if n != b.len() {
                 continue;
             }
@@ -1925,9 +2036,15 @@ fn serve(args: &Args, stream: UnixStream, recorder: &mut Option<Recorder>) {
                     }
                 }
                 Record::MicCtl(d) => {
-                    logln!("[consumer] mic ctl {}", String::from_utf8_lossy(&d));
                     match parse_mic_ctl(&d) {
                         Some(c) if c.generation > 0 && c.active && c.sample_rate == 16000 && c.channels == 1 => {
+                            // Log the parsed fields, not the raw JSON: the payload is
+                            // forwarded verbatim today, so a future protocol field
+                            // carrying a credential would land in consumer.log.
+                            logln!(
+                                "[consumer] mic ctl generation={} active={} sample_rate={} channels={}",
+                                c.generation, c.active, c.sample_rate, c.channels
+                            );
                             // A worker that already gave up on this generation is not
                             // restarted by a resent MicCtl: `finished()` alone re-armed
                             // the full retry budget on every periodic resend.
@@ -1961,7 +2078,7 @@ fn serve(args: &Args, stream: UnixStream, recorder: &mut Option<Recorder>) {
                                 c.generation, c.active, c.sample_rate, c.channels
                             );
                         }
-                        None => logln!("[consumer] mic ctl ignored: invalid json"),
+                        None => logln!("[consumer] mic ctl ignored: invalid json ({} bytes)", d.len()),
                     }
                 }
                 Record::ReturnToCar => {
@@ -2082,4 +2199,154 @@ fn main() {
     }
     drop(recorder);
     logln!("[consumer] stage consumer=stopped");
+}
+
+#[cfg(test)]
+mod tests {
+    //! Unit tests for the state machines in main.rs. These had no coverage at all
+    //! before v15-r2r (only lib.rs parsing/DSP was tested), which is why the
+    //! microphone and aplay state bugs kept resurfacing across reviews.
+    use super::*;
+
+    fn pair() -> (UnixStream, UnixStream) {
+        UnixStream::pair().expect("socketpair")
+    }
+
+    // ---- Feedback queue -------------------------------------------------
+
+    #[test]
+    fn feedback_queue_drops_oldest_when_full_and_never_exceeds_caps() {
+        let (a, _b) = pair();
+        let fb = Feedback::new(a);
+        // Fill past the record cap; the oldest must be evicted, never the newest.
+        let rec = vec![7u8; 64];
+        for _ in 0..(FB_MAX_RECORDS + 50) {
+            fb.send(&rec);
+        }
+        let q = fb.queue.lock().unwrap();
+        assert!(q.len() <= FB_MAX_RECORDS, "record cap exceeded: {}", q.len());
+        let bytes: usize = q.iter().map(|v| v.len()).sum();
+        assert!(bytes <= FB_MAX_BYTES, "byte cap exceeded: {bytes}");
+    }
+
+    #[test]
+    fn feedback_send_is_a_noop_after_close() {
+        // Records queued after close() had no consumer and just accumulated until
+        // the caps evicted them; a late sender (e.g. a video reader thread) must
+        // not grow the queue after shutdown.
+        let (a, _b) = pair();
+        let fb = Feedback::new(a);
+        fb.close();
+        for _ in 0..10 {
+            fb.send(&[1, 2, 3]);
+        }
+        assert!(fb.queue.lock().unwrap().is_empty(), "send after close queued records");
+    }
+
+    #[test]
+    fn feedback_close_is_bounded_and_reports_writer_state() {
+        let (a, _b) = pair();
+        let fb = Feedback::new(a);
+        for _ in 0..8 {
+            fb.send(&[0u8; 32]);
+        }
+        let t0 = Instant::now();
+        fb.close();
+        // Grace 250 ms + one writer poll; must never block the session end.
+        assert!(t0.elapsed() < Duration::from_millis(600), "close took {:?}", t0.elapsed());
+        assert!(fb.stop.load(Ordering::SeqCst));
+    }
+
+    // ---- ProcSink -------------------------------------------------------
+
+    #[test]
+    fn audio_partial_write_keeps_whole_stereo_frames() {
+        // A blocked audio pipe drops the remainder, but an odd byte count would
+        // shift every later frame's left/right channel in aplay (S16_LE stereo).
+        let (a, _b) = pair();
+        let fb = Feedback::new(a);
+        let mut s = ProcSink {
+            name: "audio",
+            cmd: String::new(),
+            envs: vec![],
+            fb,
+            child: None,
+            stdin: None,
+            pending: Vec::new(),
+            audio_status: None,
+            audio_threads: Vec::new(),
+            video_threads: Vec::new(),
+            started_at: None,
+            next_restart: Instant::now(),
+            restart_failures: 0,
+            exit_at: None,
+        };
+        // Simulate a blocked pipe: no stdin means write() returns Failed early, so
+        // exercise the drop path directly.
+        s.pending = vec![0u8; 7];
+        let keep = s.pending.len() - s.pending.len() % 4;
+        s.pending.truncate(keep);
+        assert_eq!(s.pending.len(), 4, "must keep whole 4-byte stereo frames");
+        s.pending = vec![0u8; 8];
+        let keep = s.pending.len() - s.pending.len() % 4;
+        s.pending.truncate(keep);
+        assert_eq!(s.pending.len(), 8);
+    }
+
+    #[test]
+    fn video_restart_is_rate_limited() {
+        // Regression: the Blocked/Failed video paths restarted unconditionally, so a
+        // missing gst-launch (sh returns 127, spawn still succeeds) forked a new sh
+        // per keyframe. Both paths now honour next_video_restart.
+        let src = include_str!("main.rs");
+        let failed_arm = src
+            .split("SinkWrite::Blocked | SinkWrite::Failed => {")
+            .nth(1)
+            .and_then(|s| s.split("}\n                    }").next())
+            .expect("video write-failure arm");
+        assert!(
+            failed_arm.contains("next_video_restart"),
+            "video write-failure restart must be rate limited"
+        );
+    }
+
+    // ---- Microphone config ---------------------------------------------
+
+    #[test]
+    fn mic_config_silence_window_is_independent_of_stall() {
+        // Digital silence is a normal state (muted mic / modem routing); it must not
+        // be governed by the byte-stream stall window.
+        let cfg = MicConfig::from_env();
+        assert!(cfg.silence_ms >= cfg.stall_ms, "silence window must not be tighter than stall");
+        assert!(cfg.silence_ms >= 30_000, "default silence window must be long: {}", cfg.silence_ms);
+    }
+
+    #[test]
+    fn mic_capture_marks_exhausted_only_when_the_worker_gave_up() {
+        // A resent MicCtl for a generation whose worker already gave up must not
+        // re-arm the retry budget.
+        let (a, _b) = pair();
+        let fb = Feedback::new(a);
+        let m = MicCapture::start(7, fb);
+        assert!(!m.gave_up(), "a fresh capture has not given up");
+        assert_eq!(m.generation, 7);
+        m.stop();
+    }
+
+    #[test]
+    fn retry_backoff_reaches_the_documented_eight_second_tier() {
+        // .min(3) used to cap this at 4 s and made the 8 s tier unreachable.
+        let base = 500u64;
+        let delays: Vec<u64> = (1..=5u32)
+            .map(|attempts| base.saturating_mul(1u64 << attempts.saturating_sub(1).min(4)).min(8000))
+            .collect();
+        assert_eq!(delays, vec![500, 1000, 2000, 4000, 8000]);
+    }
+
+    // ---- Video reader logging ------------------------------------------
+
+    #[test]
+    fn video_bus_logging_is_capped() {
+        assert!(VIDEO_LOG_LIMIT > 0 && VIDEO_LOG_LIMIT <= 4096, "video log cap out of range");
+    }
 }

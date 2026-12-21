@@ -36,6 +36,9 @@ use std::{collections::{BTreeMap,VecDeque},io::{Read,Write,ErrorKind},net::{Ipv4
     path::{Path,PathBuf},process::{Child,Command,Stdio},sync::atomic::{AtomicBool,Ordering},time::{Duration,Instant}};
 const IPC:usize=256*1024;
 const QUEUE:usize=256*1024;
+/// Radio events queued while a call() is in flight. Events carrying an fd are never
+/// evicted in favour of plain ones (see Radio::call).
+const RADIO_BACKLOG:usize=8;
 static STOP:AtomicBool=AtomicBool::new(false);
 static HANDOFF:AtomicBool=AtomicBool::new(false);
 extern "C" fn stop(_:i32){STOP.store(true,Ordering::Relaxed);}
@@ -193,7 +196,10 @@ fn persist_last_peer(identity:&Path,address:&str){
     let tmp=dir.join("last_peer.tmp");
     if let Ok(old)=std::fs::read_to_string(&path){if old.trim().eq_ignore_ascii_case(address){return;}}
     let result=(||->std::io::Result<()>{
-        std::fs::create_dir_all(dir)?;
+        // Identity::ensure normally created this directory 0700; if it is missing
+        // (manual cleanup, a different --identity parent) recreate it private
+        // rather than with the umask default, which is typically 0755.
+        if !dir.is_dir(){std::fs::create_dir_all(dir)?;std::fs::set_permissions(dir,std::fs::Permissions::from_mode(0o700))?;}
         let mut f=std::fs::OpenOptions::new().create(true).write(true).truncate(true).mode(0o600).open(&tmp)?;
         let _=f.set_permissions(std::fs::Permissions::from_mode(0o600));
         f.write_all(format!("{address}\n").as_bytes())?;
@@ -341,7 +347,28 @@ impl Radio{
     }
     fn call(&mut self,mut v:Value,timeout:Duration)->Result<Value>{self.next=self.next.checked_add(1).ok_or("radio request generation exhausted")?;v["id"]=self.next.into();self.send(&v)?;let until=Instant::now()+timeout;
         loop{if STOP.load(Ordering::Relaxed)&&!self.closed{return Err("radio preparation interrupted".into());}
-            if let Some(packet)=self.receive()?{if packet.value["id"].as_u64()==Some(self.next){if packet.fd.is_some(){return Err("radio operation rejected".into());}if packet.value["ok"]!=true{return Err(match packet.value["error"].as_str(){Some("outgoing business peer is not connected")=>"business_no_control".into(),Some("outgoing business connection unavailable")=>"business_unavailable".into(),Some(e) if e.starts_with("stage:")=>e.to_string(),_=>"radio operation rejected".into()});}return Ok(packet.value);}if self.pending.len()>=8{return Err("radio event backlog exceeds limit".into());}self.pending.push_back(packet);}if Instant::now()>=until{return Err("radio operation timeout".into());}std::thread::sleep(Duration::from_millis(5));}}
+            if let Some(packet)=self.receive()?{
+                if packet.value["id"].as_u64()==Some(self.next){
+                    if packet.fd.is_some(){return Err("radio operation rejected".into());}
+                    if packet.value["ok"]!=true{return Err(match packet.value["error"].as_str(){Some("outgoing business peer is not connected")=>"business_no_control".into(),Some("outgoing business connection unavailable")=>"business_unavailable".into(),Some(e) if e.starts_with("stage:")=>e.to_string(),_=>"radio operation rejected".into()});}
+                    return Ok(packet.value);
+                }
+                // An event that carries an fd (an RFCOMM descriptor from the phone)
+                // must not be dropped: the OwnedFd would close and the phone's
+                // connection attempt would be lost with no trace. Evict a plain
+                // event instead, and only fail when every queued event holds an fd.
+                if self.pending.len()>=RADIO_BACKLOG{
+                    if packet.fd.is_none(){return Err("radio event backlog exceeds limit".into());}
+                    match self.pending.iter().position(|p|p.fd.is_none()){
+                        Some(index)=>{self.pending.remove(index);self.pending.push_back(packet);}
+                        None=>return Err("radio event backlog exceeds limit".into()),
+                    }
+                }else{self.pending.push_back(packet);}
+            }
+            if Instant::now()>=until{return Err("radio operation timeout".into());}
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
     /// Print stage events that the radio worker emitted while a call was in
     /// flight; other pending events stay queued for the owner loop.
     fn emit_stages(&mut self){let mut keep=VecDeque::new();while let Some(p)=self.pending.pop_front(){if p.fd.is_none()&&p.value["event"]=="stage"{logln!("{}",p.value);}else{keep.push_back(p);}}self.pending=keep;}
@@ -592,7 +619,7 @@ impl Owner{
         }
         Ok(())
     }
-    fn stats(&mut self,force:bool)->Result<()>{if self.media.is_none()||!force&&self.last_poll.elapsed()<Duration::from_millis(250){return Ok(());}self.last_poll=Instant::now();
+    fn stats(&mut self)->Result<()>{if self.media.is_none()||self.last_poll.elapsed()<Duration::from_millis(250){return Ok(());}self.last_poll=Instant::now();
         // A dead media worker ends this projection, not the receiver: propagating
         // the IPC error used to exit the whole owner (and the watcher then restored
         // factory Bluetooth), turning a recoverable media fault into a dead session.
@@ -615,7 +642,7 @@ impl Owner{
                 let result=self.worker.call(&json!({"op":"dmsdp-display-resume","session":c.token}))?;pending(c,&result)?;
             }}
         }}
-        if force||self.last_stats.elapsed()>=Duration::from_secs(1){let mut out=state.clone();out["event"]="bridge_stats".into();out["session_epoch"]=self.epoch.into();logln!("{out}");self.last_stats=Instant::now();}
+        if self.last_stats.elapsed()>=Duration::from_secs(1){let mut out=state.clone();out["event"]="bridge_stats".into();out["session_epoch"]=self.epoch.into();logln!("{out}");self.last_stats=Instant::now();}
         if self.video_set&&state["video_ended"]==true{self.stop_projection();}Ok(())}
     fn stop_projection(&mut self){
         if self.closing{return;}self.closing=true;
@@ -629,7 +656,7 @@ impl Owner{
     fn run(&mut self)->Result<()>{let started=Instant::now();loop{
         if STOP.load(Ordering::Relaxed)||self.config.duration!=0&&started.elapsed()>=Duration::from_secs(self.config.duration){return Ok(());}
         for _ in 0..8{let Some(packet)=self.radio.poll()?else{break;};self.attach_radio(packet)?;}
-        self.accept()?;self.step_channels()?;self.stats(false)?;
+        self.accept()?;self.step_channels()?;self.stats()?;
         let mut fds=vec![libc::pollfd{fd:self.radio.fd.as_raw_fd(),events:libc::POLLIN,revents:0}];
         for l in &self.listeners{fds.push(libc::pollfd{fd:l.as_raw_fd(),events:libc::POLLIN,revents:0});}for c in &self.channels{fds.push(libc::pollfd{fd:c.fd.as_raw_fd(),events:libc::POLLIN|if c.output.is_empty(){0}else{libc::POLLOUT},revents:0});}unsafe{libc::poll(fds.as_mut_ptr(),fds.len() as libc::nfds_t,10);}
     }}

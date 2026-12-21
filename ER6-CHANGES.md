@@ -478,3 +478,60 @@ hicar-consumer 841,224 B sha256 `773d3a6780b2aa768f45d9be821dba4fa3de3dbe5a28edf
 新包 `hicar/er6-hellocar-m3-20261221q.tar.gz` 12.7 MB，sha256
 `689cf71f80f4e7acc0456e00e58bbf9363d6f574b36cef198c88ec8992e1c86c`；回滚包 i–p 与 h 保留。
 **未实车验证；P2/P3 共 34 条未修（详见报告）。**
+
+## 2026-12-21 v15-r2r：报告剩余 P2/P3 修复（电脑侧；未实车验证）
+
+r2q 修了 P0 + P1；本轮把报告里剩下的 P2/P3 也做掉。**仍未实车验证。**
+
+**P2**
+- evdev EOF 忙等：touch/key 读线程 `read()` 返回 0 时 `continue`，而 `poll` 持续报 POLLHUP →
+  实测 0.5 秒 43.8 万次空转、吃满一个核。两条线程都改为 0 字节即 EOF 退出；新增测试
+  断言退出后进程 CPU 低于单核 25%。
+- 视频 stdout reader detached：跨重启无法 join，旧 pipeline 的 display-status 会覆盖新 pipeline
+  的，且持有 `Arc<Feedback>` 越过 `fb.close()`。改为保存 stop 标志 + JoinHandle（与音频一致）、
+  非阻塞 poll、每 pipeline 日志上限 256 条。
+- 音频 reader 停止时的 drain 无上界（与 `read_pipe_bounded` 的 200 ms 不一致），孙进程持续写会
+  让 `stop_audio_readers()` 的 join 永不返回。加 200 ms deadline。
+- 音频部分写丢弃剩余字节可能破坏 s16le 立体声对齐（pipe 部分写不保证 4 的倍数）。改为按 4 字节
+  对齐截断。
+- `live.rs push()` 队列溢出后缺 `return`：`disconnect()` 清空队列后仍把记录推入，队列与字节计数
+  不自洽，且 `media()` 会在已死的 socket 上标记 `established`。改为返回 false 并丢弃。
+- radio 事件积压超过 8 条会丢弃携带 fd 的 `rfcomm` 事件（`OwnedFd` 关闭 → 手机连接尝试丢失且
+  无痕迹）。改为：带 fd 的事件不被普通事件挤掉，只在全部排队事件都带 fd 时才报错。
+- `persist_last_peer` 目录用 umask 默认（通常 0755）兜底创建，改为 0700。
+
+**P3**
+- `Feedback::send` 不检查 `stop`：close 之后入队无消费者的队列。改为 no-op（**这条是新写的
+  单元测试抓出来的**）。
+- `close()` 上界实测 310–320 ms，超出文档的 ~300 ms。改为从 grace 里预留 writer 的 poll 窗口。
+- `hotspot_ipv4_ready` 是死代码且硬编码 192.168.49.1，而 `admit_peer` 按前三段判断"同一热点"。
+  改为接线到 `hotspot()`、按实际地址校验，非 /24 时 `network_ready` 阶段失败
+  （`hotspot_prefix_not_24`）——比删除更有价值，因为前提本身需要验证。
+- **consumer crate 进 CI**：`tools/build.sh` 增加 `er6-consumer` 的 `cargo test/build --locked`
+  （含 armv7 target），并提交 `er6-consumer/Cargo.lock`。此前 v15 的麦克风与 aplay 状态机
+  从未在 CI 构建或测试。
+- **`main.rs` 新增 9 个单元测试**（feedback 队列/aplay 帧对齐/视频重启节流/mic 配置/退避档位/
+  视频日志上限）。此前 1981 行状态机逻辑零单测，这是状态机 bug 反复出现的根因。
+- DSP 每帧两次堆分配（50 次/秒）改为原地处理；固定增益路径改用与 AGC 相同的软限幅
+  （原为 30000 硬截断，会削顶产生谐波）。
+- 录制器单路失败：原条件要求 video 和 audio **都**未打开才重试，video 成功而 audio 失败时
+  audio 永不重试且不计入预算。改为各自独立重试。
+- MicCtl 日志改为打印解析后的字段，不打印原始 JSON（上游协议若加凭据字段会泄漏）。
+- 删除死参数 `stats(force)`（唯一调用点恒为 false，`stop_projection` 已 `take()` 掉 media，
+  无法再取真实状态）与 `control_connect` 里冗余的时间戳（`Dial::ready()` 自带 `HANDSHAKE_TIMEOUT`，
+  原先有两处超时来源）。
+- `return_projection_feedback()` 补注释说明：接收端处理该消息，但 consumer 侧尚无触发路径。
+
+**测试（home-ai，fake/合成，非实车，作者报告）**
+hellocar `--lib` 82/82；hicar-consumer `--lib` 18/18 + **bin 9/9（新增）**；backend/live/hisight/
+dmsdp/identity-init harness PASS；`test-consumer-mic.py` 30/30；`test-consumer-audio.py` 6/6；
+`test-consumer-input.py` 2/2（含新增 EOF 忙等场景）；`test-audiokeep.py` 8/8；
+`test-hellocar-session.py` 19/19。**新增的 EOF 忙等测试已确认回退修复后失败。**
+**未验证**：ARMv7 交叉编译成功，但 qemu `spawn-selftest` 仍受本机 binfmt_misc 不可写限制，
+`consumer_tests2.py` 未跑（与 r2q 相同）。
+
+**Artifacts**：hellocar 1,363,204 B sha256 `28c5a8e74df32f0e53203fefe393d8d237a9275d63696fcba7e3c5e65208a276`；
+hicar-consumer 838,676 B sha256 `4e1a601a256c83a4282f17f5d364ef5dd203a4fd58a60a8cc8d77a7979fbee37`；
+新包 `hicar/er6-hellocar-m3-20261221r.tar.gz` 12.7 MB，sha256
+`34ae21a209f72b4a58a17abcc95f578aaf8b36e700ace2add63e83998403e6b9`；回滚包 i–q 与 h 保留。
+**未实车验证。**

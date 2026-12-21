@@ -22,6 +22,10 @@ cmake --build .build/native-host --parallel 4
 "$python" native/test_pake.py .build/native-host/libhellocar_hichain.so
 HELLOCAR_AUDIO_TEST_BINARY=/usr/bin/ffmpeg cargo +"$RUST_VERSION" test --locked
 cargo +"$RUST_VERSION" build --locked
+# er6-consumer is a separate crate (not a workspace member) with its own lockfile;
+# without this it was never built or tested in CI, which is how the v15 microphone
+# and aplay state-machine regressions reached the car untested.
+(cd er6-consumer && cargo +"$RUST_VERSION" test --locked && cargo +"$RUST_VERSION" build --locked)
 host=target/debug/hellocar
 for suite in test-hicar-rust test-hicar-rust-hisight test-hicar-rust-dmsdp \
              test-hicar-rust-live test-hicar-rust-radio test-hicar-rust-backend \
@@ -31,11 +35,13 @@ done
 "$python" tools/test-hicar-rust-auth.py "$host" .build/native-host/libhellocar_hichain.so
 "$python" tools/test-hicar-rust-session.py "$host" .build/native-host/libhellocar_hichain.so
 cargo +"$RUST_VERSION" build --release --locked
+(cd er6-consumer && cargo +"$RUST_VERSION" build --release --locked)
 cmake -S native -B .build/native-armv7 -G Ninja \
   -DSOURCE_ROOT="$root/.build/native-sources" -DCMAKE_BUILD_TYPE=Release \
   -DCMAKE_TOOLCHAIN_FILE="$root/native/armhf.cmake"
 cmake --build .build/native-armv7 --parallel 4
 cargo +"$RUST_VERSION" build --release --locked --target armv7-unknown-linux-gnueabihf
+(cd er6-consumer && cargo +"$RUST_VERSION" build --release --locked --target armv7-unknown-linux-gnueabihf)
 python3 tools/package.py --arch x86_64 --binary target/release/hellocar \
   --native .build/native-host/libhellocar_hichain.so --sources .build/native-sources
 python3 tools/package.py --arch armv7 --binary target/armv7-unknown-linux-gnueabihf/release/hellocar \
