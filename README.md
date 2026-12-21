@@ -1,6 +1,6 @@
 # ER6 车机作业包（macOS / DSH）
 
-2020 款荣威 ER6（车机 V3.1.0 / 770883P，Linux 4.4.84 ARMv7）的公开作业材料。给 macOS 上的 DSH 用：**先读 [HANDOFF-MAC-DSH.md](HANDOFF-MAC-DSH.md)**，照第 4、5 节执行（阶段 1 取 root + HiCar 车机只读核对）。
+2020 款荣威 飞凡ER6（车机Alios 斑马系统V3.1.0 / 770883P，Linux 4.4.84 ARMv7）的公开作业材料。给 DSH 用：**先读 [HANDOFF-MAC-DSH.md](HANDOFF-MAC-DSH.md)**，照第 4、5 节执行（阶段 1 取 root + HiCar 车机只读核对）。
 
 ## 演示视频
 
