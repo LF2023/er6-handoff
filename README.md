@@ -63,7 +63,7 @@ https://github.com/user-attachments/assets/47529d42-cb40-4205-aafa-818eeccdcc8f
 ## 相关仓库
 
 - `https://github.com/LF2023/er6play` — `banma-er6-linuxplay` 的 fork（root-tools 全量源码、LinuxPlay 适配源码、补丁、releases）
-- `https://github.com/lampofaladdin/banma-er6-linuxplay` — ER6 的 LinuxPlay（无线 CarPlay）适配记录，同一台车的另一条路线（ER6 HiCar 的适配资料已提到它的 PR：pull/1）
+- `https://github.com/lampofaladdin/banma-er6-linuxplay` — ER6 的 LinuxPlay 适配记录，**适配苹果手机（iPhone）的无线 CarPlay**；同一台车的另一条路线，和本项目的华为 HiCar 互斥（ER6 HiCar 的适配资料已提到它的 PR：pull/1）
 - `https://github.com/Aki894/HelloCar` — HelloCar（Linux 无线 HiCar 接收端；当前候选包 v16 对应提交 `caecafe`）
 
 ## 不在本仓库里的
