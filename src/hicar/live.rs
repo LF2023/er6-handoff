@@ -421,6 +421,10 @@ impl Engine{
                 if stage=="failed"&&!will_retry&&self.mic_service.is_some(){
                     if self.mic_recoveries<MIC_RECOVERY_LIMIT{
                         self.mic_recoveries+=1;
+                        // Clear any pending uplink-failure retry: restart_microphone()
+                        // succeeds here, and leaving the timer would make retry_microphone()
+                        // restart the encoder a second time.
+                        self.mic_retry=None;
                         if self.restart_microphone().is_ok(){
                             logln!("{}",json!({"event":"microphone_recovered","reason":"consumer_gave_up","attempts":self.mic_recoveries}));
                         }else{
@@ -505,6 +509,43 @@ fn audio_port_allowed(ports:&BTreeMap<String,u16>,role:u8,port:u16,call_stream:b
     assert_eq!(engine.link.queue.iter().filter(|p|p.kind==8).count(),1);assert!(engine.audio_ready);assert!(engine.link.active);assert!(engine.link.audio);assert_eq!(engine.link.audio_role,3);
     let packet=&engine.link.queue.back().unwrap().wire;assert_eq!(packet.len(),16);assert_eq!(&packet[4..8],&[8,0,0,0]);
     engine.feedback(json!({"type":"return-projection"}));assert_eq!(engine.return_projection,1);assert!(engine.link.wait_key);assert_eq!(engine.audio_generation,generation);assert!(engine.audio_ready);assert!(engine.link.audio);
+}
+#[test]fn consumer_giving_up_makes_the_receiver_issue_a_new_generation(){
+    // Regression (v15-r2s review): the consumer gives up after its retry budget and
+    // then ignores any resent MicCtl for that generation, waiting for a new one — but
+    // mic_generation only advanced on the receiver's own uplink faults, and a dead
+    // parecord leaves the uplink healthy. Nothing produced a new generation, so the
+    // microphone stayed dead for the whole projection.
+    let mut config=json!({"local_ip":"127.0.0.1","peer_ip":"127.0.0.1","audio_binary":"/unused-audio","live_socket":"/unused-live","key":"03030303030303030303030303030303"});
+    let mut engine=Engine::new(&mut config).unwrap();
+    engine.mic_service=Some("mic1".into());
+    engine.mic_port=Some(4000); // restart_microphone() fails (no encoder binary here).
+    let before=engine.mic_generation;
+    engine.feedback(json!({"type":"mic-status","stage":"failed","generation":9,"reason":"source_missing","attempts":6,"will_retry":false}));
+    assert_eq!(engine.mic_recoveries,1,"a gave-up consumer must trigger one recovery");
+    assert!(engine.mic_retry.is_some(),"a failed recovery falls back to the uplink-failure retry");
+    // will_retry=true must NOT trigger recovery: the consumer is still working on it.
+    let mut config2=json!({"local_ip":"127.0.0.1","peer_ip":"127.0.0.1","audio_binary":"/unused-audio","live_socket":"/unused-live","key":"03030303030303030303030303030303"});
+    let mut e2=Engine::new(&mut config2).unwrap();
+    e2.mic_service=Some("mic1".into());
+    e2.feedback(json!({"type":"mic-status","stage":"failed","generation":9,"reason":"source_missing","attempts":2,"will_retry":true}));
+    assert_eq!(e2.mic_recoveries,0,"a retrying consumer must not trigger recovery");
+    // No mic service (the phone never asked) must not trigger one either.
+    let mut config3=json!({"local_ip":"127.0.0.1","peer_ip":"127.0.0.1","audio_binary":"/unused-audio","live_socket":"/unused-live","key":"03030303030303030303030303030303"});
+    let mut e3=Engine::new(&mut config3).unwrap();
+    e3.feedback(json!({"type":"mic-status","stage":"failed","generation":9,"reason":"source_missing","attempts":6,"will_retry":false}));
+    assert_eq!(e3.mic_recoveries,0,"recovery needs an active microphone service");
+    let _=before;
+}
+#[test]fn mic_recovery_is_bounded(){
+    let mut config=json!({"local_ip":"127.0.0.1","peer_ip":"127.0.0.1","audio_binary":"/unused-audio","live_socket":"/unused-live","key":"03030303030303030303030303030303"});
+    let mut engine=Engine::new(&mut config).unwrap();
+    engine.mic_service=Some("mic1".into());
+    for _ in 0..(MIC_RECOVERY_LIMIT+2){
+        engine.mic_retry=None;
+        engine.feedback(json!({"type":"mic-status","stage":"failed","generation":9,"reason":"source_missing","attempts":6,"will_retry":false}));
+    }
+    assert_eq!(engine.mic_recoveries,MIC_RECOVERY_LIMIT,"a permanently broken source must not restart forever");
 }
 #[test]fn consumer_mic_and_audio_feedback_updates_status(){
     let mut config=json!({"local_ip":"127.0.0.1","peer_ip":"127.0.0.1","audio_binary":"/unused-audio","live_socket":"/unused-live","key":"03030303030303030303030303030303"});
