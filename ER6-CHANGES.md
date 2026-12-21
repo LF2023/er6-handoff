@@ -576,3 +576,47 @@ hicar-consumer 838,540 B sha256 `d2561a73e081425c79be6f9e1dc35cf3b3e21b098d2e303
 新包 `hicar/er6-hellocar-m3-20261221s.tar.gz` 12.7 MB，sha256
 `e6340abbdb89502872303234f645e25f480fd60c0588479e568e215216951da3`；回滚包 i–r 与 h 保留。
 **未实车验证。**
+
+## 2026-12-21 v15-r2t：Codex 对包 s 独立复审的 P1/P2 修复（电脑侧；未实车验证）
+
+Codex 独立复审了包 s（它在 home-ai 上实际编译并运行测试，含变异测试），结论
+"需要再修"：未发现新的 P0，10 条 P1、10 条 P2。全部已处理。
+
+**P1（10 条）**
+1. **音频背压无界增长**（r2r 引入）：管道阻塞时保留全部积压——按 4 字节对齐截断在已对齐
+   时什么都没丢，实测 1000 块后 3,470,984 B 积压，恢复后还会播放过期音频。改为只保留补齐
+   aplay 当前帧所需的后缀。原"测试"复制了被测公式，现用真实子进程持管道，回退后复现同一数字。
+2. **返回原车后迟到 PCM 重启 aplay**（r2q 引入）：`stop_audio_output()` 把 `next_restart`
+   设为 now 而 `audio_on` 仍为 true。修时暴露第二个 bug：`return_to_car` 不设
+   `source_active`，导致后续 resume 跳过恢复分支、音频永久关闭。
+3. **deferred 旧记录覆盖新状态**（r2s 引入）：`session()` 假设 deferred 永远更新。
+4. **麦克风恢复的 5 个子问题**（r2s 引入）：序号/时钟未从工作 uplink 取；未校验
+   报告的 generation（迟到重复反馈会重建健康 encoder）；generation 先于 encoder 递增；
+   恢复预算不重置；达上限只写日志而 uplink 继续跑。
+5. **长期静音后采集不恢复**（r2s 引入）：生产接收端没有周期重发 MicCtl，测试却手动重发。
+   改为静音只报告一次、采集继续；源死仍由字节流 stall 检测。
+6. **视频回滚丢麦克风状态**（r2s 引入）；7. **`Feedback::close()` 丢唤醒**
+   （r2q 引入）；8. **运行中轮转日志后写入者继续写 `.1`**（r2q 引入，watcher 改原地截断，
+   BusyBox ash 实测）；9. **状态每轮从零推断会遗忘长期会话**（r2q 引入，改为增量 +
+   检测日志缩小）；10. **release 重试可能删掉已重建的槽**（r2s 引入）。
+
+**P2（10 条）**：单一 FIFO radio 队列（保序 + fd 优先）；AudioWatch 两条竞态；
+热点前缀故障被二次改报为蓝牙异常；耗尽判断的并发窗口；CID 刷新误触发首次超时；
+关闭中的 channel 挡住重连；视频 stderr 错误未达 owner；`audio_last_line` 末行无换行时
+少算一行（实测）；进程识别匹配 argv 任意位置（r2s 引入，改为只认程序位置，
+`vi`/`tail`/`grep` 不再误匹配）；audiokeep 多值控件只存第一个通道 + `cset_rc` 被覆盖。
+
+**未复现的一项**：P1-7 是时序竞态，Codex 用调度插桩触发；我用同样方法两次都未触发，
+该修复基于代码推理而非实测。
+
+**测试**：hellocar `--lib` 90/90；consumer `--lib` 18/18 + bin 10/10；backend/live/hisight/
+dmsdp/identity-init harness PASS；radio contracts-only 18/18；`test-consumer-mic.py` 32/32；
+`test-consumer-audio.py` 6/6；`test-consumer-input.py` 2/2；`test-audiokeep.py` 8/8；
+`test-hellocar-session.py` 20/20。
+**未验证**：qemu `spawn-selftest` / `consumer_tests2.py` 仍受本机 binfmt_misc 不可写限制。
+
+**Artifacts**：hellocar 1,367,300 B sha256 `846dd3ea10f1a26212521d89d8039416940bc0b5f9aa456f6e591651ee757556`；
+hicar-consumer 844,320 B sha256 `34f7315a0a3a2b05dc9f2626adfbc3ed272ddbcbf92f5aae1de015f43b851e3d`；
+新包 `hicar/er6-hellocar-m3-20261221t.tar.gz` 13,318,555 B，sha256
+`5a6be28f4ba5e0781f2078cd34e28e576425ef4e61f7ac7821ed9bb0e8d66ad9`；回滚包 i–s 与 h 保留。
+**未实车验证。**
