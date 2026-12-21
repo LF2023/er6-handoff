@@ -669,6 +669,12 @@ impl Owner{
     /// release could never connect again. Retry once with a longer deadline, then log.
     fn release_radio_slot(&mut self,stream:&str,device:&str){
         for attempt in 0..2{
+            // A retry must not release a slot the phone has already re-created: the
+            // first request may have been executed and the phone reconnected in the
+            // meantime, and the worker removes slots by (stream, device) with no
+            // instance identity. If a channel for this pair exists again, the slot is
+            // new and must be left alone.
+            if self.channels.iter().any(|c|c.radio_stream.as_deref()==Some(stream)&&c.device.as_deref()==Some(device)){return;}
             let timeout=if attempt==0{Duration::from_secs(1)}else{Duration::from_secs(3)};
             if self.radio.call(json!({"op":"release","stream":stream,"device":device}),timeout).is_ok(){return;}
         }
