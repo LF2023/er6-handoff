@@ -272,6 +272,18 @@ fn prepare_failure(error:&str)->(&'static str,&'static str){
         e if e.starts_with("interface ")&&e.ends_with("is not an AP/P2P-GO hotspot")=>("network_ready","hotspot_interface_invalid"),
         e if e.starts_with("hotspot frequency ")&&e.ends_with("is not 5 GHz")=>("network_ready","hotspot_not_5ghz"),
         e if e.starts_with("HELLOCAR_AP_FREQ ")||e.starts_with("HELLOCAR_AP_CHANNEL ")=>("network_ready","ap_frequency_override_invalid"),
+        // fail_stage() already classified and emitted this; re-mapping it would report a
+        // network fault as a Bluetooth one (Codex P2-3) and mislead on-site debugging.
+        e if e.starts_with("stage:")=>{
+            let mut parts=e.splitn(3,':');
+            let _=parts.next();
+            let stage=parts.next().unwrap_or("");
+            let reason=parts.next().unwrap_or("");
+            match (stage,reason){
+                ("network_ready","hotspot_prefix_not_24")=>("network_ready","hotspot_prefix_not_24"),
+                _=>("bluetooth_ready","adapter_or_bus_unavailable"),
+            }
+        }
         _=>("bluetooth_ready","adapter_or_bus_unavailable"),
     }
 }
@@ -942,6 +954,8 @@ pub fn run(fd:i32)->Result<()>{#[cfg(unix)]{linux::run(fd)}#[cfg(not(unix))]{let
         assert_eq!(prepare_failure("invalid hotspot client address"),("network_ready","hotspot_client_ip_invalid"));
         assert_eq!(prepare_failure("interface p2p-wlan0-0 is not an AP/P2P-GO hotspot"),("network_ready","hotspot_interface_invalid"));
         assert_eq!(prepare_failure("cannot connect system D-Bus"),("bluetooth_ready","adapter_or_bus_unavailable"));
+        // fail_stage() output must not be re-mapped into a Bluetooth fault.
+        assert_eq!(prepare_failure("stage:network_ready:hotspot_prefix_not_24"),("network_ready","hotspot_prefix_not_24"));
     }
     #[test]fn hotspot_frequency_never_replaces_a_reported_reading(){
         assert_eq!(resolve_hotspot_freq(Some(("wpa-status",5745)),None,None),Ok((5745,"wpa-status")));

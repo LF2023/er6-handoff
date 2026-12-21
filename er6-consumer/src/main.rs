@@ -1234,6 +1234,13 @@ fn set_audio_stage(status: &Option<Arc<Mutex<AudioWatch>>>, stage: &str, reason:
     if g.stage == stage && g.reason == reason {
         return false;
     }
+    // The stdout and stderr readers race on this one watch. A classified error is the
+    // most specific thing we know, so neither a later "opened" (stdout saw the open
+    // banner) nor "alive" may overwrite it — that turned device_busy into a generic
+    // state and lost the reason in the feedback.
+    if g.stage == "error" && !g.reason.is_empty() && matches!(stage, "opened" | "alive" | "starting") {
+        return false;
+    }
     g.stage = stage.to_string();
     g.reason = reason.to_string();
     true
@@ -1624,15 +1631,19 @@ impl ProcSink {
         self.report_audio_status();
     }
     fn audio_write_failed(&mut self) {
+        self.kill();
+        self.started_at = None;
+        self.exit_at = None;
+        // Read the classification AFTER kill(): its drain can surface a real error
+        // (device_busy, permission_denied) from what aplay printed before it died.
+        // Deciding from a snapshot taken before the kill overwrote that with the
+        // generic write_failed (Codex P2-2).
         let mut had_classified = false;
         if let Some(st) = &self.audio_status {
             if let Ok(g) = st.lock() {
                 had_classified = g.stage == "error" && !g.reason.is_empty();
             }
         }
-        self.kill();
-        self.started_at = None;
-        self.exit_at = None;
         if !had_classified {
             let _ = set_audio_stage(&self.audio_status, "error", "write_failed");
         }
