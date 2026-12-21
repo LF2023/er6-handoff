@@ -1,10 +1,8 @@
 # 荣威 飞凡ER6 车机系统升级华为HiCar作业包（macOS / DSH）
 
-## 演示视频
+![ESP32-S3 开发板](media/esp32-s3-devkitc-1.png)
 
-![演示预览](media/er6-hicar-demo.gif)
-
-[直接打开视频](media/er6-hicar-demo.mp4)（31 秒，608×1080 H.264，5.2 MB）：车上装的 v13 包，ER6 车机 960×1280 竖屏 HiCar 投屏 + 触摸操作。
+（ESP32-S3-DevKitC-1 开发板，图片来自 Espressif 文档）
 
 **工具列表**
 
@@ -13,10 +11,12 @@
 3. 笔记本电脑
 4. 手机（华为，开 HiCar）
 
+## 演示视频
 
-![ESP32-S3 开发板](media/esp32-s3-devkitc-1.png)
+![演示预览](media/er6-hicar-demo.gif)
 
-（ESP32-S3-DevKitC-1 开发板，图片来自 Espressif 文档）
+[直接打开视频](media/er6-hicar-demo.mp4)（31 秒，608×1080 H.264，5.2 MB）：车上装的 v13 包，ER6 车机 960×1280 竖屏 HiCar 投屏 + 触摸操作。
+
 ## 重启车机
 
 同时按住下面三个键不放（方向盘左侧两个键 + 中控台下方一个键，红圈处），直到屏幕黑屏——会进入「斑马刷机系统 版本：03」菜单：
