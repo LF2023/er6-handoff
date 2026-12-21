@@ -1,4 +1,4 @@
-# 荣威 飞凡ER6 车机系统升级华为HiCar作业包（macOS / DSH）
+# 荣威 飞凡ER6 车机系统升级华为HiCar作业包
 
 ![ESP32-S3 开发板](media/esp32-s3-devkitc-1.png)
 
