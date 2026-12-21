@@ -1,5 +1,11 @@
 # 荣威 飞凡ER6 车机系统升级华为HiCar作业包
 
+## 演示视频
+
+![演示预览](media/er6-hicar-demo.gif)
+
+[直接打开视频](media/er6-hicar-demo.mp4)（31 秒，608×1080 H.264，5.2 MB）：车上装的 v13 包，ER6 车机 960×1280 竖屏 HiCar 投屏 + 触摸操作。
+
 ![ESP32-S3 开发板](media/esp32-s3-devkitc-1.png)
 
 （ESP32-S3-DevKitC-1 开发板，图片来自 Espressif 文档）
@@ -10,12 +16,6 @@
 2. DeepSeek Harness（AI agent）—— 人只要把工具准备好，剩下的交给它
 3. 笔记本电脑
 4. 手机（华为，开 HiCar）
-
-## 演示视频
-
-![演示预览](media/er6-hicar-demo.gif)
-
-[直接打开视频](media/er6-hicar-demo.mp4)（31 秒，608×1080 H.264，5.2 MB）：车上装的 v13 包，ER6 车机 960×1280 竖屏 HiCar 投屏 + 触摸操作。
 
 ## 重启车机
 
