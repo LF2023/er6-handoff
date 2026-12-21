@@ -4,7 +4,7 @@
 
 ## 演示视频
 
-<video src="media/er6-hicar-demo.mp4" controls muted width="320"></video>
+https://github.com/user-attachments/assets/47529d42-cb40-4205-aafa-818eeccdcc8f
 
 [直接打开视频](media/er6-hicar-demo.mp4)（31 秒，608×1080 H.264，5.2 MB）：车上装的 v13 包，ER6 车机 960×1280 竖屏 HiCar 投屏 + 触摸操作。
 
