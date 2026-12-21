@@ -294,7 +294,18 @@ impl Feedback {
             }
             thread::sleep(Duration::from_millis(5));
         }
-        self.stop.store(true, Ordering::SeqCst);
+        // Set stop while holding the queue mutex. Doing it after releasing it races
+        // with the writer: it can observe stop=false, then close() sets it and
+        // notifies, and only then does the writer enter cv.wait() — the wakeup is
+        // lost and close() blocks in join() forever (Codex reproduced this with a
+        // scheduling delay). The writer checks stop under the same lock before
+        // waiting, so taking the lock here makes the two mutually exclusive.
+        if let Ok(mut q) = self.queue.lock() {
+            self.stop.store(true, Ordering::SeqCst);
+            drop(q);
+        } else {
+            self.stop.store(true, Ordering::SeqCst);
+        }
         self.cv.notify_all();
         if let Ok(mut w) = self.writer.lock() {
             if let Some(h) = w.take() {
@@ -622,6 +633,7 @@ fn mic_fail(reason: &str, status: Option<String>) -> MicSessionEnd {
 }
 
 struct MicStream {
+    silence_reported: bool,
     blocks: u64,
     bytes: u64,
     valid_blocks: u64,
@@ -632,7 +644,7 @@ struct MicStream {
 
 impl MicStream {
     fn new() -> Self {
-        Self { blocks: 0, bytes: 0, valid_blocks: 0, started: false, next_log: 500, last_valid: Instant::now() }
+        Self { silence_reported: false, blocks: 0, bytes: 0, valid_blocks: 0, started: false, next_log: 500, last_valid: Instant::now() }
     }
     fn feed(&mut self, dsp: &mut MicDsp, data: &[u8], fb: &Arc<Feedback>, generation: u64, started_at: Instant) {
         dsp.process(data, |frame| {
@@ -648,6 +660,7 @@ impl MicStream {
             if valid {
                 self.valid_blocks += 1;
                 self.last_valid = Instant::now();
+                self.silence_reported = false;
             }
             let pts_us = started_at.elapsed().as_micros().min(u64::MAX as u128) as u64;
             match microphone_record(generation, frame, pts_us) {
@@ -843,15 +856,23 @@ fn run_mic_session(
             reason = "stalled".into();
             break;
         } else if cfg.silence_ms > 0
+            && !stream.silence_reported
             && now.duration_since(stream.last_valid) >= Duration::from_millis(cfg.silence_ms)
         {
-            // All-zero PCM for a long time is reported separately: digital silence is
-            // a normal state while the mic is muted or routed to the modem path, and
-            // tearing the capture down on it would cut the uplink mid-call. Only a
-            // much longer window (HELLOCAR_MIC_SILENCE_MS, default 60 s; 0 = never)
-            // is treated as a fault.
-            reason = "silence".into();
-            break;
+            // All-zero PCM for a long time is a normal state (mic muted or routed to
+            // the modem path), so it must NOT end the capture: nothing in the
+            // production receiver re-sends MicCtl periodically, so tearing the worker
+            // down here left the microphone dead until the phone started a new service
+            // (Codex P1-5). A genuinely dead source is still caught by the byte-stream
+            // stall check above. Report once and keep capturing; the flag clears as
+            // soon as non-zero PCM returns.
+            stream.silence_reported = true;
+            stream.last_valid = Instant::now();
+            logln!(
+                "[consumer] stage mic=silence generation={generation} blocks={} (capture continues)",
+                stream.blocks
+            );
+            send_fb(fb, &mic_status_feedback("stopped", generation, "silence", 0, false));
         }
         if let Some(at) = exit_at {
             if now.duration_since(at) >= Duration::from_millis(150) {

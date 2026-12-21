@@ -375,7 +375,17 @@ impl Engine{
         if frame.len()>MAX_VIDEO{self.invalid+=1;self.link.recover();return;}
         let activating=!self.link.active;if activating{if !key{return;}self.link.session(true);}
         if self.link.media(2,&frame,now_us(),key){self.video_frames+=1;self.epoch_video_frames+=1;if key{self.key_frames+=1;}}
-        else if activating{self.link.session(false);}
+        else if activating{
+            // Rolling the display link back must not silently drop the microphone: the
+            // phone still has a microphone service and the Engine still holds
+            // mic_service/uplink, but session(false) took the Link-side MicCtl with it,
+            // so the reconnect had nothing to re-send and the picture came back with no
+            // microphone. Re-issue it from the business state that survived.
+            self.link.session(false);
+            if self.mic_service.is_some()&&self.uplink.is_some(){
+                self.link.microphone(self.mic_generation,true);
+            }
+        }
     }
     fn read_video(&mut self){
         let mut ended=false;let mut bytes=[0u8;65536];if let Some(socket)=self.video.as_mut(){for _ in 0..4{match socket.read(&mut bytes){
