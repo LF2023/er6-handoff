@@ -517,12 +517,12 @@ impl Owner{
                 // error used to bubble out of run() and exit the whole receiver.
                 if !matches!(stream,"control"|"business")||self.config.peer.as_ref().is_some_and(|p|p!=&address)||self.config.excluded.contains(&address){
                     drop(packet.fd);
-                    let _=self.radio.call(json!({"op":"release","stream":stream,"device":device}),Duration::from_secs(1));
+                    self.release_radio_slot(stream,&device);
                     event("rfcomm_descriptor_rejected",self.epoch);
                     return Ok(());
                 }
                 let fd=packet.fd.ok_or("missing RFCOMM descriptor")?;
-                if self.channels.len()>=8||self.channels.iter().any(|c|c.radio_stream.as_deref()==Some(stream)){let _=self.radio.call(json!({"op":"release","stream":stream,"device":device}),Duration::from_secs(1));return Ok(());}
+                if self.channels.len()>=8||self.channels.iter().any(|c|c.radio_stream.as_deref()==Some(stream)){self.release_radio_slot(stream,&device);return Ok(());}
                 if self.config.peer.is_none(){self.config.peer=Some(address.clone());emit(json!({"event":"target_selected","address":address,"session_epoch":self.epoch}));}
                 let kind=if stream=="business"{Kind::Business}else{Kind::Nearby};
                 if kind==Kind::Business{self.stop_projection();self.auth_close();self.next_epoch()?;self.auth=Some(num(&self.worker.call(&json!({"op":"auth-open"}))?,"generation")?);}
@@ -635,7 +635,7 @@ impl Owner{
             },
             Kind::Control|Kind::Sight=>{self.stop_projection();},Kind::Data=>{},
         }
-        if let (Some(stream),Some(device))=(&c.radio_stream,&c.device){let _=self.radio.call(json!({"op":"release","stream":stream,"device":device}),Duration::from_secs(1));}
+        if let (Some(stream),Some(device))=(&c.radio_stream,&c.device){self.release_radio_slot(stream,device);}
     }
     fn step_channels(&mut self)->Result<()>{
         let count=self.channels.len();
@@ -659,6 +659,20 @@ impl Owner{
             else{self.channels.push(c);}
         }
         Ok(())
+    }
+    /// Tell the radio worker to drop its (stream, device) slot.
+    ///
+    /// The worker only ever removes the slot and returns Ok, so a failure here means
+    /// the request never arrived (timeout / worker busy). Dropping that error left
+    /// the slot occupied, and the worker then rejects every later connection for the
+    /// same pair via `slots.contains` — a phone that reconnected after one timed-out
+    /// release could never connect again. Retry once with a longer deadline, then log.
+    fn release_radio_slot(&mut self,stream:&str,device:&str){
+        for attempt in 0..2{
+            let timeout=if attempt==0{Duration::from_secs(1)}else{Duration::from_secs(3)};
+            if self.radio.call(json!({"op":"release","stream":stream,"device":device}),timeout).is_ok(){return;}
+        }
+        emit(json!({"event":"radio_slot_release_failed","session_epoch":self.epoch,"stream":stream}));
     }
     fn stats(&mut self)->Result<()>{if self.media.is_none()||self.last_poll.elapsed()<Duration::from_millis(250){return Ok(());}self.last_poll=Instant::now();
         // A dead media worker ends this projection, not the receiver: propagating
