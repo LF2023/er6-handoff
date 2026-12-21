@@ -29,14 +29,14 @@ https://github.com/user-attachments/assets/47529d42-cb40-4205-aafa-818eeccdcc8f
 
 也可以把本仓库链接直接发给 AI Agent（DSH、Claude、Codex 等），让它照本 README 和 [HANDOFF-MAC-DSH.md](HANDOFF-MAC-DSH.md) 自动操作。
 
-傻瓜式的一步步文档（完整命令 + 常见问题）：[升级操作文档.md](升级操作文档.md)。
+傻瓜式的一步步文档（完整步骤 + 常见问题）：[升级操作文档.md](升级操作文档.md)。
 
 > 4445 是**无鉴权 root shell**，只在受控网络（家里路由 / 车主手机热点）使用。4444 是**一次性**会话：任何 TCP 连接（含端口探测）都会消耗它，重试要重新重启车机（三键重启，见上）。
 
 ### 第一步：刷 ESP32（注入固件 mg6-inject）
 
-1. 准备 ESP32-S3（16 MB Flash，如泽杰 N16R8 DevKitC）和 `banma-er6-linuxplay` 仓库的 `root-tools/esp32s3/mg6-inject/firmware/mg6-inject-app.bin`（主载荷，起 4444 一次性 root shell）。
-2. 板子的 CH343 串口接电脑；按住 BOOT → 短按 RST → 松 BOOT 进下载模式，只写 app 区（不动 bootloader / 分区表）。
+1. 准备 ESP32-S3 开发板（16 MB Flash，带数据线）和 mg6-inject 固件（在 banma-er6-linuxplay 仓库的 root-tools/esp32s3/mg6-inject/firmware 目录里）。
+2. 板子的 CH343 串口接电脑；按住 BOOT → 短按 RST → 松 BOOT 进下载模式，用 esptool 只写 app 区（不动 bootloader / 分区表）。
 3. 插车机时用板子的**原生 USB 口**（GPIO19/20），不是 CH343 口。
 
 ### 第二步：插车机 USB 提权 root
@@ -44,21 +44,21 @@ https://github.com/user-attachments/assets/47529d42-cb40-4205-aafa-818eeccdcc8f
 1. 板子原生 USB 口插车机 USB 口（在重启车机之前插好）。
 2. 重启车机：同时按住三个键不放直到黑屏（见「重启车机」），不用整车断电；等 40–60 秒。
 3. 车机和电脑（笔记本）连到同一个 Wi-Fi：比如手机开热点，让车机和笔记本都连上这个热点；然后找到车机 IP（不要探测 4444）。
-4. 用仓库里的 `tools/car_shell.py` 连 4444 一次性 root shell，看到 `uid=0(root)` 即成功。
-5. 在**同一次 4444 会话**里固化 4445 常驻 root shell（步骤见 [reference/er6固化序列.md](reference/er6固化序列.md)），再用 `tools/carsh2.py` 验证 4445 也有 root；之后 4444 可断开，板子可拔。
+4. 用仓库里的 car_shell 工具连 4444 一次性 root shell，看到 uid=0(root) 即成功。
+5. 在**同一次 4444 会话**里固化 4445 常驻 root shell（步骤见仓库 reference 目录里的固化序列文档），再用仓库里的 carsh2 工具验证 4445 也有 root；之后 4444 可以断开，板子可以拔。
 
 ### 第三步：上传并安装升级包（经 4445）
 
-1. 用 `tools/push2.py` 把 `hicar/` 下最新的升级包上传到车机 `/tmp`。
-2. 解压并安装（车机 BusyBox 的 `tar xzf` 会返回 1，用 `gunzip -c | tar xf -`），运行 `install.sh`。安装会保留 `/data/hellocar/hellocar.env` 与 `state/`，打印 6 位 PIN（只在首次配对时给手机看，不入文档）。
-3. 填 `/data/hellocar/hellocar.env`：`BT_MAC`、`AP_PASSWORD` 必填；`PHONE_MAC` 可选（见包内 `hellocar.env.sample`）。
+1. 用仓库里的 push2 工具把 hicar 目录下最新的升级包上传到车机 /tmp。
+2. 解压并安装（车机 BusyBox 的 tar xzf 会返回 1，要用 gunzip 管道解压），运行其中的 install.sh。安装会保留 hellocar.env 与 state，并打印 6 位 PIN（只在首次配对时给手机看，不入文档）。
+3. 填 hellocar.env：BT_MAC、AP_PASSWORD 必填；PHONE_MAC 可选（模板见包里的 hellocar.env.sample）。
 
 ### 第四步：启动 / 开机自启 / 恢复
 
-- 启动：`hellocar-session.sh start`（日志出现 `ready` 即成功）；`status` 看状态；`stop` 停止并恢复原厂蓝牙，应急 `restore`。
-- 开机自启：`hellocar-autostart.sh install`。
+- 启动：用 hellocar-session 脚本的 start（日志出现 ready 即成功）；也可以看状态（status）、停止并恢复原厂蓝牙（stop），应急用 restore。
+- 开机自启：用 hellocar-autostart 脚本的 install。
 
-> 具体命令都在 [升级操作文档.md](升级操作文档.md) 里；也可以直接把本仓库链接发给 AI Agent，让它照着做。
+> 具体怎么做可以直接把本仓库链接发给 AI Agent（DSH、Claude、Codex 等），让它照着做。
 
 ## 目录
 
