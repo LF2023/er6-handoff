@@ -462,7 +462,11 @@ impl Ipc{
     }
 }
 
-struct State{selection:Selection,payload:Vec<u8>,power:i16,instance:u8,stopped:bool,closing:bool,slots:BTreeSet<(String,String)>,origin:Instant,wake_peer:Option<String>}
+struct State{selection:Selection,payload:Vec<u8>,power:i16,instance:u8,stopped:bool,closing:bool,slots:BTreeSet<(String,String)>,origin:Instant,wake_peer:Option<String>,
+    /// Set while we unregister the advertisement ourselves. BlueZ calls Release on
+    /// our object for that too, and that must not stop the worker: a projection is
+    /// running and only the discovery broadcast was meant to pause.
+    adv_release_expected:bool}
 impl State{
     fn properties(&self)->Arg{dict(vec![("Type",text("peripheral")),("Discoverable",Arg::Bool(true)),("LocalName",text("HelloCar")),("TxPower",Arg::I16(self.power)),("Instance",Arg::Byte(self.instance)),("ServiceData",dict(vec![(FDEE,Arg::Array("y".into(),self.payload.iter().copied().map(Arg::Byte).collect()))]))])}
     fn handle(&mut self,bus:&mut Bus,ipc:&mut Ipc,m:Msg)->Result<()>{
@@ -504,7 +508,21 @@ impl State{
             if selected&&member=="AuthorizeService"&&a.get(1).and_then(Arg::text).is_some_and(|s|[FE35,FE36].contains(&s.to_ascii_lowercase().as_str())){return bus.reply(m,vec![]);}
             return bus.reject(m,"org.bluez.Error.Rejected");
         }
-        if interface=="org.bluez.LEAdvertisement1"&&member=="Release"{self.stopped=true;return bus.reply(m,vec![]);}
+        if interface=="org.bluez.LEAdvertisement1"&&member=="Release"{
+            // Four cases share this callback:
+            //  - we unregisters ourselves to pause discovery while a projection runs
+            //    (adv_release_expected): keep the worker and the session alive;
+            //  - we are shutting down (closing): normal, nothing to do;
+            //  - BlueZ released the advertisement on its own (adapter reset, a second
+            //    advertiser taking the slot): the broadcast is gone behind our back, so
+            //    report it and let the owner decide — stopping the whole worker would
+            //    tear down a working projection;
+            //  - a Release while we believe advertising is on and no pause was asked
+            //    for is that same unexpected case.
+            if self.adv_release_expected||self.closing{return bus.reply(m,vec![]);}
+            let _=ipc.send(&json!({"event":"advertising_released_unexpectedly"}),None);
+            return bus.reply(m,vec![]);
+        }
         if interface=="org.bluez.Profile1"{
             if member=="Release"{self.stopped=true;return bus.reply(m,vec![]);}
             let stream=if object==format!("{ROOT}/profile"){"control"}else if object==format!("{ROOT}/business"){"business"}else{return bus.reject(m,"org.bluez.Error.Rejected");};
@@ -530,7 +548,7 @@ impl State{
 
 #[derive(Serialize)]struct Offer{ssid:String,bssid:String,password:String,owner_ip:String,client_ip:String,frequency:u32,port:u16}
 /* user-space RFCOMM/SDP bridge: see hicar::user_rfcomm (hicar-rfcomm crate) */
-struct Radio{bus:Bus,state:State,ipc:Ipc,c:Config,device:Option<String>,connection:Option<String>,previous:Option<String>,offer:Option<Offer>,agent:bool,profile:bool,business:bool,advertisement:bool,restore_connectable:bool,restore_bondable:bool,activated:bool,le_adv:bool,startup_cancelled:bool,startup_close_id:Option<Value>,reconnect_at:Instant,reconnect_attempts:u8,projection_active:bool,reconnect_allowed:bool,listeners:Option<Listeners>,business_connect:Option<(Dial,Instant)>,sdp_query:Option<UserSdpQuery>,control_connect:Option<(Dial,String)>}
+struct Radio{bus:Bus,state:State,ipc:Ipc,c:Config,device:Option<String>,connection:Option<String>,previous:Option<String>,offer:Option<Offer>,agent:bool,profile:bool,business:bool,advertisement:bool,adv_paused:bool,adv_method:&'static str,restore_connectable:bool,restore_bondable:bool,activated:bool,le_adv:bool,startup_cancelled:bool,startup_close_id:Option<Value>,reconnect_at:Instant,reconnect_attempts:u8,projection_active:bool,reconnect_allowed:bool,listeners:Option<Listeners>,business_connect:Option<(Dial,Instant)>,sdp_query:Option<UserSdpQuery>,control_connect:Option<(Dial,String)>}
 impl Radio{
     fn call(&mut self,d:&str,p:&str,i:&str,m:&str,a:Vec<Arg>,timeout:Duration)->Result<Vec<Arg>>{self.bus.call(&mut self.state,&mut self.ipc,d,p,i,m,a,timeout)}
     fn bluez(&mut self,p:&str,i:&str,m:&str,a:Vec<Arg>)->Result<Vec<Arg>>{self.call("org.bluez",p,i,m,a,Duration::from_secs(5))}
@@ -674,17 +692,18 @@ impl Radio{
         // ---- stage advertising_ready: BlueZ LE advertising, else raw HCI; both failing is fatal ----
         let p=self.c.adapter.clone();let mut method="bluez";
         match self.bluez(&p,"org.bluez.LEAdvertisingManager1","RegisterAdvertisement",vec![path(&format!("{ROOT}/advertisement")),dict(vec![])]){
-            Ok(_)=>{self.advertisement=true;}
+            Ok(_)=>{self.advertisement=true;self.adv_method="bluez";}
             Err(e)=>{
                 logerrln!("[radio] LE advertising via BlueZ unavailable: {e}; trying raw HCI LE advertising");
                 let adv=le_adv::build_adv_data("HelloCar",&self.state.payload);
                 match le_adv::start_advertising(self.index()?,&adv){
-                    Ok(_)=>{self.le_adv=true;method="raw_hci";logerrln!("[radio] raw HCI LE advertising enabled ({} bytes)",adv.len());}
+                    Ok(_)=>{self.le_adv=true;self.adv_method="raw_hci";method="raw_hci";logerrln!("[radio] raw HCI LE advertising enabled ({} bytes)",adv.len());}
                     Err(e2)=>{logerrln!("[radio] raw HCI LE advertising failed: {e2}");return self.fail_stage("advertising_ready","advertising_failed");}
                 }
             }
         }
         self.stage_ok("advertising_ready",method);
+        let _=self.ipc.send(&json!({"event":"advertising_started","method":method}),None);
         self.activated=true;
         if let Some(peer)=self.state.wake_peer.clone(){self.reconnect_allowed=self.property("org.bluez",&peer,"org.bluez.Device1","Paired").ok().and_then(|v|v.boolean())==Some(true);}Ok(())
     }
@@ -757,6 +776,54 @@ impl Radio{
         Ok(())
     }
     fn index(&self)->Result<u16>{self.c.adapter.rsplit("hci").next().ok_or("invalid adapter")?.parse().map_err(|_|"invalid adapter index".into())}
+    /// Stop only the HiCar discovery broadcast, whichever path started it.
+    ///
+    /// Nothing else is touched: the adapter stays powered, BlueZ keeps running, the
+    /// P2P-GO hotspot and the user-space RFCOMM/SDP listeners stay up, and the
+    /// authenticated session keeps streaming. Pausing is recorded in `adv_paused` so
+    /// the BlueZ Release callback can tell our own unregistration from BlueZ dropping
+    /// the advertisement on its own.
+    fn pause_advertising(&mut self)->Result<&'static str>{
+        if self.adv_paused{return Ok(self.adv_method);}
+        if !self.advertisement&&!self.le_adv{return Err("advertising was never started".into());}
+        let method=if self.advertisement{"bluez"}else{"raw_hci"};
+        if self.advertisement{
+            // Unregistering makes BlueZ call Release on our object. Mark it expected
+            // first, otherwise that callback is treated as BlueZ dropping the
+            // advertisement and would stop the worker mid-projection.
+            self.adv_paused=true;
+            self.state.adv_release_expected=true;
+            self.call("org.bluez",&self.c.adapter.clone(),"org.bluez.LEAdvertisingManager1","UnregisterAdvertisement",vec![path(&format!("{ROOT}/advertisement"))],Duration::from_millis(800))?;
+            self.advertisement=false;
+        }else{
+            let index=self.index()?;
+            le_adv::stop_advertising(index)?;
+            self.adv_paused=true;
+        }
+        self.adv_method=method;
+        Ok(method)
+    }
+    /// Restart the discovery broadcast on the path that originally started it, so a
+    /// resume never registers twice or leaves an orphan raw-HCI advertisement behind.
+    fn resume_advertising(&mut self)->Result<&'static str>{
+        if !self.adv_paused{return Ok(self.adv_method);}
+        match self.adv_method{
+            "bluez"=>{
+                self.call("org.bluez",&self.c.adapter.clone(),"org.bluez.LEAdvertisingManager1","RegisterAdvertisement",vec![path(&format!("{ROOT}/advertisement")),dict(vec![])],Duration::from_millis(800))?;
+                self.advertisement=true;
+                self.state.adv_release_expected=false;
+            }
+            _=>{
+                let index=self.index()?;
+                let adv=le_adv::build_adv_data("HelloCar",&self.state.payload);
+                le_adv::start_advertising(index,&adv)?;
+                self.le_adv=true;
+            }
+        }
+        self.adv_paused=false;
+        self.state.adv_release_expected=false;
+        Ok(self.adv_method)
+    }
     fn setting(&self,opcode:u16,mask:u32,enabled:bool,timeout:Duration)->Result<()>{let result=mgmt(self.index()?,opcode,&[u8::from(enabled)],timeout)?;if result.len()<4||(u32::from_le_bytes(result[..4].try_into().unwrap())&mask!=0)!=enabled{return Err("controller setting not applied".into());}Ok(())}
     fn cleanup(&mut self,handoff:bool){self.state.closing=true;self.business_connect=None;self.sdp_query=None;self.control_connect=None;if let Some(l)=self.listeners.take(){l.stop();}if self.le_adv{self.le_adv=false;if let Ok(i)=self.index(){let _=le_adv::stop_advertising(i);}}
         let registrations=[(self.advertisement,self.c.adapter.clone(),"org.bluez.LEAdvertisingManager1","UnregisterAdvertisement",format!("{ROOT}/advertisement")),(self.profile,"/org/bluez".into(),"org.bluez.ProfileManager1","UnregisterProfile",format!("{ROOT}/profile")),(self.business,"/org/bluez".into(),"org.bluez.ProfileManager1","UnregisterProfile",format!("{ROOT}/business")),(self.agent,"/org/bluez".into(),"org.bluez.AgentManager1","UnregisterAgent",format!("{ROOT}/agent"))];
@@ -790,8 +857,8 @@ pub fn run(fd:i32)->Result<()>{
     let until=Instant::now()+Duration::from_secs(15);let config=loop{if let Some(v)=ipc.receive()?{break v;}if Instant::now()>until{return Err("missing private radio configuration".into());}std::thread::sleep(Duration::from_millis(10));};
     if config.get("probe")==Some(&Value::Bool(true)){let argv0=std::env::args().next().unwrap_or_default();ipc.send(&json!({"ok":true,"probe":true,"worker":"radio-worker","argv0":argv0}),None)?;return Ok(());}
     let c:Config=serde_json::from_value(config.clone()).map_err(|_|"invalid radio configuration")?;validate(&c)?;
-    let state=State{selection:Selection::new(&c)?,payload:beacon(&c.model,c.sequence)?,power:c.tx_power,instance:0,stopped:false,closing:false,slots:BTreeSet::new(),origin:Instant::now(),wake_peer:c.peer.as_ref().or(c.reconnect_peer.as_ref()).map(|p|format!("{}/dev_{}",c.adapter,p.to_ascii_uppercase().replace(':',"_")))};
-    let bus=Bus::open()?;let mut radio=Radio{bus,state,ipc,c,device:None,connection:None,previous:None,offer:None,agent:false,profile:false,business:false,advertisement:false,restore_connectable:false,restore_bondable:false,activated:false,le_adv:false,startup_cancelled:false,startup_close_id:None,reconnect_at:Instant::now(),reconnect_attempts:0,projection_active:false,reconnect_allowed:false,listeners:None,business_connect:None,sdp_query:None,control_connect:None};
+    let state=State{selection:Selection::new(&c)?,payload:beacon(&c.model,c.sequence)?,power:c.tx_power,instance:0,stopped:false,closing:false,adv_release_expected:false,slots:BTreeSet::new(),origin:Instant::now(),wake_peer:c.peer.as_ref().or(c.reconnect_peer.as_ref()).map(|p|format!("{}/dev_{}",c.adapter,p.to_ascii_uppercase().replace(':',"_")))};
+    let bus=Bus::open()?;let mut radio=Radio{bus,state,ipc,c,device:None,connection:None,previous:None,offer:None,agent:false,profile:false,business:false,advertisement:false,adv_paused:false,adv_method:"none",restore_connectable:false,restore_bondable:false,activated:false,le_adv:false,startup_cancelled:false,startup_close_id:None,reconnect_at:Instant::now(),reconnect_attempts:0,projection_active:false,reconnect_allowed:false,listeners:None,business_connect:None,sdp_query:None,control_connect:None};
     let result=(||{
         let address=match radio.prepare(){
             Ok(address)=>address,
@@ -813,7 +880,24 @@ pub fn run(fd:i32)->Result<()>{
                     "projection"=>{radio.projection_active=v["active"].as_bool().ok_or("projection active flag required")?;
                         radio.state.selection.ble_window(radio.projection_active);
                         if !radio.projection_active{radio.reconnect_at=Instant::now();radio.reconnect_attempts=0;}Ok(json!({}))},
-                    "status"=>Ok(json!({"active":radio.activated,"streams":radio.state.slots.len()})),
+                    "status"=>Ok(json!({"active":radio.activated,"streams":radio.state.slots.len(),"advertising_paused":radio.adv_paused,"advertising_method":radio.adv_method})),
+                    // Pause/resume only the HiCar discovery broadcast. Neither touches the
+                    // adapter power, BlueZ, the hotspot, the RFCOMM/SDP listeners or the
+                    // authenticated session, so a projection keeps running throughout.
+                    "advertising-pause"=>{
+                        let reason=v["reason"].as_str().unwrap_or("projection");
+                        match radio.pause_advertising(){
+                            Ok(method)=>Ok(json!({"event":"advertising_paused","method":method,"reason":reason})),
+                            Err(e)=>Ok(json!({"event":"advertising_pause_failed","reason":e,"advertising_paused":radio.adv_paused})),
+                        }
+                    }
+                    "advertising-resume"=>{
+                        let reason=v["reason"].as_str().unwrap_or("session_gone");
+                        match radio.resume_advertising(){
+                            Ok(method)=>Ok(json!({"event":"advertising_resumed","method":method,"reason":reason})),
+                            Err(e)=>Ok(json!({"event":"advertising_resume_failed","reason":e,"advertising_paused":radio.adv_paused})),
+                        }
+                    }
                     "close"=>{radio.cleanup(radio.c.managed_handoff&&v["handoff"]==true);let _=radio.ipc.send(&json!({"id":v.get("id"),"ok":true,"closed":true}),None);break;},
                     _=>Err("unknown radio operation".into()),
                 };

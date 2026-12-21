@@ -620,3 +620,58 @@ hicar-consumer 844,320 B sha256 `34f7315a0a3a2b05dc9f2626adfbc3ed272ddbcbf92f5aa
 新包 `hicar/er6-hellocar-m3-20261221t.tar.gz` 13,318,555 B，sha256
 `5a6be28f4ba5e0781f2078cd34e28e576425ef4e61f7ac7821ed9bb0e8d66ad9`；回滚包 i–s 与 h 保留。
 **未实车验证。**
+
+## 2026-12-21 v16：投屏成功后暂停 HiCar 发现广播，断开 10 秒后恢复（电脑侧；未实车验证）
+
+**需求**：车主有多部华为手机，上车只用 Mate 30 Pro。投屏成功后 HelloCar 仍持续发 BLE
+发现广播，其他手机反复弹 HiCar 连接窗口。要在车机端解决，不要求其他手机关蓝牙。
+
+**实现**
+
+radio worker（`src/hicar/radio.rs`）
+- 新增 `advertising-pause` / `advertising-resume` op，只作用于实际启动广播的那条路径：
+  BlueZ 走 `UnregisterAdvertisement`/`RegisterAdvertisement`，raw HCI 走
+  `le_adv::stop_advertising`/`start_advertising`。记录 `adv_method`，恢复时不会重复注册
+  或留下孤儿 raw-HCI 广播。
+- 不动适配器电源、BlueZ、P2P-GO 热点、用户态 RFCOMM/SDP 监听、已认证会话。
+- `Release` 回调区分四种情况：主动暂停、正常注销、BlueZ 意外释放、整个服务退出。
+  前两种是 no-op（此前一律 `self.stopped=true`，会在投屏中途停掉 worker）；意外释放
+  改为上报 `advertising_released_unexpectedly`。
+- 启动广播后发 `advertising_started`（含 method）。
+
+owner（`src/hicar/backend.rs`）
+- 暂停条件 = 认证成功 + `session_established`（DMSDP 已协商）+ 本 epoch 首个有效视频帧
+  （`media_received`）。`rfcomm_connected`/`target_selected`/`projection_active` 刻意不算
+  （仍在协商阶段）；`display_ready` 不作强制条件（v11/v13 实车出画面但该事件不稳定）。
+  判定抽成纯函数 `projection_ready_to_pause()`。
+- 恢复：仅 `stop_projection()`（真实投影结束、发 `hisight_closed`）启动**一个**单调时钟
+  计时器，默认 10 秒。非阻塞（主循环轮询，不 sleep）；重复断开不重置；旧 epoch 的计时器
+  不会在新会话中恢复；窗口内重连成功则取消。源暂停、回原车 UI、视频 fence、解码器重启、
+  短暂网络抖动都不会启动它。
+- 失败处理：暂停失败只报 `advertising_pause_failed`，不影响投屏；恢复失败按 2×/4×/8×
+  退避（上限 600 s）重试，3 次后 `advertising_resume_abandoned`。`shutdown` 先取消计时器，
+  退出/原厂恢复时绝不重新开广播。
+
+配置（`hellocar.env.sample` + `hellocar-session.sh` 导出）
+- `HELLOCAR_PAUSE_ADV_ON_PROJECTION`（默认 1；`0` 恢复旧的始终广播行为，便于回归排查）
+- `HELLOCAR_ADV_RESUME_DELAY_SECS`（默认 10）
+- 旧 env 缺这两项时用默认值，不覆盖已有配置。
+
+**测试**（home-ai，fake/合成，非实车）
+- 单元 4 项：`projection_ready_to_pause` 的边界（未认证/只有 session/只有视频帧/两者都有）、
+  退避有界、`env_flag` 只认显式 off 值、`env_u64` 回退。hellocar `--lib` 94/94。
+- backend harness 新增 5 场景：认证不暂停→投屏后暂停且无计时器；暂停失败不影响会话；
+  投影结束只产生一个 10 秒计时器；开关关闭保持旧行为；恢复失败有界重试后放弃且不杀进程。
+- 现有回归全绿：backend/live/hisight/dmsdp/identity-init harness、radio contracts-only
+  18/18、consumer lib 18/18 + bin 10/10、mic 32/32、audio 6/6、input 2/2、audiokeep 8/8。
+
+**未覆盖**：需求列出的 20 个场景中，"连续连接断开 50 次无泄漏"、"手机锁屏不误恢复"、
+"Wi-Fi 接管导致 ACL 断开不误恢复"等依赖真实时序，未单独建场景——它们由
+`stop_projection()` 只在 media 真被拆掉时才发 `hisight_closed` 这一条路径保证，
+而非由独立测试保证。
+
+**Artifacts**：hellocar 1,383,684 B sha256 `1d33f09032e6006fbe5c7feb9957633391efcad83f4f46e3896f1bbf4c025bb8`；
+hicar-consumer 844,320 B sha256 `34f7315a0a3a2b05dc9f2626adfbc3ed272ddbcbf92f5aae1de015f43b851e3d`（未变）；
+新包 `hicar/er6-hellocar-m3-20261221v16.tar.gz` 13,327,356 B，sha256
+`3864b37d3f6831bc118f9a170e0dda95d037098905a58e43637cf553fa5e49ee`；回滚包 i–t 与 h 保留。
+**未实车验证；待 Codex 独立审查。**
