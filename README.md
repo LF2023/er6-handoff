@@ -13,6 +13,14 @@ https://github.com/user-attachments/assets/47529d42-cb40-4205-aafa-818eeccdcc8f
 3. 笔记本电脑
 4. 手机（华为，开 HiCar）
 
+## 重启车机
+
+同时按住下面三个键不放，直到屏幕黑屏，车机重启（方向盘左侧两个键 + 中控台下方一个键，红圈处）：
+
+![重启车机三个键](media/er6-reboot-keys.webp)
+
+> 重启车机用这个就行，**不用整车断电冷启动**。
+
 2020 款荣威 飞凡ER6（车机Alios 斑马系统V3.1.0 / 770883P，Linux 4.4.84 ARMv7）的公开作业材料。给 DSH 用：**先读 [HANDOFF-MAC-DSH.md](HANDOFF-MAC-DSH.md)**，照第 4、5 节执行（阶段 1 取 root + HiCar 车机只读核对）。
 
 ## 升级步骤
@@ -23,7 +31,7 @@ https://github.com/user-attachments/assets/47529d42-cb40-4205-aafa-818eeccdcc8f
 
 傻瓜式的一步步文档（完整命令 + 常见问题）：[升级操作文档.md](升级操作文档.md)。
 
-> 4445 是**无鉴权 root shell**，只在受控网络（家里路由 / 车主手机热点）使用。4444 是**一次性**会话：任何 TCP 连接（含端口探测）都会消耗它，重试要重新整车断电冷启动。
+> 4445 是**无鉴权 root shell**，只在受控网络（家里路由 / 车主手机热点）使用。4444 是**一次性**会话：任何 TCP 连接（含端口探测）都会消耗它，重试要重新重启车机（三键重启，见上）。
 
 ### 第一步：刷 ESP32（注入固件 mg6-inject）
 
@@ -36,8 +44,8 @@ https://github.com/user-attachments/assets/47529d42-cb40-4205-aafa-818eeccdcc8f
 
 ### 第二步：插车机 USB 提权 root
 
-1. 板子原生 USB 口插车机 USB 口——必须在车机冷启动**之前**插好（运行中插拔不保证触发）。
-2. 整车彻底断电再上电：熄火锁车，等 USB 真正断电（以板子电源灯熄灭为准；纯电车锁车后车机可能仍供电），再上电；等 40–60 秒。
+1. 板子原生 USB 口插车机 USB 口（在重启车机之前插好）。
+2. 重启车机：同时按住三个键不放直到黑屏（见「重启车机」），不用整车断电；等 40–60 秒。
 3. 车机连上电脑可达的 Wi-Fi（同一局域网，可用手机热点），先用 `ping` / `arp -a` 找到车机 IP（不要探测 4444）。
 4. 连 4444 一次性 root shell：
    ```
@@ -67,7 +75,6 @@ python3 -u tools/carsh2.py --ip <车机IP> "sh /data/hellocar/scripts/hellocar-s
 ```
 - 开机自启：`sh /data/hellocar/scripts/hellocar-autostart.sh install`
 - 停止并恢复原厂蓝牙：`sh /data/hellocar/scripts/hellocar-session.sh stop`；应急 `restore`
-- 重启车机：同时按住三个键不放直到黑屏（方向盘左侧两个键 + 中控台下方一个键，图见 [升级操作文档.md](升级操作文档.md) 的「重启车机」）
 
 ## 目录
 
