@@ -66,16 +66,18 @@ fn parse_ifconfig_ipv4(text:&str)->Option<String>{
     }
     None
 }
-/// True when `interface` carries an IPv4 address on a /24.
+/// Prefix length reported for `owner` on `interface`, or None when `ip -j address`
+/// did not describe that address (the owner IP then came from the ifconfig fallback).
 ///
 /// The owner's peer admission (backend `admit_peer`) decides "same hotspot" by
-/// comparing the first three octets, so a hotspot that is not a /24 would admit
-/// or reject the wrong peers. This used to be dead code with a hardcoded
-/// 192.168.49.1; it is now wired into `hotspot()` against the address actually found.
-fn hotspot_ipv4_ready(addresses:&Value,interface:&str,owner:&str)->bool{
-    addresses.as_array().is_some_and(|links|links.iter().any(|link|link["ifname"]==interface
-        &&link["addr_info"].as_array().is_some_and(|addresses|addresses.iter().any(|address|
-            address["family"]=="inet"&&address["local"]==owner&&address["prefixlen"]==24))))
+/// comparing the first three octets, so a hotspot that is not a /24 would admit or
+/// reject the wrong peers. This used to be dead code with a hardcoded 192.168.49.1;
+/// it is now consulted by `hotspot()` against the address actually found.
+fn hotspot_prefix_len(addresses:&Value,interface:&str,owner:&str)->Option<u64>{
+    addresses.as_array()?.iter().filter(|link|link["ifname"]==interface)
+        .filter_map(|link|link["addr_info"].as_array()).flatten()
+        .find(|address|address["family"]=="inet"&&address["local"]==owner)
+        .and_then(|address|address["prefixlen"].as_u64())
 }
 /// P1-1: derive/validate the client address offered to the phone from the
 /// hotspot owner address; it must be another host in the same /24.
@@ -596,12 +598,19 @@ impl Radio{
         }
         if owner.is_none(){if let Ok(out)=command("ifconfig",&[&interface]){owner=parse_ifconfig_ipv4(&String::from_utf8_lossy(&out));}}
         let owner=owner.ok_or("hotspot ipv4 unavailable")?;
-        // Peer admission assumes a /24 (first three octets identify the hotspot).
-        // A different prefix length would silently admit or reject the wrong peers,
-        // so fail the stage instead of running with a wrong assumption.
+        // Peer admission assumes a /24 (first three octets identify the hotspot), so a
+        // different prefix length would silently admit or reject the wrong peers. Only
+        // fail when `ip -j address` actually reported a prefix for this address: the
+        // owner IP can come from the ifconfig fallback, in which case there is nothing
+        // to check and rejecting would break a hotspot that used to start.
         if let Some(links)=addresses.as_ref(){
-            if !hotspot_ipv4_ready(links,&interface,&owner){
-                return self.fail_stage("network_ready","hotspot_prefix_not_24");
+            if let Some(prefix)=hotspot_prefix_len(links,&interface,&owner){
+                if prefix!=24{
+                    logerrln!("[radio] hotspot {owner} is /{prefix}, not /24; peer admission compares three octets");
+                    return self.fail_stage("network_ready","hotspot_prefix_not_24");
+                }
+            }else{
+                logerrln!("[radio] hotspot prefix for {owner} unknown (ifconfig fallback); assuming /24");
             }
         }
         let password=std::env::var("HELLOCAR_AP_PASSWORD").map_err(|_|"HELLOCAR_AP_PASSWORD required for the vendor hotspot")?;
@@ -803,17 +812,23 @@ pub fn run(fd:i32)->Result<()>{#[cfg(unix)]{linux::run(fd)}#[cfg(not(unix))]{let
 #[cfg(test)]mod tests{use super::*;
     #[test]fn ifconfig_ipv4_parse(){assert_eq!(parse_ifconfig_ipv4("p2p-wlan0-0 Link encap:Ethernet HWaddr AA:BB\n          inet addr:192.168.161.1 Bcast:192.168.161.255 Mask:255.255.255.0").as_deref(),Some("192.168.161.1"));assert_eq!(parse_ifconfig_ipv4("wlan0: flags=4163\n        inet 192.168.43.10  netmask 255.255.255.0").as_deref(),Some("192.168.43.10"));assert_eq!(parse_ifconfig_ipv4("inet6 addr: fe80::1/64").as_deref(),None);}
     fn sdp_record(uuid:&str,protocol:&str)->String{format!("Service RecHandle: 0x10011\nService Class ID List:\n UUID 128: {uuid}\nProtocol Descriptor List:\n{protocol}\n")}
-    #[test]fn hotspot_requires_target_interface_ipv4_and_prefix(){
+    #[test]fn hotspot_prefix_is_reported_only_when_ip_address_describes_the_owner(){
         // The check is against the address actually found, not a hardcoded subnet.
         let mut addresses=json!([{"ifname":"other0","addr_info":[{"family":"inet","local":"192.168.49.1","prefixlen":24}]},{"ifname":"wlan0","addr_info":[]}]);
-        assert!(!hotspot_ipv4_ready(&addresses,"wlan0","192.168.49.1"));
-        addresses[1]["addr_info"]=json!([{"family":"inet","local":"192.168.49.1","prefixlen":16}]);assert!(!hotspot_ipv4_ready(&addresses,"wlan0","192.168.49.1"));
-        addresses[1]["addr_info"][0]["prefixlen"]=24.into();assert!(hotspot_ipv4_ready(&addresses,"wlan0","192.168.49.1"));
-        addresses[1]["addr_info"][0]["family"]="inet6".into();assert!(!hotspot_ipv4_ready(&addresses,"wlan0","192.168.49.1"));
-        // A different hotspot subnet is accepted as long as it is a /24.
+        // Wrong interface / empty addr_info: nothing to check, so None (not a failure).
+        assert_eq!(hotspot_prefix_len(&addresses,"wlan0","192.168.49.1"),None);
+        addresses[1]["addr_info"]=json!([{"family":"inet","local":"192.168.49.1","prefixlen":16}]);
+        assert_eq!(hotspot_prefix_len(&addresses,"wlan0","192.168.49.1"),Some(16));
+        addresses[1]["addr_info"][0]["prefixlen"]=24.into();
+        assert_eq!(hotspot_prefix_len(&addresses,"wlan0","192.168.49.1"),Some(24));
+        // An address the owner did not come from (e.g. the ifconfig fallback picked a
+        // different one) must not be misread as this hotspot's prefix.
+        addresses[1]["addr_info"][0]["family"]="inet6".into();
+        assert_eq!(hotspot_prefix_len(&addresses,"wlan0","192.168.49.1"),None);
+        // A different hotspot subnet is fine as long as it is a /24.
         let other=json!([{"ifname":"wlan0","addr_info":[{"family":"inet","local":"192.168.161.1","prefixlen":24}]}]);
-        assert!(hotspot_ipv4_ready(&other,"wlan0","192.168.161.1"));
-        assert!(!hotspot_ipv4_ready(&other,"wlan0","192.168.49.1"));
+        assert_eq!(hotspot_prefix_len(&other,"wlan0","192.168.161.1"),Some(24));
+        assert_eq!(hotspot_prefix_len(&other,"wlan0","192.168.49.1"),None);
     }
     #[test]fn reconnect_hint_does_not_select_or_steal_a_pairing_window(){
         let c:Config=serde_json::from_value(json!({"model":"00040A00","network":false,"manage_controller":false,"pair_seconds":120,"reconnect_peer":"02:00:00:00:00:01"})).unwrap();validate(&c).unwrap();
