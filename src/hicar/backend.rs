@@ -3,13 +3,23 @@
 use super::Result;
 
 /// Mask device-unique identifiers (MAC addresses and BlueZ dev_XX paths) in log lines.
+///
+/// Both patterns are matched and consumed by exact byte length:
+///   * `AA:BB:CC:DD:EE:FF`       = 6*3-1 = 17 bytes  -> `xx:xx:xx:xx:xx:xx` (17)
+///   * `dev_AA_BB_CC_DD_EE_FF`   = 4+6*3-1 = 21 bytes -> `dev_xx_xx_xx_xx_xx_xx` (21)
+///
+/// The guard must equal the longest index the scan touches (`p+1` for k=5), and
+/// the step must equal the full pattern length; a guard/step one byte short used
+/// to panic on a truncated path and to leave the last hex digit unmasked.
+const MAC_LEN: usize = 17;
+const DEV_LEN: usize = 21;
 pub fn redact_log(text:&str)->String{
-    fn mac_at(s:&[u8])->bool{if s.len()<17{return false;}for k in 0..6{let p=k*3;if !(s[p].is_ascii_hexdigit()&&s[p+1].is_ascii_hexdigit()){return false;}if k<5&&s[p+2]!=b':'{return false;}}true}
-    fn dev_at(s:&[u8])->bool{if s.len()<20||&s[..4]!=b"dev_"{return false;}for k in 0..6{let p=4+k*3;if !(s[p].is_ascii_hexdigit()&&s[p+1].is_ascii_hexdigit()){return false;}if k<5&&s[p+2]!=b'_'{return false;}}true}
+    fn mac_at(s:&[u8])->bool{if s.len()<MAC_LEN{return false;}for k in 0..6{let p=k*3;if !(s[p].is_ascii_hexdigit()&&s[p+1].is_ascii_hexdigit()){return false;}if k<5&&s[p+2]!=b':'{return false;}}true}
+    fn dev_at(s:&[u8])->bool{if s.len()<DEV_LEN||&s[..4]!=b"dev_"{return false;}for k in 0..6{let p=4+k*3;if !(s[p].is_ascii_hexdigit()&&s[p+1].is_ascii_hexdigit()){return false;}if k<5&&s[p+2]!=b'_'{return false;}}true}
     let b=text.as_bytes();let mut out=Vec::with_capacity(b.len());let mut i=0;
     while i<b.len(){
-        if mac_at(&b[i..]){out.extend_from_slice(b"xx:xx:xx:xx:xx:xx");i+=17;continue;}
-        if dev_at(&b[i..]){out.extend_from_slice(b"dev_xx_xx_xx_xx_xx_xx");i+=20;continue;}
+        if mac_at(&b[i..]){out.extend_from_slice(b"xx:xx:xx:xx:xx:xx");i+=MAC_LEN;continue;}
+        if dev_at(&b[i..]){out.extend_from_slice(b"dev_xx_xx_xx_xx_xx_xx");i+=DEV_LEN;continue;}
         out.push(b[i]);i+=1;
     }
     String::from_utf8(out).unwrap_or_default()
@@ -32,7 +42,7 @@ extern "C" fn stop(_:i32){STOP.store(true,Ordering::Relaxed);}
 extern "C" fn handoff(_:i32){HANDOFF.store(true,Ordering::Relaxed);STOP.store(true,Ordering::Relaxed);}
 fn event(name:&str,epoch:u64){emit(json!({"event":name,"session_epoch":epoch}));}
 /// Print a log line with device-unique identifiers redacted.
-fn emit(v:Value){println!("{}",redact_log(&v.to_string()));}
+fn emit(v:Value){logln!("{}",redact_log(&v.to_string()));}
 fn safe_failure(value:&str)->&'static str{
     match value{
         "auth_failed"=>"auth_failed","auth_identity"=>"auth_identity","auth_generation"=>"auth_generation",
@@ -334,7 +344,7 @@ impl Radio{
             if let Some(packet)=self.receive()?{if packet.value["id"].as_u64()==Some(self.next){if packet.fd.is_some(){return Err("radio operation rejected".into());}if packet.value["ok"]!=true{return Err(match packet.value["error"].as_str(){Some("outgoing business peer is not connected")=>"business_no_control".into(),Some("outgoing business connection unavailable")=>"business_unavailable".into(),Some(e) if e.starts_with("stage:")=>e.to_string(),_=>"radio operation rejected".into()});}return Ok(packet.value);}if self.pending.len()>=8{return Err("radio event backlog exceeds limit".into());}self.pending.push_back(packet);}if Instant::now()>=until{return Err("radio operation timeout".into());}std::thread::sleep(Duration::from_millis(5));}}
     /// Print stage events that the radio worker emitted while a call was in
     /// flight; other pending events stay queued for the owner loop.
-    fn emit_stages(&mut self){let mut keep=VecDeque::new();while let Some(p)=self.pending.pop_front(){if p.fd.is_none()&&p.value["event"]=="stage"{println!("{}",p.value);}else{keep.push_back(p);}}self.pending=keep;}
+    fn emit_stages(&mut self){let mut keep=VecDeque::new();while let Some(p)=self.pending.pop_front(){if p.fd.is_none()&&p.value["event"]=="stage"{logln!("{}",p.value);}else{keep.push_back(p);}}self.pending=keep;}
     fn poll(&mut self)->Result<Option<Packet>>{if let Some(v)=self.pending.pop_front(){Ok(Some(v))}else{self.receive()}}
     fn close(&mut self){self.close_for_handoff(false);}
     fn close_for_handoff(&mut self,handoff:bool){if !self.closed{self.closed=true;let _=self.call(json!({"op":"close","handoff":handoff}),Duration::from_secs(7));finish(&mut self.child,Duration::from_millis(250));}}
@@ -433,7 +443,16 @@ impl Owner{
         let v=packet.value;match v["event"].as_str(){
             Some("rfcomm")=>{
                 let stream=text(&v,"stream")?;let device=text(&v,"device")?.to_owned();let address=mac(text(&v,"address")?)?;
-                if !matches!(stream,"control"|"business")||self.config.peer.as_ref().is_some_and(|p|p!=&address)||self.config.excluded.contains(&address){return Err("unselected RFCOMM descriptor".into());}
+                // An unselected descriptor is a recoverable, expected condition (a
+                // different phone, an excluded peer, an unexpected stream). Release
+                // it and keep the session alive instead of failing the owner: this
+                // error used to bubble out of run() and exit the whole receiver.
+                if !matches!(stream,"control"|"business")||self.config.peer.as_ref().is_some_and(|p|p!=&address)||self.config.excluded.contains(&address){
+                    drop(packet.fd);
+                    let _=self.radio.call(json!({"op":"release","stream":stream,"device":device}),Duration::from_secs(1));
+                    event("rfcomm_descriptor_rejected",self.epoch);
+                    return Ok(());
+                }
                 let fd=packet.fd.ok_or("missing RFCOMM descriptor")?;
                 if self.channels.len()>=8||self.channels.iter().any(|c|c.radio_stream.as_deref()==Some(stream)){let _=self.radio.call(json!({"op":"release","stream":stream,"device":device}),Duration::from_secs(1));return Ok(());}
                 if self.config.peer.is_none(){self.config.peer=Some(address.clone());emit(json!({"event":"target_selected","address":address,"session_epoch":self.epoch}));}
@@ -448,7 +467,7 @@ impl Owner{
                 let name=if v["success"]==true{"bluetooth_reconnect_ready"}else{"bluetooth_reconnect_failed"};
                 if let Some(reason)=v["reason"].as_str(){emit(json!({"event":name,"session_epoch":self.epoch,"reason":safe_failure(reason)}));}else{event(name,self.epoch);}
             },
-            Some("stage")=>{println!("{}",v);},
+            Some("stage")=>{logln!("{}",v);},
             Some("stopped")=>return Err("radio registration ended".into()),
             // ACL disconnect also occurs during normal Wi-Fi handoff.
             Some("disconnected")=>{},_=>if packet.fd.is_some(){return Err("unexpected radio descriptor".into());},
@@ -465,6 +484,15 @@ impl Owner{
         let source=match address.ip(){std::net::IpAddr::V4(v)=>v,_=>continue};
         let Some(changed)=admit_peer(self.offered_peer_ip,self.local,&mut self.peer_bound,&mut self.peer_ip,source,self.authenticated) else {continue};
         if self.channels.len()>=8||self.channels.iter().any(|c|c.kind==kind&&(kind!=Kind::Nearby||c.radio_stream.is_none())){continue;}
+        // A second control connection while a projection is already active must
+        // not tear down the working session: reject it and keep the old one.
+        // (begin_media() fails with "projection already active", and the generic
+        // error path below used to call stop_projection(), discarding the live
+        // projection and its DMSDP session.)
+        if kind==Kind::Control&&self.media.is_some(){
+            event("control_stream_rejected",self.epoch);
+            continue;
+        }
         if changed{emit(json!({"event":"peer_ip_learned","session_epoch":self.epoch,"detail":"hotspot_subnet"}));}
         if kind==Kind::Control{self.next_epoch()?;}
         let fd:OwnedFd=stream.into();let mut channel=Channel::new(fd,kind,self.epoch)?;
@@ -495,7 +523,7 @@ impl Owner{
             Err(error)=>{let reason=safe_failure(&error);emit(json!({"event":"auth_worker_error","session_epoch":c.epoch,"reason":reason}));return Err(reason.into());}
         };
         emit(auth_step(c.epoch,&result));
-        println!("{}",authentication_progress(c.epoch,&result["metadata"]));
+        logln!("{}",authentication_progress(c.epoch,&result["metadata"]));
         if let Some(reply)=result["reply"].as_str(){c.enqueue(unhex(reply)?)?;}
         // op4 is a post-authentication notification: key_ready reflects the
         // existing HiChain session but no key is re-exported.
@@ -503,6 +531,8 @@ impl Owner{
         wipe_field(&mut result,"key");
     }Ok(())}
     fn receive_control(&mut self,c:&mut Channel,bytes:&[u8])->Result<()>{let result=self.worker.call(&json!({"op":"dmsdp-receive","session":c.token,"data":hex(bytes),"now_us":now_us(),"capture":false}))?;
+        // Only a complete control frame proves the peer is alive. The decoder buffers
+        // partial data without error, so raw byte arrival must not refresh the clock.
         if result["events"].as_array().is_some_and(|v|!v.is_empty()){c.last_valid=Instant::now();}
         pending(c,&result)?;let state=&result["state"];c.negotiated=state["negotiated"]==true;
         if c.negotiated{self.emit_stage_once(1,"session_established","dmsdp_negotiated",c.epoch);}
@@ -547,7 +577,11 @@ impl Owner{
             let mut failed=false;let mut eof=false;let mut reason="protocol_error";
             if !c.closing{for _ in 0..8{match c.read(){Ok(Some(mut bytes))=>{let handled=self.handle(&mut c,&bytes);wipe(&mut bytes);if let Err(error)=handled{reason=safe_failure(&error);failed=true;break;}},Ok(None)=>break,Err(_)=>{eof=true;break;}}}}
             if c.kind==Kind::Control&&!failed&&!eof{
-                if c.last_valid.elapsed()>=Duration::from_secs(8){failed=true;event("control_peer_timeout",c.epoch);}
+                // Before DMSDP negotiation completes the peer is still handshaking,
+                // so the liveness budget is wider; afterwards an 8 s silence with
+                // nothing received at all still counts as a dead channel.
+                let budget=if c.negotiated{Duration::from_secs(8)}else{Duration::from_secs(30)};
+                if c.last_valid.elapsed()>=budget{failed=true;event("control_peer_timeout",c.epoch);}
                 else if c.negotiated&&c.last_heartbeat.elapsed()>=Duration::from_secs(1){match self.worker.call(&json!({"op":"dmsdp-heartbeat","session":c.token})){Ok(v)=>{if let Some(h)=v["heartbeat"].as_str(){if c.enqueue(unhex(h)?).is_err(){failed=true;}}c.last_heartbeat=Instant::now();},Err(_)=>{failed=true;}}}
             }
             if matches!(c.kind,Kind::Nearby|Kind::Business|Kind::Data)&&!self.authenticated&&c.created.elapsed()>authentication_timeout(self.config.pair,self.config.pair_seconds){failed=true;reason="authentication_timeout";}
@@ -559,7 +593,15 @@ impl Owner{
         Ok(())
     }
     fn stats(&mut self,force:bool)->Result<()>{if self.media.is_none()||!force&&self.last_poll.elapsed()<Duration::from_millis(250){return Ok(());}self.last_poll=Instant::now();
-        let response=self.media_call(json!({"op":"status"}))?;let state=&response["state"];
+        // A dead media worker ends this projection, not the receiver: propagating
+        // the IPC error used to exit the whole owner (and the watcher then restored
+        // factory Bluetooth), turning a recoverable media fault into a dead session.
+        let response=match self.media_call(json!({"op":"status"})){Ok(v)=>v,Err(error)=>{
+            let reason=safe_failure(&error);
+            emit(json!({"event":"media_worker_lost","session_epoch":self.epoch,"reason":reason}));
+            self.stop_projection();
+            return Ok(());
+        }};let state=&response["state"];
         let video_this_epoch=state["epoch_video_frames"].as_u64().unwrap_or(0)>0;
         let mic_stage=state["microphone_consumer_stage"].as_str().unwrap_or("");
         if mic_stage=="failed"&&self.mic_consumer_stage!="failed"{emit(json!({"event":"mic_failed","session_epoch":self.epoch,"reason":state["microphone_consumer_reason"].as_str().unwrap_or(""),"attempts":state["microphone_consumer_attempts"].as_u64().unwrap_or(0)}));}
@@ -573,7 +615,7 @@ impl Owner{
                 let result=self.worker.call(&json!({"op":"dmsdp-display-resume","session":c.token}))?;pending(c,&result)?;
             }}
         }}
-        if force||self.last_stats.elapsed()>=Duration::from_secs(1){let mut out=state.clone();out["event"]="bridge_stats".into();out["session_epoch"]=self.epoch.into();println!("{out}");self.last_stats=Instant::now();}
+        if force||self.last_stats.elapsed()>=Duration::from_secs(1){let mut out=state.clone();out["event"]="bridge_stats".into();out["session_epoch"]=self.epoch.into();logln!("{out}");self.last_stats=Instant::now();}
         if self.video_set&&state["video_ended"]==true{self.stop_projection();}Ok(())}
     fn stop_projection(&mut self){
         if self.closing{return;}self.closing=true;
@@ -621,6 +663,31 @@ impl Drop for Owner{fn drop(&mut self){self.shutdown();}}
         let synthetic="synthetic device 11:22:33:44:55:66 path dev_11_22_33_44_55_66 failed: short 1:2:3 ok";
         let masked=redact_log(synthetic);
         assert!(!masked.contains("11:22")&&!masked.contains("11_22")&&masked.contains("1:2:3")&&masked.contains("ok"));
+    }
+    #[test]fn redaction_never_panics_on_truncated_or_exact_length_identifiers(){
+        // Regression: dev_at used a `len()<20` guard while its k=5 step reads s[20]
+        // (the full `dev_` + 6 pairs is 21 bytes), so a line ending in a 20-byte
+        // `dev_` prefix aborted the receiver. The step was also 20, which left the
+        // last hex digit of a complete path unmasked.
+        for len in 0..=24usize{
+            let path=format!("dev_AA_BB_CC_DD_EE_FF");
+            let cut=&path.as_bytes()[..len.min(path.len())];
+            if let Ok(text)=std::str::from_utf8(cut){let _=redact_log(text);let _=redact_log(&format!("log {text}"));let _=redact_log(&format!("{text} tail"));}
+        }
+        // Exact lengths: 21 consumes the whole pattern with nothing left behind.
+        assert_eq!(redact_log("dev_AA_BB_CC_DD_EE_FF"),"dev_xx_xx_xx_xx_xx_xx");
+        assert_eq!(redact_log("/org/bluez/hci0/dev_AA_BB_CC_DD_EE_FF"),"/org/bluez/hci0/dev_xx_xx_xx_xx_xx_xx");
+        assert_eq!(redact_log("AA:BB:CC:DD:EE:FF"),"xx:xx:xx:xx:xx:xx");
+        // A 20-byte truncated prefix must not panic and must not be partially masked.
+        assert_eq!(redact_log("dev_AA_BB_CC_DD_EE_F"),"dev_AA_BB_CC_DD_EE_F");
+        // One byte short of a full path is still not a pattern.
+        assert_eq!(redact_log("dev_AA_BB_CC_DD_EE_"),"dev_AA_BB_CC_DD_EE_");
+        // No byte of the original identifier survives masking (the mask itself is
+        // `xx`/`dev_xx`, so check for the source digits rather than for hex in general).
+        for (input,marker) in [("dev_AA_BB_CC_DD_EE_FF","AA_BB_CC_DD_EE_FF"),("x dev_1A_2B_3C_4D_5E_6F y","1A_2B_3C_4D_5E_6F"),("AA:BB:CC:DD:EE:FF","AA:BB:CC:DD:EE:FF")]{let out=redact_log(input);assert!(!out.contains(marker)&&!out.contains(&marker[..2]),"identifier survived: {out}");}
+        // A complete path leaves no trailing digit after the mask (the old step bug).
+        let full=redact_log("dev_AA_BB_CC_DD_EE_FF");
+        assert!(full.ends_with("dev_xx_xx_xx_xx_xx_xx")&&full.len()==21,"trailing bytes survived: {full}");
     }
     #[test]fn peer_admission_binds_one_session_peer(){
         let local=Ipv4Addr::new(192,168,49,1);let offered=Ipv4Addr::new(192,168,49,2);

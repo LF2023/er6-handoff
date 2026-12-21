@@ -45,7 +45,18 @@ impl Link{
         // its suffix preserves framing without dropping the phone session.
         self.prune(2);self.prune(6);self.wait_key=true;self.push(6,0,&[],0);
     }
-    fn session(&mut self,active:bool){if self.queue.iter().any(|v|v.offset>0){self.disconnect();}self.active=active;self.established=false;self.clear();self.push(4,u8::from(active),&[],0);self.push(1,0,&[SCREEN_WIDTH.to_le_bytes(),SCREEN_HEIGHT.to_le_bytes(),30u32.to_le_bytes()].concat(),0);if self.audio{self.push(5,self.audio_role,&[1],0);}if active{if let Some(v)=self.microphone.clone(){self.push(7,0,&v,0);}}else{self.microphone=None;self.mic_pcm.clear();}}
+    fn session(&mut self,active:bool){
+        if self.queue.iter().any(|v|v.offset>0){self.disconnect();}
+        self.active=active;self.established=false;self.clear();
+        self.push(4,u8::from(active),&[],0);
+        self.push(1,0,&[SCREEN_WIDTH.to_le_bytes(),SCREEN_HEIGHT.to_le_bytes(),30u32.to_le_bytes()].concat(),0);
+        // AudioCtl must follow the session state. Sending kind 5 with a hardcoded 1
+        // on an inactive session re-armed aplay right after the consumer had
+        // released it, so returning to the native UI left the ALSA device busy and
+        // factory music/voice could not open it.
+        if self.audio{self.push(5,self.audio_role,&[u8::from(active)],0);}
+        if active{if let Some(v)=self.microphone.clone(){self.push(7,0,&v,0);}}else{self.microphone=None;self.mic_pcm.clear();}
+    }
     fn audio(&mut self,active:bool){self.audio=active;self.prune(3);self.push(5,self.audio_role,&[u8::from(active)],0);}
     fn microphone(&mut self,generation:u64,active:bool){let v=json!({"generation":generation,"active":active,"sample_rate":16000,"channels":1}).to_string().into_bytes();self.microphone=active.then(||v.clone());self.mic_pcm.clear();self.push(7,0,&v,0);}
     fn media(&mut self,kind:u8,data:&[u8],pts:u64,key:bool)->bool{
@@ -220,13 +231,13 @@ impl Engine{
         if self.mic_service.is_some()&&self.mic_port.is_some(){
             self.mic_failures=self.mic_failures.saturating_add(1).min(6);
             let retry_ms=250u64<<self.mic_failures.saturating_sub(1);self.mic_retry=Some(Instant::now()+Duration::from_millis(retry_ms));
-            println!("{}",json!({"event":"microphone_error","capture_stopped":true,"retry_ms":retry_ms}));
+            logln!("{}",json!({"event":"microphone_error","capture_stopped":true,"retry_ms":retry_ms}));
         }
     }
     fn retry_microphone(&mut self){
         if self.mic_retry.is_some_and(|at|Instant::now()>=at){
             self.mic_retry=None;
-            if self.mic_service.is_some(){if self.restart_microphone().is_err(){self.microphone_fault();}else{println!("{}",json!({"event":"microphone_recovered"}));}}
+            if self.mic_service.is_some(){if self.restart_microphone().is_err(){self.microphone_fault();}else{logln!("{}",json!({"event":"microphone_recovered"}));}}
         }
     }
     fn stop_video(&mut self){self.consumer_display="none".into();self.consumer_mic_stage.clear();self.consumer_mic_reason.clear();self.consumer_mic_attempts=0;self.stop_microphone();self.release_inputs();self.flush_input();self.video=None;self.video_bytes.clear();self.video_open=false;self.video_ended=true;self.input=None;self.input_queue.clear();self.contact=None;self.keys.clear();self.stop_audio();self.link.session(false);}
@@ -256,7 +267,7 @@ impl Engine{
             let video=connect(self.local,self.peer,media_port,Duration::from_secs(2))?;
             let input_port=if v["input_port"].is_null(){None}else{Some(port(v,"input_port")?)};
             let input=if let Some(p)=input_port{Some(connect(self.local,self.peer,p,Duration::from_secs(2))?)}else{None};
-            eprintln!("[media] set-video media_port={media_port} input_port={input_port:?} input_connected={}",input.is_some());
+            logerrln!("[media] set-video media_port={media_port} input_port={input_port:?} input_connected={}",input.is_some());
             self.video=Some(video);self.input=input;self.input_port=input_port;self.video_open=true;self.video_ended=false;self.epoch_video_frames=0;self.video_decoder=media::Video::new();self.parameters=[None,None];self.input_start=Instant::now();
         },
         "audio-begin"=>{self.stop_audio();if self.link.audio_role==3&&self.mic_service.as_deref()==Some("modemMic"){self.link.audio(true);}self.audio_generation=self.audio_generation.checked_add(1).ok_or("audio generation exhausted")?;self.audio=media::Audio::new();},
@@ -332,7 +343,7 @@ impl Engine{
             if matches!(stage,"starting"|"streaming"|"failed"|"stopped"){
                 let reason:String=v["reason"].as_str().unwrap_or("").chars().filter(|c|c.is_ascii_alphanumeric()||*c=='_'||*c=='-').take(40).collect();
                 let attempts=v["attempts"].as_u64().unwrap_or(0);
-                if stage=="failed"||self.consumer_mic_stage!=stage{eprintln!("[media] mic_{stage} generation={} reason={} attempts={} will_retry={}",v["generation"].as_u64().unwrap_or(0),reason,attempts,v["will_retry"].as_bool().unwrap_or(false));}
+                if stage=="failed"||self.consumer_mic_stage!=stage{logerrln!("[media] mic_{stage} generation={} reason={} attempts={} will_retry={}",v["generation"].as_u64().unwrap_or(0),reason,attempts,v["will_retry"].as_bool().unwrap_or(false));}
                 self.consumer_mic_stage=stage.to_string();self.consumer_mic_reason=reason;self.consumer_mic_attempts=attempts;
             }
             return;
@@ -341,7 +352,7 @@ impl Engine{
             let stage=v["stage"].as_str().unwrap_or("");
             if matches!(stage,"alive"|"opened"|"error"|"exit"|"stopped"){
                 let reason:String=v["reason"].as_str().unwrap_or("").chars().filter(|c|c.is_ascii_alphanumeric()||*c=='_'||*c=='-').take(40).collect();
-                if self.consumer_audio_stage!=stage||self.consumer_audio_reason!=reason{eprintln!("[media] audio_consumer stage={} reason={}",stage,reason);}
+                if self.consumer_audio_stage!=stage||self.consumer_audio_reason!=reason{logerrln!("[media] audio_consumer stage={} reason={}",stage,reason);}
                 self.consumer_audio_stage=stage.to_string();self.consumer_audio_reason=reason;
             }
             return;
@@ -363,7 +374,7 @@ impl Engine{
                 if !x.is_finite()||!y.is_finite()||!(0.0..=1.0).contains(&x)||!(0.0..=1.0).contains(&y){return;}
                 let xy=((x*SCREEN_WIDTH as f64) as u16,(y*SCREEN_HEIGHT as f64) as u16);let xy=(xy.0.min((SCREEN_WIDTH-1) as u16),xy.1.min((SCREEN_HEIGHT-1) as u16));let action=if down{if self.contact.is_some(){2}else{0}}else{1};self.contact=down.then_some(xy);(xy,action)
             };
-            if let Ok(body)=media::touch(xy.0,xy.1,action,self.input_start.elapsed().as_millis() as u32){self.queue_input(body,Duration::from_millis(if action==1{40}else{20}),None);self.input_events+=1;if self.input_events==1{eprintln!("[media] first touch feedback delivered x={} y={} action={}",xy.0,xy.1,action);}}
+            if let Ok(body)=media::touch(xy.0,xy.1,action,self.input_start.elapsed().as_millis() as u32){self.queue_input(body,Duration::from_millis(if action==1{40}else{20}),None);self.input_events+=1;if self.input_events==1{logerrln!("[media] first touch feedback delivered x={} y={} action={}",xy.0,xy.1,action);}}
         }
     }
     fn flush_input(&mut self){

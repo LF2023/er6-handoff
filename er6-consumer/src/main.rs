@@ -51,6 +51,24 @@ const DEFAULT_AUDIO_CMD: &str =
 const VIDEO_PENDING_LIMIT: usize = 256 * 1024;
 const RESTART_INTERVAL: Duration = Duration::from_secs(2);
 
+/// Logging macros that never panic. `println!`/`eprintln!` panic when the write
+/// fails (ENOSPC on a full `/data`, EPIPE), which killed the whole consumer and
+/// dropped the projection; a full disk must degrade logging, not the session.
+#[macro_export]
+macro_rules! logln {
+    ($($arg:tt)*) => {{
+        use std::io::Write as _;
+        let _ = writeln!(std::io::stdout(), $($arg)*);
+    }};
+}
+#[macro_export]
+macro_rules! logerrln {
+    ($($arg:tt)*) => {{
+        use std::io::Write as _;
+        let _ = writeln!(std::io::stderr(), $($arg)*);
+    }};
+}
+
 static SHUTDOWN: AtomicBool = AtomicBool::new(false);
 extern "C" fn on_signal(_: i32) {
     SHUTDOWN.store(true, Ordering::SeqCst);
@@ -80,19 +98,19 @@ struct Args {
 }
 
 fn usage() {
-    println!("hicar-consumer {} — ER6 consumer for HelloCar media.sock", env!("CARGO_PKG_VERSION"));
-    println!("Usage: hicar-consumer [--live-socket /run/hellocar/media.sock] [--record DIR]");
-    println!("  --video-cmd CMD     video pipeline (default: gst-launch -m ...; keep -m and no -q)");
-    println!("  --audio-cmd CMD     audio pipeline (default: aplay -D default ...; empty disables)");
-    println!("  --no-video / --no-audio   disable that sink");
-    println!("  --touch-dev PATH    evdev touch device (default /dev/input/event5)");
-    println!("  --key-dev PATH      evdev key device (default /dev/input/event0)");
-    println!("  --touch-area MINX,MINY,MAXX,MAXY   raw touch range (default 0,0,959,1279)");
-    println!("  --no-input          do not open touch/key devices");
-    println!("  --record DIR        debug recording (off by default); bounded by the limits below");
-    println!("  --record-max-mb N   recording byte cap (default 64; counts across reconnects)");
-    println!("  --record-max-secs N recording time cap (default 300)");
-    println!("  --record-min-free-mb N  stop recording below N MB free (or when free space is unknown; default 256)");
+    logln!("hicar-consumer {} — ER6 consumer for HelloCar media.sock", env!("CARGO_PKG_VERSION"));
+    logln!("Usage: hicar-consumer [--live-socket /run/hellocar/media.sock] [--record DIR]");
+    logln!("  --video-cmd CMD     video pipeline (default: gst-launch -m ...; keep -m and no -q)");
+    logln!("  --audio-cmd CMD     audio pipeline (default: aplay -D default ...; empty disables)");
+    logln!("  --no-video / --no-audio   disable that sink");
+    logln!("  --touch-dev PATH    evdev touch device (default /dev/input/event5)");
+    logln!("  --key-dev PATH      evdev key device (default /dev/input/event0)");
+    logln!("  --touch-area MINX,MINY,MAXX,MAXY   raw touch range (default 0,0,959,1279)");
+    logln!("  --no-input          do not open touch/key devices");
+    logln!("  --record DIR        debug recording (off by default); bounded by the limits below");
+    logln!("  --record-max-mb N   recording byte cap (default 64; counts across reconnects)");
+    logln!("  --record-max-secs N recording time cap (default 300)");
+    logln!("  --record-min-free-mb N  stop recording below N MB free (or when free space is unknown; default 256)");
 }
 
 fn parse_args() -> Result<Args, String> {
@@ -294,6 +312,7 @@ struct MicConfig {
     rediscover_ms: u64,
     no_data_ms: u64,
     stall_ms: u64,
+    silence_ms: u64,
     max_retries: u32,
     retry_base_ms: u64,
 }
@@ -310,6 +329,11 @@ impl MicConfig {
             rediscover_ms: env_u64("HELLOCAR_MIC_REDISCOVER_MS", 300).min(5000),
             no_data_ms,
             stall_ms: env_u64("HELLOCAR_MIC_STALL_MS", no_data_ms).clamp(100, 60000),
+            // Digital silence (all-zero PCM) is a normal microphone state, not a
+            // stalled stream: the ER6 main mic is muted or routed to the modem path
+            // during calls. Only a much longer silence window is treated as a fault,
+            // and it is configurable/disable-able (0 = never).
+            silence_ms: env_u64("HELLOCAR_MIC_SILENCE_MS", 60000).min(3_600_000),
             max_retries: env_u64("HELLOCAR_MIC_MAX_RETRIES", 5).min(20) as u32,
             retry_base_ms: env_u64("HELLOCAR_MIC_RETRY_MS", 500).clamp(10, 5000),
         }
@@ -372,7 +396,11 @@ fn read_pipe_bounded<R: Read + AsRawFd + Send + 'static>(mut r: R, limit: usize,
 /// Run a short PulseAudio client command with a timeout. stdout/stderr are
 /// drained concurrently (bounded) so large pactl output cannot fill a pipe and
 /// falsely time out; stderr is classified on failure.
-fn pulse_command(cmd: &str, args: &[&str], timeout: Duration) -> Result<Vec<u8>, String> {
+///
+/// `cancel` lets the caller abort early: MicCapture::stop() joins the worker
+/// synchronously on the media loop, so a pactl call that ignored the stop flag
+/// froze video/audio for its full 5 s timeout.
+fn pulse_command(cmd: &str, args: &[&str], timeout: Duration, cancel: &AtomicBool) -> Result<Vec<u8>, String> {
     let mut c = Command::new(cmd);
     c.args(args)
         .env("PULSE_SERVER", pulse_server())
@@ -390,6 +418,11 @@ fn pulse_command(cmd: &str, args: &[&str], timeout: Duration) -> Result<Vec<u8>,
         match child.try_wait() {
             Ok(Some(status)) => break Ok(status),
             Ok(None) => {
+                if cancel.load(Ordering::SeqCst) {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break Err("stopped");
+                }
                 if start.elapsed() >= timeout {
                     let _ = child.kill();
                     let _ = child.wait();
@@ -419,32 +452,33 @@ fn pulse_command(cmd: &str, args: &[&str], timeout: Duration) -> Result<Vec<u8>,
     }
 }
 
-fn discover_mic_cid_now() -> Option<String> {
-    let out = pulse_command("pactl", &["list", "source-outputs"], Duration::from_secs(5)).ok()?;
+fn discover_mic_cid_now(cancel: &AtomicBool) -> Option<String> {
+    let out = pulse_command("pactl", &["list", "source-outputs"], Duration::from_secs(5), cancel).ok()?;
     let text = String::from_utf8_lossy(&out);
     find_source_output_cid(&text)
 }
 
-fn resolve_initial_cid(generation: u64) -> (String, &'static str) {
+fn resolve_initial_cid(generation: u64, cancel: &AtomicBool) -> (String, &'static str) {
     if let Ok(v) = std::env::var("HELLOCAR_MIC_CID") {
         let v = v.trim();
         if !v.is_empty() {
             return (v.to_string(), "env");
         }
     }
-    match discover_mic_cid_now() {
+    match discover_mic_cid_now(cancel) {
         Some(cid) => (cid, "auto"),
         None => {
-            println!("[consumer] mic cid source=fallback generation={generation} cid={DEFAULT_MIC_CID} (no matching source-output)");
+            logln!("[consumer] mic cid source=fallback generation={generation} cid={DEFAULT_MIC_CID} (no matching source-output)");
             (DEFAULT_MIC_CID.to_string(), "fallback")
         }
     }
 }
 
-fn check_pulse_source(device: &str) -> Result<PulseSource, String> {
-    let out = pulse_command("pactl", &["list", "sources"], Duration::from_secs(5)).map_err(|e| match e.as_str() {
+fn check_pulse_source(device: &str, cancel: &AtomicBool) -> Result<PulseSource, String> {
+    let out = pulse_command("pactl", &["list", "sources"], Duration::from_secs(5), cancel).map_err(|e| match e.as_str() {
         "command_unavailable" => "pactl_missing".to_string(),
         "timeout" => "pactl_timeout".to_string(),
+        "stopped" => "stopped".to_string(),
         "permission_denied" => "permission_denied".to_string(),
         "pulse_unavailable" => "pulse_unavailable".to_string(),
         _ => "pactl_failed".to_string(),
@@ -483,7 +517,7 @@ fn stderr_push(summary: &Arc<Mutex<StderrSummary>>, raw: &str) {
     let Ok(mut g) = summary.lock() else { return };
     g.total = g.total.saturating_add(1);
     if g.lines.len() < MIC_STDERR_MAX_LINES {
-        println!("[consumer] mic parecord: {s}");
+        logln!("[consumer] mic parecord: {s}");
         g.lines.push(s);
     }
 }
@@ -593,7 +627,7 @@ impl MicStream {
                     return;
                 }
                 self.started = true;
-                println!("[consumer] stage mic=streaming generation={generation} source=valid_pcm");
+                logln!("[consumer] stage mic=streaming generation={generation} source=valid_pcm");
                 send_fb(fb, &mic_status_feedback("streaming", generation, "", 0, false));
             }
             if valid {
@@ -607,10 +641,10 @@ impl MicStream {
                     self.blocks += 1;
                     self.bytes += frame.len() as u64;
                 }
-                Err(e) => println!("[consumer] mic record error: {e}"),
+                Err(e) => logln!("[consumer] mic record error: {e}"),
             }
             if self.started && self.blocks >= self.next_log {
-                println!(
+                logln!(
                     "[consumer] stage mic=streaming generation={generation} blocks={} bytes={} valid_blocks={}",
                     self.blocks, self.bytes, self.valid_blocks
                 );
@@ -630,22 +664,22 @@ fn run_mic_session(
     cid_source: &str,
     allow_refresh: bool,
 ) -> MicSessionEnd {
-    let source = match check_pulse_source(&cfg.device) {
+    let source = match check_pulse_source(&cfg.device, stop) {
         Ok(s) => s,
         Err(reason) => {
-            println!(
+            logln!(
                 "[consumer] mic source check failed generation={generation} device={} reason={reason}",
                 cfg.device
             );
             return mic_fail(&reason, None);
         }
     };
-    println!(
+    logln!(
         "[consumer] mic source generation={generation} name={} format={} rate={} channels={} spec={}",
         source.name, source.sample_format, source.rate, source.channels, source.sample_spec
     );
     if source.sample_format != MIC_FORMAT || source.channels != MIC_CHANNELS || source.rate != MIC_RATE {
-        println!(
+        logln!(
             "[consumer] mic source format mismatch generation={generation} device={} got={} need={MIC_FORMAT} {MIC_CHANNELS}ch {MIC_RATE}Hz",
             cfg.device, source.sample_spec
         );
@@ -665,7 +699,7 @@ fn run_mic_session(
     let mut child = match c.spawn() {
         Ok(ch) => ch,
         Err(e) => {
-            println!(
+            logln!(
                 "[consumer] mic spawn failed generation={generation} command={} reason=spawn_failed error={e}",
                 cfg.parecord
             );
@@ -691,7 +725,7 @@ fn run_mic_session(
     if let Ok(mut g) = child_slot.lock() {
         *g = Some(child);
     }
-    println!(
+    logln!(
         "[consumer] mic capture started generation={generation} pid={pid} cid_source={cid_source} cid={cid} device={} format={MIC_FORMAT} rate={MIC_RATE} channels={MIC_CHANNELS} channel={} gain={} source_name={} source_spec={}",
         cfg.device, cfg.channel, cfg.gain, source.name, source.sample_spec
     );
@@ -764,16 +798,21 @@ fn run_mic_session(
         }
         if !refresh_done && Instant::now() >= refresh_at {
             refresh_done = true;
-            match discover_mic_cid_now() {
+            match discover_mic_cid_now(stop) {
                 Some(new_cid) if new_cid != cid => {
-                    println!("[consumer] mic cid source=post_start generation={generation} cid={new_cid} (replaces fallback)");
+                    logln!("[consumer] mic cid source=post_start generation={generation} cid={new_cid} (replaces fallback)");
                     refreshed = Some(new_cid);
                     reason = "cid_refresh".into();
                     break;
                 }
-                Some(new_cid) => println!("[consumer] mic cid source=post_start generation={generation} cid={new_cid} confirmed"),
-                None => println!("[consumer] mic cid source=post_start generation={generation} none (keeping fallback)"),
+                Some(new_cid) => logln!("[consumer] mic cid source=post_start generation={generation} cid={new_cid} confirmed"),
+                None => logln!("[consumer] mic cid source=post_start generation={generation} none (keeping fallback)"),
             }
+            // The refresh runs up to 5 s inside this read loop and delivers no PCM
+            // meanwhile. Without resetting the stall clock the very next check saw
+            // `last_data` older than stall_ms and tore down a healthy stream as
+            // "stalled".
+            last_data = Instant::now();
         }
         let now = Instant::now();
         if !stream.started {
@@ -781,10 +820,19 @@ fn run_mic_session(
                 reason = if raw_bytes == 0 { "no_output".into() } else { "no_valid_pcm".into() };
                 break;
             }
-        } else if now.duration_since(last_data) >= Duration::from_millis(cfg.stall_ms)
-            || now.duration_since(stream.last_valid) >= Duration::from_millis(cfg.stall_ms)
-        {
+        } else if now.duration_since(last_data) >= Duration::from_millis(cfg.stall_ms) {
+            // A stalled *byte stream* is a real fault (parecord stopped delivering).
             reason = "stalled".into();
+            break;
+        } else if cfg.silence_ms > 0
+            && now.duration_since(stream.last_valid) >= Duration::from_millis(cfg.silence_ms)
+        {
+            // All-zero PCM for a long time is reported separately: digital silence is
+            // a normal state while the mic is muted or routed to the modem path, and
+            // tearing the capture down on it would cut the uplink mid-call. Only a
+            // much longer window (HELLOCAR_MIC_SILENCE_MS, default 60 s; 0 = never)
+            // is treated as a fault.
+            reason = "silence".into();
             break;
         }
         if let Some(at) = exit_at {
@@ -825,6 +873,11 @@ fn run_mic_session(
     if reason == "stopped" {
         failed = false;
     }
+    // Long digital silence is an expected state (muted mic / modem routing), not a
+    // capture failure: report it and end this session without burning retries.
+    if reason == "silence" {
+        failed = false;
+    }
     MicSessionEnd { reason, blocks: stream.blocks, bytes: stream.bytes, status, refreshed_cid: refreshed, failed }
 }
 
@@ -833,9 +886,15 @@ fn mic_capture_worker(
     fb: Arc<Feedback>,
     stop: Arc<AtomicBool>,
     child_slot: Arc<Mutex<Option<Child>>>,
+    exhausted: Arc<AtomicBool>,
     cfg: MicConfig,
 ) {
     let mut failures = 0u32;
+    // Failures after the stream had already delivered blocks are counted separately
+    // from establishment failures. Resetting one shared counter on `blocks > 0`
+    // made `will_retry` permanently true, so HELLOCAR_MIC_MAX_RETRIES never applied
+    // and a stream that kept dying after starting restarted forever.
+    let mut interruptions = 0u32;
     let mut current_cid: Option<(String, &'static str)> = None;
     let max_attempts = cfg.max_retries + 1;
     loop {
@@ -845,7 +904,7 @@ fn mic_capture_worker(
         let (cid, cid_source, allow_refresh) = match current_cid.take() {
             Some((c, s)) => (c, s, false),
             None => {
-                let (c, s) = resolve_initial_cid(generation);
+                let (c, s) = resolve_initial_cid(generation, &stop);
                 (c, s, true)
             }
         };
@@ -857,34 +916,52 @@ fn mic_capture_worker(
             current_cid = Some((new_cid, "post_start"));
             continue;
         }
-        if end.blocks > 0 {
-            failures = 0;
-        }
         if !end.failed {
+            // Long digital silence ends the session without retries; report it so
+            // the reason is visible (stopped/cid_refresh are not interesting here).
+            if end.reason == "silence" {
+                let reason = sanitize_reason(&end.reason);
+                logln!(
+                    "[consumer] stage mic=ended generation={generation} reason={reason} bytes={} blocks={} status={}",
+                    end.bytes, end.blocks, end.status.as_deref().unwrap_or("none")
+                );
+                send_fb(&fb, &mic_status_feedback("stopped", generation, &reason, 0, false));
+            }
             break;
         }
-        failures = failures.saturating_add(1);
-        let will_retry = failures < max_attempts;
+        let established = end.blocks > 0;
+        let attempts = if established {
+            interruptions = interruptions.saturating_add(1);
+            interruptions
+        } else {
+            failures = failures.saturating_add(1);
+            failures
+        };
+        let will_retry = attempts < max_attempts;
         let reason = sanitize_reason(&end.reason);
-        println!(
-            "[consumer] stage mic=failed generation={generation} reason={reason} attempts={failures}/{max_attempts} will_retry={will_retry} bytes={} blocks={} status={}",
+        logln!(
+            "[consumer] stage mic=failed generation={generation} reason={reason} attempts={attempts}/{max_attempts} will_retry={will_retry} after_stream={established} bytes={} blocks={} status={}",
             end.bytes, end.blocks, end.status.as_deref().unwrap_or("none")
         );
-        send_fb(&fb, &mic_status_feedback("failed", generation, &reason, failures, will_retry));
+        send_fb(&fb, &mic_status_feedback("failed", generation, &reason, attempts, will_retry));
         if !will_retry {
-            println!("[consumer] mic capture giving up generation={generation} reason={reason} attempts={failures}");
+            logln!("[consumer] mic capture giving up generation={generation} reason={reason} attempts={attempts}");
+            exhausted.store(true, Ordering::SeqCst);
             break;
         }
-        let exp = failures.saturating_sub(1).min(3);
+        // 0.5 -> 1 -> 2 -> 4 -> 8 s (README documents five tiers; `.min(3)` used to
+        // cap this at 4 s and made the 8 s tier unreachable).
+        let exp = attempts.saturating_sub(1).min(4);
         let delay = cfg.retry_base_ms.saturating_mul(1u64 << exp).min(8000);
         sleep_interruptible(&stop, Duration::from_millis(delay));
     }
-    println!("[consumer] mic worker exit generation={generation}");
+    logln!("[consumer] mic worker exit generation={generation}");
 }
 
 struct MicCapture {
     generation: u64,
     stop: Arc<AtomicBool>,
+    exhausted: Arc<AtomicBool>,
     child: Arc<Mutex<Option<Child>>>,
     join: Option<thread::JoinHandle<()>>,
 }
@@ -892,14 +969,17 @@ struct MicCapture {
 impl MicCapture {
     fn start(generation: u64, fb: Arc<Feedback>) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
+        let exhausted = Arc::new(AtomicBool::new(false));
         let child = Arc::new(Mutex::new(None));
-        let (stop_w, child_w, fb_w) = (stop.clone(), child.clone(), fb);
+        let (stop_w, child_w, fb_w, ex_w) = (stop.clone(), child.clone(), fb, exhausted.clone());
         let cfg = MicConfig::from_env();
-        let join = thread::spawn(move || mic_capture_worker(generation, fb_w, stop_w, child_w, cfg));
-        Self { generation, stop, child, join: Some(join) }
+        let join = thread::spawn(move || mic_capture_worker(generation, fb_w, stop_w, child_w, ex_w, cfg));
+        Self { generation, stop, exhausted, child, join: Some(join) }
     }
-    fn finished(&self) -> bool {
-        self.join.as_ref().is_some_and(|j| j.is_finished())
+    /// The worker ran out of retries and exited on its own (as opposed to being
+    /// stopped by us). A resent MicCtl for this generation must not restart it.
+    fn gave_up(&self) -> bool {
+        self.exhausted.load(Ordering::SeqCst)
     }
     fn stop(mut self) {
         self.stop.store(true, Ordering::SeqCst);
@@ -935,7 +1015,7 @@ impl Recorder {
     fn new(dir: &str, max_mb: u64, max_secs: u64, min_free_mb: u64) -> Self {
         let dirp = PathBuf::from(dir);
         if let Err(e) = std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&dirp) {
-            eprintln!("[consumer] cannot create record dir {dir}: {e}");
+            logerrln!("[consumer] cannot create record dir {dir}: {e}");
         }
         let _ = std::fs::set_permissions(&dirp, std::fs::Permissions::from_mode(0o700));
         let existing = |name: &str| std::fs::metadata(dirp.join(name)).map(|m| m.len()).unwrap_or(0);
@@ -955,7 +1035,7 @@ impl Recorder {
         if r.written >= r.max_bytes {
             let bytes = r.written;
             r.stopped = Some("limit_bytes");
-            println!("[consumer] stage recording=stopped reason=limit_bytes bytes={bytes}");
+            logln!("[consumer] stage recording=stopped reason=limit_bytes bytes={bytes}");
         }
         r
     }
@@ -976,7 +1056,7 @@ impl Recorder {
     fn stop(&mut self, reason: &'static str) {
         if self.stopped.is_none() {
             self.stopped = Some(reason);
-            println!("[consumer] stage recording=stopped reason={reason} bytes={}", self.written);
+            logln!("[consumer] stage recording=stopped reason={reason} bytes={}", self.written);
         }
         self.video = None;
         self.audio = None;
@@ -1123,7 +1203,7 @@ fn handle_audio_line(line: &str, status: &Option<Arc<Mutex<AudioWatch>>>, is_std
     let l: String = l.chars().take(300).collect();
     if *logged < 64 {
         *logged += 1;
-        println!("[consumer] [audio] {l}");
+        logln!("[consumer] [audio] {l}");
     }
     if is_aplay_opened_line(&l) {
         let stage = status.as_ref().and_then(|st| st.lock().ok().map(|g| g.stage.clone())).unwrap_or_default();
@@ -1202,7 +1282,7 @@ fn spawn_audio_pipe_reader<R: Read + AsRawFd + Send + 'static>(
 impl ProcSink {
     fn new(name: &'static str, cmd: &str, envs: &[(String, String)], fb: Arc<Feedback>) -> Option<Self> {
         if cmd.trim().is_empty() {
-            println!("[consumer] {name} sink disabled");
+            logln!("[consumer] {name} sink disabled");
             return None;
         }
         let audio_status = (name == "audio").then(|| Arc::new(Mutex::new(AudioWatch::default())));
@@ -1279,38 +1359,38 @@ impl ProcSink {
                             if l.is_empty() {
                                 continue;
                             }
-                            println!("[consumer] [video] {l}");
+                            logln!("[consumer] [video] {l}");
                             if let Some(stage) = classify_gst_line(l) {
                                 if last != Some(stage) {
                                     last = Some(stage);
                                     match stage {
                                         GstStage::Prerolled => {
-                                            println!("[consumer] stage video=prerolled");
+                                            logln!("[consumer] stage video=prerolled");
                                             send_fb(&fb, &display_feedback("prerolled"));
                                         }
                                         GstStage::Playing => {
-                                            println!("[consumer] stage video=playing");
+                                            logln!("[consumer] stage video=playing");
                                             send_fb(&fb, &display_feedback("playing"));
                                         }
                                         GstStage::Error => {
-                                            println!("[consumer] stage video=error");
+                                            logln!("[consumer] stage video=error");
                                             send_fb(&fb, &display_feedback("error"));
                                         }
                                         GstStage::Eos => {
-                                            println!("[consumer] stage video=eos");
+                                            logln!("[consumer] stage video=eos");
                                         }
                                     }
                                 }
                             }
                         }
-                        println!("[consumer] [video] output closed");
+                        logln!("[consumer] [video] output closed");
                     });
                 }
                 self.child = Some(ch);
-                println!("[consumer] started {} pid={pid} : {}", self.name, self.cmd);
+                logln!("[consumer] started {} pid={pid} : {}", self.name, self.cmd);
             }
             Err(e) => {
-                eprintln!("[consumer] spawn {} failed: {e}", self.name);
+                logerrln!("[consumer] spawn {} failed: {e}", self.name);
                 if self.name == "audio" {
                     self.started_at = None;
                     let _ = set_audio_stage(&self.audio_status, "error", "spawn_failed");
@@ -1371,12 +1451,12 @@ impl ProcSink {
         match stage.as_str() {
             "opened" => {
                 self.restart_failures = 0;
-                println!("[consumer] stage audio=opened pid={pid} source=aplay_params");
+                logln!("[consumer] stage audio=opened pid={pid} source=aplay_params");
             }
-            "alive" => println!("[consumer] stage audio=alive pid={pid}"),
-            "error" => println!("[consumer] stage audio=error reason={reason}"),
-            "stopped" => println!("[consumer] stage audio=stopped"),
-            _ => println!("[consumer] stage audio={stage} reason={reason}"),
+            "alive" => logln!("[consumer] stage audio=alive pid={pid}"),
+            "error" => logln!("[consumer] stage audio=error reason={reason}"),
+            "stopped" => logln!("[consumer] stage audio=stopped"),
+            _ => logln!("[consumer] stage audio={stage} reason={reason}"),
         }
         send_fb(&self.fb, &audio_status_feedback(&stage, &reason));
     }
@@ -1415,7 +1495,7 @@ impl ProcSink {
             }
         };
         let Some(status) = exit else { return true };
-        println!("[consumer] stage {}_pipeline=exit status={status}", self.name);
+        logln!("[consumer] stage {}_pipeline=exit status={status}", self.name);
         self.child = None;
         self.stdin = None;
         self.pending.clear();
@@ -1434,14 +1514,21 @@ impl ProcSink {
             return;
         }
         let _ = self.alive();
-        let mut stage = String::new();
-        if let Some(st) = &self.audio_status {
-            if let Ok(g) = st.lock() {
-                stage = g.stage.clone();
+        // Promote "starting" to "alive" inside a single lock hold. Reading the stage
+        // and writing it back in two separate lock acquisitions let a reader thread
+        // that had just set "opened" or "error" in between be overwritten by "alive":
+        // losing "opened" meant restart_failures was never cleared (backoff stuck at
+        // 4 s) and losing "error" meant device_busy/permission faults were never
+        // reported to HelloCar.
+        if self.child.is_some() && self.started_at.is_some_and(|t| now.duration_since(t) >= Duration::from_millis(250)) {
+            if let Some(st) = &self.audio_status {
+                if let Ok(mut g) = st.lock() {
+                    if g.stage == "starting" {
+                        g.stage = "alive".into();
+                        g.reason.clear();
+                    }
+                }
             }
-        }
-        if self.child.is_some() && stage == "starting" && self.started_at.is_some_and(|t| now.duration_since(t) >= Duration::from_millis(250)) {
-            let _ = set_audio_stage(&self.audio_status, "alive", "");
         }
         if let Some(at) = self.exit_at {
             if now.duration_since(at) >= Duration::from_millis(120) {
@@ -1511,12 +1598,12 @@ fn spawn_touch(dev: String, area: TouchArea, fb: Arc<Feedback>, stop: Arc<Atomic
         let mut f = match File::open(&dev) {
             Ok(f) => f,
             Err(e) => {
-                eprintln!("[consumer] open touch {dev}: {e}");
+                logerrln!("[consumer] open touch {dev}: {e}");
                 return;
             }
         };
         set_nonblocking_fd(f.as_raw_fd());
-        println!("[consumer] touch device {dev} area {}..{}, {}..{}", area.min_x, area.max_x, area.min_y, area.max_y);
+        logln!("[consumer] touch device {dev} area {}..{}, {}..{}", area.min_x, area.max_x, area.min_y, area.max_y);
         let mut st = TouchState::new();
         let mut last: Option<(f64, f64, bool)> = None;
         let mut b = [0u8; 16];
@@ -1555,7 +1642,7 @@ fn spawn_touch(dev: String, area: TouchArea, fb: Arc<Feedback>, stop: Arc<Atomic
                 }
             }
         }
-        println!("[consumer] touch device closed");
+        logln!("[consumer] touch device closed");
     })
 }
 
@@ -1564,12 +1651,12 @@ fn spawn_key(dev: String, fb: Arc<Feedback>, stop: Arc<AtomicBool>, enabled: Arc
         let mut f = match File::open(&dev) {
             Ok(f) => f,
             Err(e) => {
-                eprintln!("[consumer] open key {dev}: {e}");
+                logerrln!("[consumer] open key {dev}: {e}");
                 return;
             }
         };
         set_nonblocking_fd(f.as_raw_fd());
-        println!("[consumer] key device {dev}");
+        logln!("[consumer] key device {dev}");
         let mut b = [0u8; 16];
         loop {
             if stop.load(Ordering::SeqCst) {
@@ -1594,23 +1681,23 @@ fn spawn_key(dev: String, fb: Arc<Feedback>, stop: Arc<AtomicBool>, enabled: Arc
             let (k, c, v) = decode_event(&b);
             if k == 1 && v == 1 {
                 if let Some(code) = map_key(c) {
-                    println!("[consumer] key {c} -> key-press {code}");
+                    logln!("[consumer] key {c} -> key-press {code}");
                     send_fb(&fb, &key_feedback(code));
                 }
             }
         }
-        println!("[consumer] key device closed");
+        logln!("[consumer] key device closed");
     })
 }
 
 /// Serve one HelloCar receiver connection until EOF/error or shutdown.
 fn serve(args: &Args, stream: UnixStream, recorder: &mut Option<Recorder>) {
-    println!("[consumer] receiver connected");
-    println!("[consumer] stage receiver_connected");
+    logln!("[consumer] receiver connected");
+    logln!("[consumer] stage receiver_connected");
     let fb = match stream.try_clone() {
         Ok(s) => Feedback::new(s),
         Err(e) => {
-            eprintln!("[consumer] cannot clone socket: {e}");
+            logerrln!("[consumer] cannot clone socket: {e}");
             return;
         }
     };
@@ -1655,7 +1742,7 @@ fn serve(args: &Args, stream: UnixStream, recorder: &mut Option<Recorder>) {
                 if p.child.is_some() && p.alive() == false {
                     let now = Instant::now();
                     if now >= next_video_restart {
-                        println!("[consumer] stage video=pipeline_exited_restart");
+                        logln!("[consumer] stage video=pipeline_exited_restart");
                         p.restart();
                         video_key_ok = false;
                         next_video_restart = now + RESTART_INTERVAL;
@@ -1680,7 +1767,7 @@ fn serve(args: &Args, stream: UnixStream, recorder: &mut Option<Recorder>) {
             Ok(n) => n,
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
             Err(e) => {
-                eprintln!("[consumer] read error: {e}");
+                logerrln!("[consumer] read error: {e}");
                 break;
             }
         };
@@ -1688,15 +1775,15 @@ fn serve(args: &Args, stream: UnixStream, recorder: &mut Option<Recorder>) {
         let records = match drain_records(&mut buf) {
             Ok(r) => r,
             Err(e) => {
-                eprintln!("[consumer] protocol error: {e}");
+                logerrln!("[consumer] protocol error: {e}");
                 break;
             }
         };
         for rec in records {
             match rec {
                 Record::Config { width, height, fps } => {
-                    println!("[consumer] config {width}x{height}@{fps}");
-                    println!("[consumer] stage config={width}x{height}@{fps}");
+                    logln!("[consumer] config {width}x{height}@{fps}");
+                    logln!("[consumer] stage config={width}x{height}@{fps}");
                 }
                 Record::Video { idr, data } => {
                     n_video += 1;
@@ -1719,28 +1806,26 @@ fn serve(args: &Args, stream: UnixStream, recorder: &mut Option<Recorder>) {
                             p.restart();
                             next_video_restart = Instant::now() + RESTART_INTERVAL;
                         }
-                        println!("[consumer] stage video=keyframe");
+                        logln!("[consumer] stage video=keyframe");
                     }
                     match p.write(&data) {
                         SinkWrite::Ok => {}
-                        SinkWrite::Blocked => {
-                            println!("[consumer] stage video=pipeline_blocked_restart");
-                            p.restart();
-                            video_key_ok = false;
-                            next_video_restart = Instant::now() + RESTART_INTERVAL;
-                            if !keyframe_requested {
-                                send_fb(&fb, &keyframe_feedback());
-                                keyframe_requested = true;
-                            }
-                        }
-                        SinkWrite::Failed => {
-                            println!("[consumer] stage video=pipeline_write_failed_restart");
-                            p.restart();
-                            video_key_ok = false;
-                            next_video_restart = Instant::now() + RESTART_INTERVAL;
-                            if !keyframe_requested {
-                                send_fb(&fb, &keyframe_feedback());
-                                keyframe_requested = true;
+                        outcome @ (SinkWrite::Blocked | SinkWrite::Failed) => {
+                            // Both restart paths are rate-limited like the "pipeline
+                            // exited" path: an unconditional restart here forked `sh`
+                            // once per keyframe when gst-launch was missing (`sh -c`
+                            // returns 127, so spawn still succeeds and every write
+                            // failed), flooding consumer.log without bound.
+                            if Instant::now() >= next_video_restart {
+                                let kind = if matches!(outcome, SinkWrite::Blocked) { "blocked" } else { "write_failed" };
+                                logln!("[consumer] stage video=pipeline_{kind}_restart");
+                                p.restart();
+                                video_key_ok = false;
+                                next_video_restart = Instant::now() + RESTART_INTERVAL;
+                                if !keyframe_requested {
+                                    send_fb(&fb, &keyframe_feedback());
+                                    keyframe_requested = true;
+                                }
                             }
                         }
                     }
@@ -1769,17 +1854,17 @@ fn serve(args: &Args, stream: UnixStream, recorder: &mut Option<Recorder>) {
                     }
                 }
                 Record::Source { active } => {
-                    println!("[consumer] source active={active}");
+                    logln!("[consumer] source active={active}");
                     if active {
                         if source_active == Some(false) {
                             // Explicit resume signal after an inactive source.
                             video_allowed = true;
                             input_enabled.store(true, Ordering::Relaxed);
-                            println!("[consumer] stage source=resumed");
+                            logln!("[consumer] stage source=resumed");
                             if !keyframe_requested {
                                 send_fb(&fb, &keyframe_feedback());
                                 keyframe_requested = true;
-                                println!("[consumer] stage video=keyframe_requested");
+                                logln!("[consumer] stage video=keyframe_requested");
                             }
                         }
                         source_active = Some(true);
@@ -1792,6 +1877,14 @@ fn serve(args: &Args, stream: UnixStream, recorder: &mut Option<Recorder>) {
                         if let Some(p) = video.as_mut() {
                             p.stop();
                         }
+                        // Release aplay too: the receiver only sends kind 4 (Source)
+                        // here, never kind 5 (AudioCtl off), so leaving aplay running
+                        // kept the ALSA device busy after the phone returned to the
+                        // native UI (factory music/voice could not open it) and
+                        // audio-status still reported "alive".
+                        if let Some(p) = audio.as_mut() {
+                            p.stop_audio_output();
+                        }
                         if let Some(m) = mic.take() {
                             let g = m.generation;
                             m.stop();
@@ -1799,11 +1892,11 @@ fn serve(args: &Args, stream: UnixStream, recorder: &mut Option<Recorder>) {
                         }
                         send_fb(&fb, &touch_feedback(0.0, 0.0, false));
                         send_fb(&fb, &display_feedback("stopped"));
-                        println!("[consumer] stage source=inactive display=stopped");
+                        logln!("[consumer] stage source=inactive display=stopped");
                     }
                 }
                 Record::AudioCtl { on, flags } => {
-                    println!("[consumer] audio ctl on={on} flags={flags}");
+                    logln!("[consumer] audio ctl on={on} flags={flags}");
                     audio_on = on;
                     if let Some(p) = audio.as_mut() {
                         if !on {
@@ -1816,13 +1909,13 @@ fn serve(args: &Args, stream: UnixStream, recorder: &mut Option<Recorder>) {
                 Record::VideoFence => {
                     // HelloCar is recovering and will wait for a keyframe itself;
                     // never answer a fence with another keyframe request.
-                    println!("[consumer] stage video=fence");
+                    logln!("[consumer] stage video=fence");
                     if !video_allowed {
                         // A fence is also an explicit resume signal (the receiver
                         // has already resumed this projection).
                         video_allowed = true;
                         input_enabled.store(true, Ordering::Relaxed);
-                        println!("[consumer] stage video=resume_fence");
+                        logln!("[consumer] stage video=resume_fence");
                     }
                     video_key_ok = false;
                     keyframe_requested = true;
@@ -1832,23 +1925,29 @@ fn serve(args: &Args, stream: UnixStream, recorder: &mut Option<Recorder>) {
                     }
                 }
                 Record::MicCtl(d) => {
-                    println!("[consumer] mic ctl {}", String::from_utf8_lossy(&d));
+                    logln!("[consumer] mic ctl {}", String::from_utf8_lossy(&d));
                     match parse_mic_ctl(&d) {
                         Some(c) if c.generation > 0 && c.active && c.sample_rate == 16000 && c.channels == 1 => {
-                            if mic.as_ref().map(|m| m.generation) != Some(c.generation) || mic.as_ref().is_some_and(|m| m.finished()) {
+                            // A worker that already gave up on this generation is not
+                            // restarted by a resent MicCtl: `finished()` alone re-armed
+                            // the full retry budget on every periodic resend.
+                            let spent = mic.as_ref().is_some_and(|m| m.generation == c.generation && m.gave_up());
+                            if spent {
+                                logln!("[consumer] mic ctl ignored generation={} (already gave up; waiting for a new generation)", c.generation);
+                            } else if mic.as_ref().map(|m| m.generation) != Some(c.generation) {
                                 if let Some(m) = mic.take() {
                                     let g = m.generation;
                                     m.stop();
                                     send_fb(&fb, &mic_status_feedback("stopped", g, "", 0, false));
                                 }
-                                println!("[consumer] mic capture start generation={}", c.generation);
+                                logln!("[consumer] mic capture start generation={}", c.generation);
                                 mic = Some(MicCapture::start(c.generation, fb.clone()));
                             }
                         }
                         Some(c) if !c.active => {
                             if let Some(m) = mic.take() {
                                 if m.generation == c.generation {
-                                    println!("[consumer] mic capture stop generation={}", c.generation);
+                                    logln!("[consumer] mic capture stop generation={}", c.generation);
                                     m.stop();
                                     send_fb(&fb, &mic_status_feedback("stopped", c.generation, "", 0, false));
                                 } else {
@@ -1857,25 +1956,30 @@ fn serve(args: &Args, stream: UnixStream, recorder: &mut Option<Recorder>) {
                             }
                         }
                         Some(c) => {
-                            println!(
+                            logln!(
                                 "[consumer] mic ctl ignored generation={} active={} sample_rate={} channels={}",
                                 c.generation, c.active, c.sample_rate, c.channels
                             );
                         }
-                        None => println!("[consumer] mic ctl ignored: invalid json"),
+                        None => logln!("[consumer] mic ctl ignored: invalid json"),
                     }
                 }
                 Record::ReturnToCar => {
                     // Phone returned to the native car UI: release the video
                     // overlay, stop forwarding input and lock both until an
                     // explicit resume signal (fence / Source active=true).
-                    println!("[consumer] stage display=stopped reason=return_to_car");
+                    logln!("[consumer] stage display=stopped reason=return_to_car");
                     video_allowed = false;
                     video_key_ok = false;
                     keyframe_requested = false;
                     input_enabled.store(false, Ordering::Relaxed);
                     if let Some(p) = video.as_mut() {
                         p.stop();
+                    }
+                    // Same reason as the Source inactive branch: the receiver does not
+                    // send AudioCtl off here, so aplay would keep the ALSA device busy.
+                    if let Some(p) = audio.as_mut() {
+                        p.stop_audio_output();
                     }
                     if let Some(m) = mic.take() {
                         let g = m.generation;
@@ -1886,7 +1990,7 @@ fn serve(args: &Args, stream: UnixStream, recorder: &mut Option<Recorder>) {
                     send_fb(&fb, &display_feedback("stopped"));
                 }
                 Record::Other { kind, flags, data } => {
-                    println!("[consumer] unknown record kind={kind} flags={flags} len={}", data.len());
+                    logln!("[consumer] unknown record kind={kind} flags={flags} len={}", data.len());
                 }
             }
         }
@@ -1917,14 +2021,14 @@ fn serve(args: &Args, stream: UnixStream, recorder: &mut Option<Recorder>) {
     drop(video);
     drop(audio);
     fb.close();
-    println!("[consumer] stage session=end video={n_video} audio={n_audio}");
+    logln!("[consumer] stage session=end video={n_video} audio={n_audio}");
 }
 
 fn main() {
     let args = match parse_args() {
         Ok(a) => a,
         Err(e) => {
-            eprintln!("[consumer] {e}");
+            logerrln!("[consumer] {e}");
             std::process::exit(2);
         }
     };
@@ -1942,7 +2046,7 @@ fn main() {
     let listener = match UnixListener::bind(&args.live_socket) {
         Ok(l) => l,
         Err(e) => {
-            eprintln!("[consumer] bind {}: {e}", args.live_socket);
+            logerrln!("[consumer] bind {}: {e}", args.live_socket);
             std::process::exit(1);
         }
     };
@@ -1952,8 +2056,8 @@ fn main() {
         .record
         .as_ref()
         .map(|d| Recorder::new(d, args.record_max_mb, args.record_max_secs, args.record_min_free_mb));
-    println!("[consumer] listening on {} (waiting for HelloCar receiver)", args.live_socket);
-    println!("[consumer] stage listening path={}", args.live_socket);
+    logln!("[consumer] listening on {} (waiting for HelloCar receiver)", args.live_socket);
+    logln!("[consumer] stage listening path={}", args.live_socket);
     loop {
         if SHUTDOWN.load(Ordering::Relaxed) {
             break;
@@ -1965,17 +2069,17 @@ fn main() {
                 if SHUTDOWN.load(Ordering::Relaxed) {
                     break;
                 }
-                println!("[consumer] stage session=closed waiting_for_reconnect");
+                logln!("[consumer] stage session=closed waiting_for_reconnect");
             }
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                 thread::sleep(Duration::from_millis(100));
             }
             Err(e) => {
-                eprintln!("[consumer] accept: {e}");
+                logerrln!("[consumer] accept: {e}");
                 thread::sleep(Duration::from_millis(200));
             }
         }
     }
     drop(recorder);
-    println!("[consumer] stage consumer=stopped");
+    logln!("[consumer] stage consumer=stopped");
 }

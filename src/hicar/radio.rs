@@ -524,8 +524,8 @@ impl Radio{
         let alias=self.property("org.bluez",&p,"org.bluez.Adapter1","Alias").ok().and_then(|v|v.text().map(str::to_owned));
         if alias.as_deref()!=Some("HelloCar"){
             match self.call("org.bluez",&p,PROPERTIES,"Set",vec![text("org.bluez.Adapter1"),text("Alias"),variant(text("HelloCar"))],Duration::from_secs(3)){
-                Ok(_)=>eprintln!("[radio] adapter Alias set to HelloCar"),
-                Err(e)=>eprintln!("[radio] adapter Alias set failed: {e}"),
+                Ok(_)=>logerrln!("[radio] adapter Alias set to HelloCar"),
+                Err(e)=>logerrln!("[radio] adapter Alias set failed: {e}"),
             }
         }
         // Receive only BlueZ's property changes, not application bus traffic.
@@ -577,9 +577,9 @@ impl Radio{
         let env_channel=std::env::var("HELLOCAR_AP_CHANNEL").ok();
         let (freq,freq_source)=match resolve_hotspot_freq(reading,env_freq.as_deref(),env_channel.as_deref()){
             Ok(resolved)=>resolved,
-            Err(error)=>{eprintln!("[radio] {error}");return Err(error);}
+            Err(error)=>{logerrln!("[radio] {error}");return Err(error);}
         };
-        eprintln!("[radio] hotspot frequency {freq} MHz (source={freq_source})");
+        logerrln!("[radio] hotspot frequency {freq} MHz (source={freq_source})");
         let bssid=std::fs::read_to_string(Path::new("/sys/class/net").join(&interface).join("address")).map_err(|_|"cannot read hotspot address")?;let bssid=mac(bssid.trim())?;
         let mut owner=None;
         if let Some(links)=addresses.as_ref().and_then(Value::as_array){
@@ -628,11 +628,11 @@ impl Radio{
         match self.bluez(&p,"org.bluez.LEAdvertisingManager1","RegisterAdvertisement",vec![path(&format!("{ROOT}/advertisement")),dict(vec![])]){
             Ok(_)=>{self.advertisement=true;}
             Err(e)=>{
-                eprintln!("[radio] LE advertising via BlueZ unavailable: {e}; trying raw HCI LE advertising");
+                logerrln!("[radio] LE advertising via BlueZ unavailable: {e}; trying raw HCI LE advertising");
                 let adv=le_adv::build_adv_data("HelloCar",&self.state.payload);
                 match le_adv::start_advertising(self.index()?,&adv){
-                    Ok(_)=>{self.le_adv=true;method="raw_hci";eprintln!("[radio] raw HCI LE advertising enabled ({} bytes)",adv.len());}
-                    Err(e2)=>{eprintln!("[radio] raw HCI LE advertising failed: {e2}");return self.fail_stage("advertising_ready","advertising_failed");}
+                    Ok(_)=>{self.le_adv=true;method="raw_hci";logerrln!("[radio] raw HCI LE advertising enabled ({} bytes)",adv.len());}
+                    Err(e2)=>{logerrln!("[radio] raw HCI LE advertising failed: {e2}");return self.fail_stage("advertising_ready","advertising_failed");}
                 }
             }
         }

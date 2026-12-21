@@ -299,7 +299,7 @@ pub fn differential(v:&Value)->Result<Value>{
                 if op.starts_with("dmsdp-")&&control.as_ref().is_some_and(|(n,_)|command["session"].as_u64()==Some(*n as u64)){control=None;sight=None;}
                 let failure=failure_code(op,&error);
                 // Static protocol error text only (no packet/PIN/key material).
-                eprintln!("{}",value!({"event":"session_worker_error","op":op,"error":error,"failure":failure}));
+                logerrln!("{}",value!({"event":"session_worker_error","op":op,"error":error,"failure":failure}));
                 send(&mut socket,&value!({"ok":false,"error":error,"failure":failure}))?;
             }}
         }

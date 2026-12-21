@@ -285,7 +285,7 @@ fn sdp_loop(channel: u16, stop: Arc<AtomicBool>) {
     let listener = match l2cap::listen_sdp() {
         Ok(l) => l,
         Err(e) => {
-            eprintln!("hellocar: SDP PSM 1 listen failed: {e}");
+            logerrln!("hellocar: SDP PSM 1 listen failed: {e}");
             return;
         }
     };
@@ -339,7 +339,7 @@ fn rfcomm_loop(listener: OwnedFd, channel: u8, stop: Arc<AtomicBool>, tx: mpsc::
                     .name("rfcomm-conn".into())
                     .spawn(move || {
                         if let Err(e) = conn_worker(conn, address, channel, tx) {
-                            eprintln!("[rfcomm] connection ended: {e}");
+                            logerrln!("[rfcomm] connection ended: {e}");
                         }
                     });
             }
@@ -379,10 +379,10 @@ fn conn_worker(
                         let bad_before = sess.bad_frames();
                         let (out, events) = sess.feed(&buf[..n]);
                         for line in sess.take_trace() {
-                            eprintln!("[rfcomm] {line}");
+                            logerrln!("[rfcomm] {line}");
                         }
                         if sess.bad_frames() != bad_before {
-                            eprintln!(
+                            logerrln!(
                                 "[rfcomm] dropped {} frame(s) with bad FCS/structure (total {})",
                                 sess.bad_frames() - bad_before,
                                 sess.bad_frames()
@@ -401,7 +401,7 @@ fn conn_worker(
                                     } else if ch == channel.saturating_add(1) {
                                         "business"
                                     } else {
-                                        eprintln!("[rfcomm] ignoring DLCI {dlci} (channel {ch} not offered)");
+                                        logerrln!("[rfcomm] ignoring DLCI {dlci} (channel {ch} not offered)");
                                         pending.extend(sess.close_dlc(dlci));
                                         continue;
                                     };
@@ -415,7 +415,7 @@ fn conn_worker(
                                         return Ok(());
                                     }
                                     set_nonblocking(b.as_raw_fd());
-                                    eprintln!("[rfcomm] DLC established dlci={dlci} channel={ch} stream={stream}");
+                                    logerrln!("[rfcomm] DLC established dlci={dlci} channel={ch} stream={stream}");
                                     bridges.insert(dlci, (b, stream));
                                 }
                                 Event::Data { dlci, data } => {
@@ -426,11 +426,11 @@ fn conn_worker(
                                 }
                                 Event::Closed { dlci } => {
                                     if dlci == 0 {
-                                        eprintln!("[rfcomm] multiplexer closed by peer; {} DLC(s) released", bridges.len());
+                                        logerrln!("[rfcomm] multiplexer closed by peer; {} DLC(s) released", bridges.len());
                                         return Ok(());
                                     }
                                     if let Some((_, stream)) = bridges.remove(&dlci) {
-                                        eprintln!("[rfcomm] DLC closed by peer dlci={dlci} stream={stream}");
+                                        logerrln!("[rfcomm] DLC closed by peer dlci={dlci} stream={stream}");
                                     }
                                 }
                             }
@@ -452,7 +452,7 @@ fn conn_worker(
                     Ok(n) => {
                         let out = sess.send(*dlci, &buf[..n]);
                         for line in sess.take_trace() {
-                            eprintln!("[rfcomm] {line}");
+                            logerrln!("[rfcomm] {line}");
                         }
                         pending.extend(out);
                     }
