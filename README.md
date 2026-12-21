@@ -67,6 +67,7 @@ python3 -u tools/carsh2.py --ip <车机IP> "sh /data/hellocar/scripts/hellocar-s
 ```
 - 开机自启：`sh /data/hellocar/scripts/hellocar-autostart.sh install`
 - 停止并恢复原厂蓝牙：`sh /data/hellocar/scripts/hellocar-session.sh stop`；应急 `restore`
+- 重启车机：同时按住三个键不放直到黑屏（方向盘左侧两个键 + 中控台下方一个键，图见 [升级操作文档.md](升级操作文档.md) 的「重启车机」）
 
 ## 目录
 
