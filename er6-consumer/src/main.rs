@@ -907,8 +907,9 @@ fn mic_capture_worker(
     exhausted: Arc<AtomicBool>,
     cfg: MicConfig,
 ) {
+    let mut attempts = 0u32;
     let mut failures = 0u32;
-    // Failures after the stream had already delivered blocks are counted separately
+    // Failures after the stream had already delivered blocks are tallied separately
     // from establishment failures. Resetting one shared counter on `blocks > 0`
     // made `will_retry` permanently true, so HELLOCAR_MIC_MAX_RETRIES never applied
     // and a stream that kept dying after starting restarted forever.
@@ -947,18 +948,16 @@ fn mic_capture_worker(
             }
             break;
         }
+        // One counter for the whole retry budget, so attempts=N/max_attempts means
+        // what it says and the total is max_attempts, not 2*max_attempts-1. The
+        // per-kind tallies stay as diagnostic fields only.
         let established = end.blocks > 0;
-        let attempts = if established {
-            interruptions = interruptions.saturating_add(1);
-            interruptions
-        } else {
-            failures = failures.saturating_add(1);
-            failures
-        };
+        if established { interruptions = interruptions.saturating_add(1); } else { failures = failures.saturating_add(1); }
+        attempts = attempts.saturating_add(1);
         let will_retry = attempts < max_attempts;
         let reason = sanitize_reason(&end.reason);
         logln!(
-            "[consumer] stage mic=failed generation={generation} reason={reason} attempts={attempts}/{max_attempts} will_retry={will_retry} after_stream={established} bytes={} blocks={} status={}",
+            "[consumer] stage mic=failed generation={generation} reason={reason} attempts={attempts}/{max_attempts} will_retry={will_retry} after_stream={established} establish_failures={failures} interruptions={interruptions} bytes={} blocks={} status={}",
             end.bytes, end.blocks, end.status.as_deref().unwrap_or("none")
         );
         send_fb(&fb, &mic_status_feedback("failed", generation, &reason, attempts, will_retry));
