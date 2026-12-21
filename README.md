@@ -1,5 +1,12 @@
 # 荣威 飞凡ER6 车机系统升级华为HiCar作业包（macOS / DSH）
 
+**工具列表**
+
+1. ESP32（ESP32-S3 开发板）
+2. DeepSeek Harness（AI 助手）
+3. 笔记本电脑
+4. 手机（华为，开 HiCar）
+
 2020 款荣威 飞凡ER6（车机Alios 斑马系统V3.1.0 / 770883P，Linux 4.4.84 ARMv7）的公开作业材料。给 DSH 用：**先读 [HANDOFF-MAC-DSH.md](HANDOFF-MAC-DSH.md)**，照第 4、5 节执行（阶段 1 取 root + HiCar 车机只读核对）。
 
 ## 演示视频
@@ -11,13 +18,6 @@ https://github.com/user-attachments/assets/47529d42-cb40-4205-aafa-818eeccdcc8f
 ## 升级步骤
 
 按下面四步操作，即可在 ER6 上实现 HiCar 车机互联（首次需要刷 ESP32 并取 root；车机已固化 4445 的话可直接从第三步开始）。
-
-**工具列表**
-
-1. ESP32（ESP32-S3 开发板）
-2. DeepSeek Harness（AI 助手）
-3. 笔记本电脑
-4. 手机（华为，开 HiCar）
 
 也可以把本仓库链接直接发给 AI Agent（DSH、Claude、Codex 等），让它照本 README 和 [HANDOFF-MAC-DSH.md](HANDOFF-MAC-DSH.md) 自动操作。
 
