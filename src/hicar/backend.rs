@@ -333,6 +333,19 @@ impl Rpc{
 }
 impl Drop for Rpc{fn drop(&mut self){let _=self.socket.shutdown(std::net::Shutdown::Both);finish(&mut self.child,Duration::from_millis(250));}}
 struct Packet{value:Value,fd:Option<OwnedFd>}
+/// Queue one radio event while a call() is in flight. Returns false when the backlog
+/// is full *and* holds nothing but fd-carrying events, i.e. when accepting the packet
+/// would mean dropping an fd. An fd-carrying packet (an RFCOMM descriptor from the
+/// phone) is never the one evicted: closing its OwnedFd loses the connection attempt
+/// with no trace, so a plain event is evicted instead — including when the incoming
+/// packet is itself plain.
+fn enqueue_radio_event(pending:&mut VecDeque<Packet>,packet:Packet,limit:usize)->bool{
+    if pending.len()<limit{pending.push_back(packet);return true;}
+    match pending.iter().position(|p|p.fd.is_none()){
+        Some(index)=>{pending.remove(index);pending.push_back(packet);true}
+        None=>false,
+    }
+}
 struct Radio{fd:OwnedFd,child:Option<Child>,next:u64,pending:VecDeque<Packet>,closed:bool}
 impl Radio{
     fn new(inherited:Option<i32>)->Result<Self>{let (fd,child)=if let Some(fd)=inherited{validate_fd(fd,libc::SOCK_SEQPACKET)?;(unsafe{OwnedFd::from_raw_fd(fd)},None)}else{let (fd,child)=spawn("radio-worker",libc::SOCK_SEQPACKET)?;(fd,Some(child))};Ok(Self{fd,child,next:0,pending:VecDeque::new(),closed:false})}
@@ -353,17 +366,13 @@ impl Radio{
                     if packet.value["ok"]!=true{return Err(match packet.value["error"].as_str(){Some("outgoing business peer is not connected")=>"business_no_control".into(),Some("outgoing business connection unavailable")=>"business_unavailable".into(),Some(e) if e.starts_with("stage:")=>e.to_string(),_=>"radio operation rejected".into()});}
                     return Ok(packet.value);
                 }
-                // An event that carries an fd (an RFCOMM descriptor from the phone)
-                // must not be dropped: the OwnedFd would close and the phone's
-                // connection attempt would be lost with no trace. Evict a plain
-                // event instead, and only fail when every queued event holds an fd.
-                if self.pending.len()>=RADIO_BACKLOG{
-                    if packet.fd.is_none(){return Err("radio event backlog exceeds limit".into());}
-                    match self.pending.iter().position(|p|p.fd.is_none()){
-                        Some(index)=>{self.pending.remove(index);self.pending.push_back(packet);}
-                        None=>return Err("radio event backlog exceeds limit".into()),
-                    }
-                }else{self.pending.push_back(packet);}
+                // A full backlog must never drop an event that carries an fd: closing
+                // that OwnedFd loses the phone's RFCOMM connection attempt with no
+                // trace. Only when the backlog holds nothing but fd events does the
+                // call fail (and the caller must then drain it rather than lose them).
+                if !enqueue_radio_event(&mut self.pending,packet,RADIO_BACKLOG){
+                    return Err("radio event backlog exceeds limit".into());
+                }
             }
             if Instant::now()>=until{return Err("radio operation timeout".into());}
             std::thread::sleep(Duration::from_millis(5));
@@ -665,6 +674,40 @@ impl Owner{
 impl Drop for Owner{fn drop(&mut self){self.shutdown();}}
 #[cfg(test)]mod pairing_tests{
     use super::*;
+    #[test]fn radio_backlog_never_evicts_an_fd_carrying_event(){
+        // Regression (v15-r2r/r2s): a full backlog used to return Err, which dropped
+        // every queued event along with its OwnedFd — the phone's RFCOMM attempt was
+        // lost silently. The first fix then rejected a *plain* incoming packet, which
+        // had the same effect. A plain event must evict the oldest plain event.
+        let plain=|n:u64|Packet{value:json!({"event":"stage","n":n}),fd:None};
+        let with_fd=|n:u64|Packet{value:json!({"event":"rfcomm","n":n}),fd:Some(dup_fd())};
+        let mut q=VecDeque::new();
+        for i in 0..3{assert!(enqueue_radio_event(&mut q,plain(i),3));}
+        assert_eq!(q.len(),3);
+        // A plain packet into a full backlog of plain events evicts the oldest one.
+        assert!(enqueue_radio_event(&mut q,plain(99),3));
+        assert_eq!(q.len(),3);
+        assert_eq!(q.front().unwrap().value["n"],1,"oldest plain event should be evicted");
+        assert_eq!(q.back().unwrap().value["n"],99);
+        // An fd packet into a full backlog evicts a plain event, never an fd one.
+        assert!(enqueue_radio_event(&mut q,with_fd(7),3));
+        assert_eq!(q.len(),3);
+        assert_eq!(q.back().unwrap().value["n"],7);
+        assert!(q.back().unwrap().fd.is_some());
+        assert_eq!(q.iter().filter(|p|p.fd.is_some()).count(),1,"the fd event must survive");
+        // Fill with fd events only: then a new packet cannot be accepted.
+        let mut q=VecDeque::new();
+        for i in 0..3{assert!(enqueue_radio_event(&mut q,with_fd(i),3));}
+        assert!(!enqueue_radio_event(&mut q,plain(5),3),"all-fd backlog must reject");
+        assert!(!enqueue_radio_event(&mut q,with_fd(6),3),"all-fd backlog must reject");
+        assert_eq!(q.len(),3,"no fd may be dropped to make room");
+        assert_eq!(q.iter().filter(|p|p.fd.is_some()).count(),3);
+    }
+    fn dup_fd()->OwnedFd{
+        let raw=unsafe{libc::dup(libc::STDIN_FILENO)};
+        assert!(raw>=0,"dup failed");
+        unsafe{OwnedFd::from_raw_fd(raw)}
+    }
     #[test]fn fixed_pin_entry_can_use_the_explicit_pairing_window(){
         assert_eq!(authentication_timeout(true,120),Duration::from_secs(120));
         assert_eq!(authentication_timeout(true,5),Duration::from_secs(5));

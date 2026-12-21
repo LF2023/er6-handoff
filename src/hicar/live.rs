@@ -474,6 +474,29 @@ fn audio_port_allowed(ports:&BTreeMap<String,u16>,role:u8,port:u16,call_stream:b
     link.push(2,0,&[0;32],1);link.queue.front_mut().unwrap().offset=4;link.size-=4;link.push(2,0,&[0;32],2);link.recover();
     assert!(link.socket.is_some());assert!(link.established);assert!(link.wait_key);assert_eq!(link.queue.len(),2);assert_eq!(link.queue[0].offset,4);assert_eq!(link.queue[1].kind,6);
 }
+#[test]fn queue_overflow_resets_the_link_and_drops_the_record(){
+    // Regression (v15-r2r): push() reset the link on overflow but still queued the
+    // record and advanced `size`, leaving the queue and byte counter inconsistent;
+    // media() then marked a socket that was already gone as established.
+    let mut link=Link::new(PathBuf::from("/unused"));let (a,_b)=UnixStream::pair().unwrap();link.socket=Some(a);link.active=true;link.established=true;
+    // Fill to the 128-record cap.
+    for i in 0..128u64{assert!(link.push(3,0,&[0;8],i),"record {i} should fit");}
+    assert_eq!(link.queue.len(),128);
+    let size_before=link.size;
+    assert!(!link.push(3,0,&[0;8],999),"overflow must report failure");
+    assert!(link.socket.is_none(),"overflow must reset the link");
+    assert!(!link.established,"overflow must clear established");
+    assert!(link.queue.is_empty(),"disconnect() clears the queue: {}",link.queue.len());
+    assert_eq!(link.size,0,"size must stay consistent with the empty queue (was {size_before})");
+    // media() must not mark the dead socket established.
+    link.active=true;
+    assert!(!link.media(2,&[0;16],1,true),"media() must fail on a reset link");
+    assert!(!link.established);
+    // The byte cap is enforced too.
+    let mut link=Link::new(PathBuf::from("/unused"));let (a,_b)=UnixStream::pair().unwrap();link.socket=Some(a);link.active=true;
+    assert!(!link.push(2,0,&vec![0u8;MAX_QUEUE],1),"a record larger than MAX_QUEUE must be rejected");
+    assert!(link.socket.is_none());
+}
 #[test]fn microphone_burst_drops_old_complete_blocks_without_resetting_projection(){
     let mut link=Link::new(PathBuf::from("/unused"));let (a,mut b)=UnixStream::pair().unwrap();a.set_nonblocking(true).unwrap();link.socket=Some(a);link.active=true;link.established=true;
     let mut packets=vec![];for i in 0..10u64{let mut pcm=i.to_le_bytes().to_vec();pcm.extend([0;640]);packets.extend(live(130,0,&pcm,0));}b.write_all(&packets).unwrap();link.step();

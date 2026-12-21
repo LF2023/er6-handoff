@@ -996,6 +996,12 @@ impl MicCapture {
     fn gave_up(&self) -> bool {
         self.exhausted.load(Ordering::SeqCst)
     }
+    /// The worker thread has exited on its own. Combined with `gave_up()` this
+    /// distinguishes "ended and may be restarted" (silence, normal end) from
+    /// "ran out of retries and must wait for a new generation".
+    fn finished(&self) -> bool {
+        self.join.as_ref().is_some_and(|j| j.is_finished())
+    }
     fn stop(mut self) {
         self.stop.store(true, Ordering::SeqCst);
         if let Ok(mut g) = self.child.lock() {
@@ -1206,13 +1212,15 @@ fn set_audio_stage(status: &Option<Arc<Mutex<AudioWatch>>>, stage: &str, reason:
     true
 }
 
-fn audio_line(st: &mut String, buf: &[u8], status: &Option<Arc<Mutex<AudioWatch>>>, is_stderr: bool, logged: &mut u32) {
+fn audio_line(st: &mut Vec<u8>, buf: &[u8], status: &Option<Arc<Mutex<AudioWatch>>>, is_stderr: bool, logged: &mut u32) {
     for &b in buf {
         if b == b'\n' {
-            let line = std::mem::take(st);
+            // Decode per completed line: pushing each byte as a char turned a UTF-8
+            // multibyte sequence into mojibake in the log (ASCII markers still matched).
+            let line = String::from_utf8_lossy(&std::mem::take(st)).into_owned();
             handle_audio_line(&line, status, is_stderr, logged);
         } else if st.len() < 1200 {
-            st.push(b as char);
+            st.push(b);
         }
     }
 }
@@ -1253,7 +1261,7 @@ fn spawn_audio_pipe_reader<R: Read + AsRawFd + Send + 'static>(
         let fd = pipe.as_raw_fd();
         set_nonblocking_fd(fd);
         let mut buf = [0u8; 512];
-        let mut line = String::new();
+        let mut line: Vec<u8> = Vec::with_capacity(512);
         let mut logged = 0u32;
         let status = Some(status);
         loop {
@@ -1302,7 +1310,8 @@ fn spawn_audio_pipe_reader<R: Read + AsRawFd + Send + 'static>(
             audio_line(&mut line, &buf[..n as usize], &status, is_stderr, &mut logged);
         }
         if !line.is_empty() {
-            handle_audio_line(&line, &status, is_stderr, &mut logged);
+            let tail = String::from_utf8_lossy(&line).into_owned();
+            handle_audio_line(&tail, &status, is_stderr, &mut logged);
         }
         let _ = pipe;
     })
@@ -1323,7 +1332,10 @@ fn spawn_video_pipe_reader<R: Read + AsRawFd + Send + 'static>(
         let fd = pipe.as_raw_fd();
         set_nonblocking_fd(fd);
         let mut buf = [0u8; 4096];
-        let mut line = String::new();
+        // Accumulate raw bytes and decode UTF-8 per completed line: pushing each
+        // byte as a char turned a multibyte sequence into mojibake (the previous
+        // BufReader::lines() decoded correctly).
+        let mut line: Vec<u8> = Vec::with_capacity(512);
         let mut last: Option<GstStage> = None;
         let mut logged = 0u32;
         loop {
@@ -1354,7 +1366,8 @@ fn spawn_video_pipe_reader<R: Read + AsRawFd + Send + 'static>(
             }
             for &b in &buf[..n as usize] {
                 if b == b'\n' {
-                    let l = line.trim();
+                    let l = String::from_utf8_lossy(&line);
+                    let l = l.trim();
                     if !l.is_empty() {
                         let shown: String = l.chars().take(300).collect();
                         if logged < VIDEO_LOG_LIMIT {
@@ -1386,7 +1399,7 @@ fn spawn_video_pipe_reader<R: Read + AsRawFd + Send + 'static>(
                     }
                     line.clear();
                 } else if line.len() < 4096 {
-                    line.push(b as char);
+                    line.push(b);
                 }
             }
         }
@@ -2047,11 +2060,16 @@ fn serve(args: &Args, stream: UnixStream, recorder: &mut Option<Recorder>) {
                             );
                             // A worker that already gave up on this generation is not
                             // restarted by a resent MicCtl: `finished()` alone re-armed
-                            // the full retry budget on every periodic resend.
+                            // the full retry budget on every periodic resend. A worker
+                            // that ended for a recoverable reason (digital silence) must
+                            // still be restartable on the same generation, otherwise a
+                            // muted mic would leave capture stuck until the phone sent a
+                            // new generation.
                             let spent = mic.as_ref().is_some_and(|m| m.generation == c.generation && m.gave_up());
+                            let stale = mic.as_ref().is_some_and(|m| m.generation == c.generation && m.finished());
                             if spent {
                                 logln!("[consumer] mic ctl ignored generation={} (already gave up; waiting for a new generation)", c.generation);
-                            } else if mic.as_ref().map(|m| m.generation) != Some(c.generation) {
+                            } else if mic.as_ref().map(|m| m.generation) != Some(c.generation) || stale {
                                 if let Some(m) = mic.take() {
                                     let g = m.generation;
                                     m.stop();
