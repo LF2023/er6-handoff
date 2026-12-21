@@ -1691,6 +1691,9 @@ impl ProcSink {
         let Some(s) = self.stdin.as_ref() else { return SinkWrite::Failed };
         let fd = s.as_raw_fd();
         self.pending.extend_from_slice(data);
+        // Bytes handed to the child so far, used to know whether aplay is in the
+        // middle of a 4-byte stereo frame when the pipe fills up.
+        let mut written = 0usize;
         loop {
             if self.pending.is_empty() {
                 return SinkWrite::Ok;
@@ -1698,6 +1701,7 @@ impl ProcSink {
             let n = unsafe { libc::write(fd, self.pending.as_ptr() as *const libc::c_void, self.pending.len()) };
             if n > 0 {
                 self.pending.drain(..n as usize);
+                written += n as usize;
                 continue;
             }
             if n < 0 {
@@ -1711,12 +1715,19 @@ impl ProcSink {
             return SinkWrite::Failed;
         }
         if self.name == "audio" {
-            // A blocked audio pipe drops the rest so it can never stall the loop, but
-            // a partial write may leave an odd byte count: aplay reads S16_LE stereo,
-            // so dropping a non-multiple of 4 would shift every later frame's left
-            // and right channel. Keep whole frames only.
-            let keep = self.pending.len() - self.pending.len() % 4;
-            self.pending.truncate(keep);
+            // A blocked audio pipe drops the backlog so it can never stall the loop or
+            // grow without bound. What must survive is only the tail that completes the
+            // stereo frame aplay is already inside: keep (4 - written % 4) bytes when a
+            // partial frame was handed over, nothing otherwise. Keeping the whole
+            // backlog (or merely truncating to a multiple of 4, which keeps all of it
+            // when it already is one) both grow unbounded under a stuck reader and play
+            // stale audio once the pipe drains.
+            let keep = if written % 4 == 0 { 0 } else { (4 - written % 4).min(self.pending.len()) };
+            if keep == 0 {
+                self.pending.clear();
+            } else {
+                self.pending.drain(..self.pending.len() - keep);
+            }
             return SinkWrite::Ok;
         }
         if self.pending.len() > VIDEO_PENDING_LIMIT {
@@ -2011,6 +2022,7 @@ fn serve(args: &Args, stream: UnixStream, recorder: &mut Option<Recorder>) {
                             // Explicit resume signal after an inactive source.
                             video_allowed = true;
                             input_enabled.store(true, Ordering::Relaxed);
+                            audio_on = true;
                             logln!("[consumer] stage source=resumed");
                             if !keyframe_requested {
                                 send_fb(&fb, &keyframe_feedback());
@@ -2036,6 +2048,12 @@ fn serve(args: &Args, stream: UnixStream, recorder: &mut Option<Recorder>) {
                         if let Some(p) = audio.as_mut() {
                             p.stop_audio_output();
                         }
+                        // The factory UI owns the ALSA device now. stop_audio_output()
+                        // sets next_restart to now, so without this a single late PCM
+                        // record would re-spawn aplay and take the device straight back
+                        // (Codex reproduced: aplay restarted on the first frame after
+                        // return_to_car). Only an explicit resume re-enables audio.
+                        audio_on = false;
                         if let Some(mut m) = mic.take() {
                             let g = m.generation;
                             m.stop();
@@ -2131,6 +2149,11 @@ fn serve(args: &Args, stream: UnixStream, recorder: &mut Option<Recorder>) {
                     // overlay, stop forwarding input and lock both until an
                     // explicit resume signal (fence / Source active=true).
                     logln!("[consumer] stage display=stopped reason=return_to_car");
+                    // Mark the source inactive so a later Source active=true actually
+                    // takes the resume branch. Without this the audio_on=false set
+                    // below was never undone: a return_to_car followed by a resume left
+                    // audio permanently off for the rest of the session.
+                    source_active = Some(false);
                     video_allowed = false;
                     video_key_ok = false;
                     keyframe_requested = false;
@@ -2143,6 +2166,7 @@ fn serve(args: &Args, stream: UnixStream, recorder: &mut Option<Recorder>) {
                     if let Some(p) = audio.as_mut() {
                         p.stop_audio_output();
                     }
+                    audio_on = false;
                     if let Some(mut m) = mic.take() {
                         let g = m.generation;
                         m.stop();
@@ -2305,18 +2329,35 @@ mod tests {
     // ---- ProcSink -------------------------------------------------------
 
     #[test]
-    fn audio_partial_write_keeps_whole_stereo_frames() {
-        // A blocked audio pipe drops the remainder, but an odd byte count would
-        // shift every later frame's left/right channel in aplay (S16_LE stereo).
+    fn audio_backlog_is_dropped_not_accumulated_when_the_pipe_is_blocked() {
+        // Regression (v15-r2s Codex review): a blocked audio pipe used to keep the whole
+        // backlog (truncating to a multiple of 4 keeps all of it when it already is
+        // one), so a stuck reader grew pending without bound — measured 3,470,984 B
+        // after 1000 blocks — and then played stale audio once the pipe drained.
+        // The earlier test copied the formula under test instead of calling write().
+        use std::os::fd::FromRawFd;
         let (a, _b) = pair();
         let fb = Feedback::new(a);
-        let mut s = ProcSink {
+        // stdin must be a real ChildStdin (write() takes as_raw_fd from it), so spawn
+        // a child that keeps the read end open and never reads: the pipe fills and
+        // every later write returns EAGAIN.
+        let mut child = Command::new("sh")
+            .arg("-c")
+            .arg("exec sleep 30")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn reader");
+        let stdin = child.stdin.take().expect("child stdin");
+        set_nonblocking_fd(stdin.as_raw_fd());
+        let mut sink = ProcSink {
             name: "audio",
             cmd: String::new(),
             envs: vec![],
             fb,
             child: None,
-            stdin: None,
+            stdin: Some(stdin),
             pending: Vec::new(),
             audio_status: None,
             audio_threads: Vec::new(),
@@ -2326,16 +2367,17 @@ mod tests {
             restart_failures: 0,
             exit_at: None,
         };
-        // Simulate a blocked pipe: no stdin means write() returns Failed early, so
-        // exercise the drop path directly.
-        s.pending = vec![0u8; 7];
-        let keep = s.pending.len() - s.pending.len() % 4;
-        s.pending.truncate(keep);
-        assert_eq!(s.pending.len(), 4, "must keep whole 4-byte stereo frames");
-        s.pending = vec![0u8; 8];
-        let keep = s.pending.len() - s.pending.len() % 4;
-        s.pending.truncate(keep);
-        assert_eq!(s.pending.len(), 8);
+        for _ in 0..1000 {
+            let _ = sink.write(&[0u8; 3528]);
+        }
+        // Only the bytes needed to complete the frame aplay is already inside survive.
+        assert!(
+            sink.pending.len() <= 4,
+            "audio backlog must be dropped, not accumulated: {} bytes left",
+            sink.pending.len()
+        );
+        let _ = child.kill();
+        let _ = child.wait();
     }
 
     #[test]

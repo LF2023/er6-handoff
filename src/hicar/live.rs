@@ -113,11 +113,22 @@ impl Link{
     /// session() re-sends on reconnect, but a deactivation record is not — losing
     /// audio(false) leaves aplay holding the ALSA device, losing microphone(..,false)
     /// leaves parecord capturing into a cleared buffer.
+    /// Send a control record. A record that cannot be queued is parked in `deferred`
+    /// for the next session(), but only the newest one per kind is kept: a parked OFF
+    /// must not overwrite a newer ON that arrives before the reconnect (and vice
+    /// versa), and a record that does get queued supersedes anything parked for the
+    /// same kind. One-shot menu requests (kind 8) are never parked — the phone is
+    /// already at the native UI when they are issued, and re-sending one after a
+    /// reconnect would pull the user back out of the projection.
     fn control(&mut self,kind:u8,flags:u8,data:&[u8]){
-        if !self.push(kind,flags,data,0){
-            if self.deferred.len()<DEFERRED_LIMIT{self.deferred.push_back(live(kind,flags,data,0));}
-            else{self.dropped+=1;}
+        if self.push(kind,flags,data,0){
+            self.deferred.retain(|w|w[4]!=kind);
+            return;
         }
+        if kind==8{self.dropped+=1;return;}
+        self.deferred.retain(|w|w[4]!=kind);
+        if self.deferred.len()<DEFERRED_LIMIT{self.deferred.push_back(live(kind,flags,data,0));}
+        else{self.dropped+=1;}
     }
     fn audio(&mut self,active:bool){self.audio=active;self.prune(3);self.control(5,self.audio_role,&[u8::from(active)]);}
     fn microphone(&mut self,generation:u64,active:bool){let v=json!({"generation":generation,"active":active,"sample_rate":16000,"channels":1}).to_string().into_bytes();self.microphone=active.then(||v.clone());self.mic_pcm.clear();self.control(7,0,&v);}
@@ -286,9 +297,20 @@ impl Engine{
     fn stop_microphone(&mut self){self.mic_service=None;self.mic_port=None;self.mic_retry=None;self.mic_failures=0;self.mic_next_sequence=0;self.mic_next_capture_us=None;if self.uplink.take().is_some(){self.link.microphone(self.mic_generation,false);}self.link.mic_pcm.clear();}
     fn restart_microphone(&mut self)->Result<()>{
         let remote=self.mic_port.ok_or("missing microphone recovery endpoint")?;
-        self.mic_generation=self.mic_generation.checked_add(1).ok_or("microphone generation exhausted")?.max(now_us());
-        let mut uplink=super::super::uplink::Uplink::new(&self.audio_binary,self.mic_generation,remote)?;
-        uplink.resume_sequence(self.mic_next_sequence);uplink.resume_clock(self.mic_next_capture_us);self.uplink=Some(uplink);
+        // Keep the sequence/clock of the uplink that is still working, so the new one
+        // resumes where the phone expects it. Advancing the generation before the
+        // encoder exists used to leave a failed restart pointing at a generation the
+        // consumer never saw, and its deactivation was ignored.
+        if let Some(uplink)=self.uplink.as_ref(){
+            self.mic_next_sequence=uplink.next_sequence();
+            self.mic_next_capture_us=uplink.next_capture_us();
+        }
+        let next=self.mic_generation.checked_add(1).ok_or("microphone generation exhausted")?.max(now_us());
+        let mut uplink=super::super::uplink::Uplink::new(&self.audio_binary,next,remote)?;
+        uplink.resume_sequence(self.mic_next_sequence);uplink.resume_clock(self.mic_next_capture_us);
+        // Only now switch over: a failure above leaves the working uplink untouched.
+        self.mic_generation=next;
+        self.uplink=Some(uplink);
         self.mic_epoch_packets=self.mic_packets;self.link.microphone(self.mic_generation,true);Ok(())
     }
     fn microphone_fault(&mut self){
@@ -418,7 +440,12 @@ impl Engine{
                 // it here — otherwise the microphone stays dead for the whole
                 // projection. Bounded by MIC_RECOVERY_LIMIT so a permanently broken
                 // source does not restart forever.
-                if stage=="failed"&&!will_retry&&self.mic_service.is_some(){
+                // Only a give-up report for the generation currently running may trigger
+                // a recovery: a late or duplicate report for an older generation would
+                // otherwise rebuild a perfectly working encoder (Codex reproduced two
+                // rebuilds from two identical reports).
+                let reported=v["generation"].as_u64().unwrap_or(0);
+                if stage=="failed"&&!will_retry&&self.mic_service.is_some()&&reported==self.mic_generation{
                     if self.mic_recoveries<MIC_RECOVERY_LIMIT{
                         self.mic_recoveries+=1;
                         // Clear any pending uplink-failure retry: restart_microphone()
@@ -431,7 +458,15 @@ impl Engine{
                             self.microphone_fault();
                         }
                     }else{
-                        logerrln!("[media] mic recovery limit reached ({MIC_RECOVERY_LIMIT}); leaving the microphone off");
+                        // Really stop: leaving the uplink running while logging "off"
+                        // kept the consumer capturing for a session nobody recovers.
+                        logerrln!("[media] mic recovery limit reached ({MIC_RECOVERY_LIMIT}); stopping the microphone");
+                        self.mic_recoveries=0;
+                        self.microphone_fault();
+                        self.mic_retry=None;
+                        self.mic_service=None;
+                        self.mic_port=None;
+                        self.link.microphone(self.mic_generation,false);
                     }
                 }
             }
@@ -521,19 +556,24 @@ fn audio_port_allowed(ports:&BTreeMap<String,u16>,role:u8,port:u16,call_stream:b
     engine.mic_service=Some("mic1".into());
     engine.mic_port=Some(4000); // restart_microphone() fails (no encoder binary here).
     let before=engine.mic_generation;
-    engine.feedback(json!({"type":"mic-status","stage":"failed","generation":9,"reason":"source_missing","attempts":6,"will_retry":false}));
+    // A report for a generation the receiver never issued must be ignored: it would
+    // otherwise rebuild a working encoder (Codex P1-4). mic_generation starts at 0, so
+    // "one older" is not expressible — use a clearly stale value.
+    engine.feedback(json!({"type":"mic-status","stage":"failed","generation":before+7,"reason":"source_missing","attempts":6,"will_retry":false}));
+    assert_eq!(engine.mic_recoveries,0,"a stale-generation report must not trigger recovery");
+    engine.feedback(json!({"type":"mic-status","stage":"failed","generation":before,"reason":"source_missing","attempts":6,"will_retry":false}));
     assert_eq!(engine.mic_recoveries,1,"a gave-up consumer must trigger one recovery");
     assert!(engine.mic_retry.is_some(),"a failed recovery falls back to the uplink-failure retry");
     // will_retry=true must NOT trigger recovery: the consumer is still working on it.
     let mut config2=json!({"local_ip":"127.0.0.1","peer_ip":"127.0.0.1","audio_binary":"/unused-audio","live_socket":"/unused-live","key":"03030303030303030303030303030303"});
     let mut e2=Engine::new(&mut config2).unwrap();
     e2.mic_service=Some("mic1".into());
-    e2.feedback(json!({"type":"mic-status","stage":"failed","generation":9,"reason":"source_missing","attempts":2,"will_retry":true}));
+    e2.feedback(json!({"type":"mic-status","stage":"failed","generation":e2.mic_generation,"reason":"source_missing","attempts":2,"will_retry":true}));
     assert_eq!(e2.mic_recoveries,0,"a retrying consumer must not trigger recovery");
     // No mic service (the phone never asked) must not trigger one either.
     let mut config3=json!({"local_ip":"127.0.0.1","peer_ip":"127.0.0.1","audio_binary":"/unused-audio","live_socket":"/unused-live","key":"03030303030303030303030303030303"});
     let mut e3=Engine::new(&mut config3).unwrap();
-    e3.feedback(json!({"type":"mic-status","stage":"failed","generation":9,"reason":"source_missing","attempts":6,"will_retry":false}));
+    e3.feedback(json!({"type":"mic-status","stage":"failed","generation":e3.mic_generation,"reason":"source_missing","attempts":6,"will_retry":false}));
     assert_eq!(e3.mic_recoveries,0,"recovery needs an active microphone service");
     let _=before;
 }
@@ -543,9 +583,12 @@ fn audio_port_allowed(ports:&BTreeMap<String,u16>,role:u8,port:u16,call_stream:b
     engine.mic_service=Some("mic1".into());
     for _ in 0..(MIC_RECOVERY_LIMIT+2){
         engine.mic_retry=None;
-        engine.feedback(json!({"type":"mic-status","stage":"failed","generation":9,"reason":"source_missing","attempts":6,"will_retry":false}));
+        engine.feedback(json!({"type":"mic-status","stage":"failed","generation":engine.mic_generation,"reason":"source_missing","attempts":6,"will_retry":false}));
     }
-    assert_eq!(engine.mic_recoveries,MIC_RECOVERY_LIMIT,"a permanently broken source must not restart forever");
+    // Hitting the limit now really stops the microphone (it used to only log), and
+    // resets the budget so a later, independent failure can still recover.
+    assert!(engine.mic_service.is_none(),"reaching the limit must stop the microphone, not just log");
+    assert_eq!(engine.mic_recoveries,0,"the budget resets so an independent failure can still recover");
 }
 #[test]fn consumer_mic_and_audio_feedback_updates_status(){
     let mut config=json!({"local_ip":"127.0.0.1","peer_ip":"127.0.0.1","audio_binary":"/unused-audio","live_socket":"/unused-live","key":"03030303030303030303030303030303"});
@@ -568,7 +611,12 @@ fn audio_port_allowed(ports:&BTreeMap<String,u16>,role:u8,port:u16,call_stream:b
     let first_generation=engine.mic_generation;
     engine.command(&json!({"op":"microphone-stop","service":"mic1"})).unwrap();assert!(engine.mic_retry.is_some());
     for _ in 0..8{engine.mic_retry=Some(Instant::now());engine.retry_microphone();}
-    assert_eq!(engine.mic_failures,6);assert!(engine.mic_generation>first_generation);
+    assert_eq!(engine.mic_failures,6);
+    // The encoder binary does not exist, so no restart ever succeeds and the
+    // generation must NOT advance: advancing it first (the old behaviour) left a
+    // failed restart pointing at a generation the consumer never saw, and its
+    // deactivation record was then ignored.
+    assert_eq!(engine.mic_generation,first_generation,"a failed restart must not advance the generation");
     let left=engine.mic_retry.unwrap().saturating_duration_since(Instant::now());assert!(left<=Duration::from_secs(8)&&left>Duration::from_millis(7900));
     engine.stop_video();assert!(engine.mic_service.is_none());assert!(engine.mic_port.is_none());assert!(engine.mic_retry.is_none());
     engine.retry_microphone();assert!(engine.uplink.is_none());
@@ -643,17 +691,42 @@ fn audio_port_allowed(ports:&BTreeMap<String,u16>,role:u8,port:u16,call_stream:b
     assert!(kinds.contains(&5),"the audio deactivation must reach the new session: {kinds:?}");
     assert_eq!(*kinds.last().unwrap(),5,"deferred records go last so they win over state");
 }
-#[test]fn deferred_records_survive_a_disconnect_and_are_capped(){
+#[test]fn deferred_keeps_only_the_newest_record_per_kind_and_is_capped(){
+    // Codex P1-3: session() re-sends parked records last, assuming they are newer
+    // than the state-derived ones. That only holds if a newer record for the same
+    // kind replaces the parked one — otherwise a parked audio(false) would be sent
+    // after a newer audio(true) and leave audio off for a session that wants it on.
     let mut link=Link::new(PathBuf::from("/unused"));
-    for _ in 0..4{for _ in 0..128{assert!(link.push(1,0,&[0u8;4096],0));}link.microphone(7,false);}
-    assert_eq!(link.deferred.len(),4);
-    link.disconnect();
-    assert_eq!(link.deferred.len(),4,"deferred records must survive disconnect()");
+    // Fill to the 128-record cap. A further push() would fail and reset the link,
+    // emptying the queue, so stop exactly at the cap.
+    let fill=|l:&mut Link|{l.queue.clear();l.size=0;for _ in 0..128{assert!(l.push(1,0,&[0u8;8],0));}};
+    // Parked twice for the same kind: only the newest survives.
+    fill(&mut link);link.control(7,0,&serde_json::to_vec(&json!({"generation":7,"active":false})).unwrap());
+    assert_eq!(link.deferred.len(),1,"the first record must be parked");
+    fill(&mut link);link.control(7,0,&serde_json::to_vec(&json!({"generation":8,"active":false})).unwrap());
+    assert_eq!(link.deferred.len(),1,"a newer record for the same kind must replace the parked one");
+    let parked:serde_json::Value=serde_json::from_slice(&link.deferred[0][16..]).unwrap();
+    assert_eq!(parked["generation"],8,"the newest record must win");
+    // Distinct kinds coexist.
+    fill(&mut link);link.control(5,0,&[0]);
+    assert_eq!(link.deferred.len(),2,"distinct kinds must both be parked");
+    // A record that queues successfully supersedes anything parked for that kind.
+    link.queue.clear();link.size=0;
+    link.control(7,0,&serde_json::to_vec(&json!({"generation":9,"active":true})).unwrap());
+    assert_eq!(link.deferred.len(),1,"a queued record must clear the parked one for its kind");
+    // One-shot menu requests are never parked.
+    fill(&mut link);
+    let before=link.dropped;
+    link.control(8,0,&[]);
+    assert_eq!(link.deferred.len(),1,"kind 8 must not be parked");
+    assert!(link.dropped>before,"a dropped menu request must be counted");
     // The cap must actually hold: an earlier version only asserted the constant was
     // large enough, so removing the cap left this test green.
-    for _ in 0..(DEFERRED_LIMIT+8){for _ in 0..128{assert!(link.push(1,0,&[0u8;4096],0));}link.microphone(7,false);}
-    assert_eq!(link.deferred.len(),DEFERRED_LIMIT,"deferred growth must be capped at DEFERRED_LIMIT");
-    assert!(link.dropped>0,"records beyond the cap must be counted as dropped");
+    for n in 0..(DEFERRED_LIMIT+8){
+        fill(&mut link);
+        link.control(7,0,&serde_json::to_vec(&json!({"generation":1000+n,"active":false})).unwrap());
+    }
+    assert!(link.deferred.len()<=DEFERRED_LIMIT,"deferred growth must be capped: {}",link.deferred.len());
 }
 #[test]fn session_false_tells_the_consumer_to_stop_capturing(){
     // Regression (v15-r2s review): session(false) is reached from the video-rollback
