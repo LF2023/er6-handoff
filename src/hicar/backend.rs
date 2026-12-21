@@ -39,6 +39,9 @@ const QUEUE:usize=256*1024;
 /// Radio events queued while a call() is in flight. Events carrying an fd are never
 /// evicted in favour of plain ones (see Radio::call).
 const RADIO_BACKLOG:usize=8;
+/// Hard cap on parked fd events; beyond this the radio worker is producing
+/// connections faster than the owner can attach them and dropping is logged.
+const RADIO_OVERFLOW:usize=32;
 static STOP:AtomicBool=AtomicBool::new(false);
 static HANDOFF:AtomicBool=AtomicBool::new(false);
 extern "C" fn stop(_:i32){STOP.store(true,Ordering::Relaxed);}
@@ -333,24 +336,29 @@ impl Rpc{
 }
 impl Drop for Rpc{fn drop(&mut self){let _=self.socket.shutdown(std::net::Shutdown::Both);finish(&mut self.child,Duration::from_millis(250));}}
 struct Packet{value:Value,fd:Option<OwnedFd>}
-/// Queue one radio event while a call() is in flight. Returns false when the backlog
-/// is full *and* holds nothing but fd-carrying events, i.e. when accepting the packet
-/// would mean dropping an fd. An fd-carrying packet (an RFCOMM descriptor from the
-/// phone) is never the one evicted: closing its OwnedFd loses the connection attempt
-/// with no trace, so a plain event is evicted instead — including when the incoming
-/// packet is itself plain.
-fn enqueue_radio_event(pending:&mut VecDeque<Packet>,packet:Packet,limit:usize)->bool{
-    if pending.len()<limit{pending.push_back(packet);return true;}
+/// Queue one radio event while a call() is in flight. Returns the packet back when it
+/// could not be queued, which happens only when the backlog is full *and* holds nothing
+/// but fd-carrying events — accepting it would mean dropping an fd. An fd-carrying
+/// packet (an RFCOMM descriptor from the phone) is never the one evicted: closing its
+/// OwnedFd loses the connection attempt with no trace, so a plain event is evicted
+/// instead — including when the incoming packet is itself plain.
+fn enqueue_radio_event(pending:&mut VecDeque<Packet>,packet:Packet,limit:usize)->std::result::Result<(),Packet>{
+    if pending.len()<limit{pending.push_back(packet);return Ok(());}
     match pending.iter().position(|p|p.fd.is_none()){
-        Some(index)=>{pending.remove(index);pending.push_back(packet);true}
-        None=>false,
+        Some(index)=>{pending.remove(index);pending.push_back(packet);Ok(())}
+        None=>Err(packet),
     }
 }
 struct Radio{fd:OwnedFd,child:Option<Child>,next:u64,pending:VecDeque<Packet>,closed:bool,
-    /// Packets that could not be queued because the backlog held only fd events.
+    /// Descriptors that arrived when the backlog held only fd events. They are parked
+    /// here instead of being dropped, so the call can keep waiting for its reply
+    /// without losing the phone's RFCOMM attempt; the owner loop attaches them after
+    /// the call returns. Bounded by the radio worker's own connection rate.
+    overflow:VecDeque<Packet>,
+    /// Packets parked in `overflow`.
     backlog_deferred:u64}
 impl Radio{
-    fn new(inherited:Option<i32>)->Result<Self>{let (fd,child)=if let Some(fd)=inherited{validate_fd(fd,libc::SOCK_SEQPACKET)?;(unsafe{OwnedFd::from_raw_fd(fd)},None)}else{let (fd,child)=spawn("radio-worker",libc::SOCK_SEQPACKET)?;(fd,Some(child))};Ok(Self{fd,child,next:0,pending:VecDeque::new(),closed:false,backlog_deferred:0})}
+    fn new(inherited:Option<i32>)->Result<Self>{let (fd,child)=if let Some(fd)=inherited{validate_fd(fd,libc::SOCK_SEQPACKET)?;(unsafe{OwnedFd::from_raw_fd(fd)},None)}else{let (fd,child)=spawn("radio-worker",libc::SOCK_SEQPACKET)?;(fd,Some(child))};Ok(Self{fd,child,next:0,pending:VecDeque::new(),closed:false,overflow:VecDeque::new(),backlog_deferred:0})}
     fn send(&self,v:&Value)->Result<()>{let mut data=serde_json::to_vec(v).map_err(|_|"radio request serialization failed")?;
         if data.len()>65536{return Err("radio request exceeds limit".into());}let n=unsafe{libc::send(self.fd.as_raw_fd(),data.as_ptr() as *const _,data.len(),libc::MSG_NOSIGNAL)};wipe(&mut data);if n!=data.len() as isize{return Err("radio request failed".into());}Ok(())}
     fn receive(&self)->Result<Option<Packet>>{
@@ -370,14 +378,17 @@ impl Radio{
                 }
                 // A full backlog must never drop an event that carries an fd: closing
                 // that OwnedFd loses the phone's RFCOMM connection attempt with no
-                // trace. When the backlog holds nothing but fd events, keep waiting
-                // for the reply instead of failing — failing here propagates out of
-                // Owner::start, the owner exits, and every queued fd is closed with
-                // it. The call then ends on its own timeout with the fds still queued
-                // for the owner loop to drain.
-                if !enqueue_radio_event(&mut self.pending,packet,RADIO_BACKLOG){
+                // trace. When the backlog holds nothing but fd events, park the packet
+                // in `overflow` and keep waiting for the reply — both failing the call
+                // (which propagates out of Owner::start and closes every queued fd) and
+                // dropping the packet here would lose the descriptor.
+                if let Err(packet)=enqueue_radio_event(&mut self.pending,packet,RADIO_BACKLOG){
                     self.backlog_deferred+=1;
-                    logln!("[radio] backlog holds only fd events; deferring ({} deferred)",self.backlog_deferred);
+                    if self.overflow.len()<RADIO_OVERFLOW{
+                        self.overflow.push_back(packet);
+                    }else{
+                        logln!("[radio] overflow full ({} parked); dropping an event",self.overflow.len());
+                    }
                 }
             }
             if Instant::now()>=until{return Err("radio operation timeout".into());}
@@ -387,7 +398,13 @@ impl Radio{
     /// Print stage events that the radio worker emitted while a call was in
     /// flight; other pending events stay queued for the owner loop.
     fn emit_stages(&mut self){let mut keep=VecDeque::new();while let Some(p)=self.pending.pop_front(){if p.fd.is_none()&&p.value["event"]=="stage"{logln!("{}",p.value);}else{keep.push_back(p);}}self.pending=keep;}
-    fn poll(&mut self)->Result<Option<Packet>>{if let Some(v)=self.pending.pop_front(){Ok(Some(v))}else{self.receive()}}
+    /// Next event for the owner loop. Parked overflow events are handed out first so
+    /// an fd that arrived during a call is attached before anything newer.
+    fn poll(&mut self)->Result<Option<Packet>>{
+        if let Some(v)=self.overflow.pop_front(){return Ok(Some(v));}
+        if let Some(v)=self.pending.pop_front(){return Ok(Some(v));}
+        self.receive()
+    }
     fn close(&mut self){self.close_for_handoff(false);}
     fn close_for_handoff(&mut self,handoff:bool){if !self.closed{self.closed=true;let _=self.call(json!({"op":"close","handoff":handoff}),Duration::from_secs(7));finish(&mut self.child,Duration::from_millis(250));}}
 }
@@ -688,15 +705,15 @@ impl Drop for Owner{fn drop(&mut self){self.shutdown();}}
         let plain=|n:u64|Packet{value:json!({"event":"stage","n":n}),fd:None};
         let with_fd=|n:u64|Packet{value:json!({"event":"rfcomm","n":n}),fd:Some(dup_fd())};
         let mut q=VecDeque::new();
-        for i in 0..3{assert!(enqueue_radio_event(&mut q,plain(i),3));}
+        for i in 0..3{assert!(enqueue_radio_event(&mut q,plain(i),3).is_ok());}
         assert_eq!(q.len(),3);
         // A plain packet into a full backlog of plain events evicts the oldest one.
-        assert!(enqueue_radio_event(&mut q,plain(99),3));
+        assert!(enqueue_radio_event(&mut q,plain(99),3).is_ok());
         assert_eq!(q.len(),3);
         assert_eq!(q.front().unwrap().value["n"],1,"oldest plain event should be evicted");
         assert_eq!(q.back().unwrap().value["n"],99);
         // An fd packet into a full backlog evicts a plain event, never an fd one.
-        assert!(enqueue_radio_event(&mut q,with_fd(7),3));
+        assert!(enqueue_radio_event(&mut q,with_fd(7),3).is_ok());
         assert_eq!(q.len(),3);
         assert_eq!(q.back().unwrap().value["n"],7);
         assert!(q.back().unwrap().fd.is_some());
@@ -706,9 +723,12 @@ impl Drop for Owner{fn drop(&mut self){self.shutdown();}}
         // packet in backlog_deferred) instead of failing the call — failing would
         // propagate out of Owner::start, exit the owner, and close every queued fd.
         let mut q=VecDeque::new();
-        for i in 0..3{assert!(enqueue_radio_event(&mut q,with_fd(i),3));}
-        assert!(!enqueue_radio_event(&mut q,plain(5),3),"all-fd backlog must report false");
-        assert!(!enqueue_radio_event(&mut q,with_fd(6),3),"all-fd backlog must report false");
+        for i in 0..3{assert!(enqueue_radio_event(&mut q,with_fd(i),3).is_ok());}
+        // The packet comes back intact (fd still owned by the caller), not dropped.
+        let back=enqueue_radio_event(&mut q,plain(5),3).expect_err("all-fd backlog must return the packet");
+        assert!(back.fd.is_none());
+        let back=enqueue_radio_event(&mut q,with_fd(6),3).expect_err("all-fd backlog must return the packet");
+        assert!(back.fd.is_some(),"the fd must be handed back, not closed");
         assert_eq!(q.len(),3,"no fd may be dropped to make room");
         assert_eq!(q.iter().filter(|p|p.fd.is_some()).count(),3);
     }
