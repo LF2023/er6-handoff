@@ -12,6 +12,8 @@ https://github.com/user-attachments/assets/47529d42-cb40-4205-aafa-818eeccdcc8f
 
 按下面四步操作，即可在 ER6 上实现 HiCar 车机互联（首次需要刷 ESP32 并取 root；车机已固化 4445 的话可直接从第三步开始）。
 
+也可以把本仓库链接直接发给 AI Agent（DSH、Claude、Codex 等），让它照本 README 和 [HANDOFF-MAC-DSH.md](HANDOFF-MAC-DSH.md) 自动操作。
+
 > 4445 是**无鉴权 root shell**，只在受控网络（家里路由 / 车主手机热点）使用。4444 是**一次性**会话：任何 TCP 连接（含端口探测）都会消耗它，重试要重新整车断电冷启动。
 
 ### 第一步：刷 ESP32（注入固件 mg6-inject）
