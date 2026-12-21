@@ -9,7 +9,7 @@
 **工具列表**
 
 1. ESP32（ESP32-S3 开发板）
-2. DeepSeek Harness（AI 助手）—— 主要工作交给它，人只负责配合（插板子、按三键重启、手机上点配对）
+2. DeepSeek Harness（AI agent）—— 人只要把工具准备好，剩下的交给它
 3. 笔记本电脑
 4. 手机（华为，开 HiCar）
 
@@ -31,7 +31,7 @@
 
 ## 升级步骤
 
-**小白也能上手**：主要工作交给 AI（DeepSeek Harness / DSH 等），人只负责配合（插板子、按三键重启、手机上点同意/输入 PIN）。把本仓库链接发给它，让它照本 README 和 [HANDOFF-MAC-DSH.md](HANDOFF-MAC-DSH.md) 自动操作。
+**小白也能上手**：人只要把工具准备好（ESP32、笔记本电脑、手机），剩下的交给 agent（DeepSeek Harness / DSH 等）。把本仓库链接和 [提示词.md](提示词.md) 发给它，让它照本 README 和 [HANDOFF-MAC-DSH.md](HANDOFF-MAC-DSH.md) 自动操作。
 
 1. **第一步：刷 ESP32** —— 先把 ESP32-S3 板子通过数据线插到电脑，把注入固件刷进去，让它插到车机上时自动开出一个 4444 端口（插车机要用板子的原生 USB 口）。
 2. **第二步：插车机 USB 提权 root** —— 开发板插到车机 USB 口，三键重启车机（不用整车断电）；车机和电脑连上同一个 Wi-Fi（比如手机开热点）后，经 4444 拿到 root，并把 4445 常驻 root shell 固化好，之后拔掉开发板。
