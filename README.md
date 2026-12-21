@@ -2,6 +2,12 @@
 
 2020 款荣威 ER6（车机 V3.1.0 / 770883P，Linux 4.4.84 ARMv7）的公开作业材料。给 macOS 上的 DSH 用：**先读 [HANDOFF-MAC-DSH.md](HANDOFF-MAC-DSH.md)**，照第 4、5 节执行（阶段 1 取 root + HiCar 车机只读核对）。
 
+## 演示视频
+
+<video src="media/er6-hicar-demo.mp4" controls muted width="320"></video>
+
+[直接打开视频](media/er6-hicar-demo.mp4)（31 秒，608×1080 H.264，5.2 MB）：车上装的 v13 包，ER6 车机 960×1280 竖屏 HiCar 投屏 + 触摸操作。
+
 ## 目录
 
 | 路径 | 内容 |
