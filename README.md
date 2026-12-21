@@ -43,7 +43,7 @@ https://github.com/user-attachments/assets/47529d42-cb40-4205-aafa-818eeccdcc8f
 
 1. 板子原生 USB 口插车机 USB 口（在重启车机之前插好）。
 2. 重启车机：同时按住三个键不放直到黑屏（见「重启车机」），不用整车断电；等 40–60 秒。
-3. 车机和电脑连到同一个 Wi-Fi（家里路由，可用手机热点），找到车机 IP（不要探测 4444）。
+3. 车机和电脑（笔记本）连到同一个 Wi-Fi：比如手机开热点，让车机和笔记本都连上这个热点；然后找到车机 IP（不要探测 4444）。
 4. 用仓库里的 `tools/car_shell.py` 连 4444 一次性 root shell，看到 `uid=0(root)` 即成功。
 5. 在**同一次 4444 会话**里固化 4445 常驻 root shell（步骤见 [reference/er6固化序列.md](reference/er6固化序列.md)），再用 `tools/carsh2.py` 验证 4445 也有 root；之后 4444 可断开，板子可拔。
 
