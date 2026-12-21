@@ -763,6 +763,10 @@ fn run_mic_session(
     let mut stream = MicStream::new();
     let mut chunk = [0u8; 8192];
     let started_at = Instant::now();
+    // Deadline clock for the first valid output. Kept separate from started_at because
+    // the post-start CID refresh can block up to 5 s inside this loop, and the
+    // session-start deadline would then report no_output on a healthy source (P2-5).
+    let mut first_output_deadline = Instant::now();
     let mut last_data = Instant::now();
     let mut raw_bytes: u64 = 0;
     let refresh_at = started_at + Duration::from_millis(cfg.rediscover_ms);
@@ -843,11 +847,12 @@ fn run_mic_session(
             // non-zero PCM, so a short HELLOCAR_MIC_SILENCE_MS would otherwise trip
             // `silence` on a single refresh.
             last_data = Instant::now();
+            first_output_deadline = Instant::now();
             stream.last_valid = Instant::now();
         }
         let now = Instant::now();
         if !stream.started {
-            if now.duration_since(started_at) >= Duration::from_millis(cfg.no_data_ms) {
+            if now.duration_since(first_output_deadline) >= Duration::from_millis(cfg.no_data_ms) {
                 reason = if raw_bytes == 0 { "no_output".into() } else { "no_valid_pcm".into() };
                 break;
             }
@@ -1507,7 +1512,7 @@ impl ProcSink {
             .arg(&self.cmd)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(if self.name == "audio" { Stdio::piped() } else { Stdio::inherit() });
+            .stderr(Stdio::piped());
         for (k, v) in &self.envs {
             if std::env::var_os(k).is_none() {
                 c.env(k, v);
@@ -1533,11 +1538,23 @@ impl ProcSink {
                             self.audio_threads.push((stop, h));
                         }
                     }
-                } else if let Some(out) = ch.stdout.take() {
+                } else {
                     let fb = self.fb.clone();
-                    let stop = Arc::new(AtomicBool::new(false));
-                    let h = spawn_video_pipe_reader(out, fb, stop.clone());
-                    self.video_threads.push((stop, h));
+                    // Both streams feed the same classifier: gst-launch reports some
+                    // failures only on stderr, and an inherited stderr left
+                    // consumer_display at the previous stage while the error sat in
+                    // the log (Codex P2-7).
+                    // ChildStdout and ChildStderr are distinct types, so spawn one reader each.
+                    if let Some(out) = ch.stdout.take() {
+                        let stop = Arc::new(AtomicBool::new(false));
+                        let h = spawn_video_pipe_reader(out, fb.clone(), stop.clone());
+                        self.video_threads.push((stop, h));
+                    }
+                    if let Some(err) = ch.stderr.take() {
+                        let stop = Arc::new(AtomicBool::new(false));
+                        let h = spawn_video_pipe_reader(err, fb.clone(), stop.clone());
+                        self.video_threads.push((stop, h));
+                    }
                 }
                 self.child = Some(ch);
                 logln!("[consumer] started {} pid={pid} : {}", self.name, self.cmd);
@@ -2142,8 +2159,16 @@ fn serve(args: &Args, stream: UnixStream, recorder: &mut Option<Recorder>) {
                             // still be restartable on the same generation, otherwise a
                             // muted mic would leave capture stuck until the phone sent a
                             // new generation.
-                            let spent = mic.as_ref().is_some_and(|m| m.generation == c.generation && m.gave_up());
-                            let stale = mic.as_ref().is_some_and(|m| m.generation == c.generation && m.finished());
+                            // One snapshot, exhausted checked first. Reading gave_up() and then
+                            // finished() separately raced: if the worker exhausted its budget
+                            // and exited in between, spent was false while stale was true, and
+                            // an exhausted generation was restarted (Codex P2-4). The worker
+                            // sets `exhausted` before it exits, so a single read of it taken
+                            // before the finished() check is authoritative.
+                            let (spent, stale) = match mic.as_ref() {
+                                Some(m) if m.generation == c.generation => (m.gave_up(), m.finished()),
+                                _ => (false, false),
+                            };
                             if spent {
                                 logln!("[consumer] mic ctl ignored generation={} (already gave up; waiting for a new generation)", c.generation);
                             } else if mic.as_ref().map(|m| m.generation) != Some(c.generation) || stale {

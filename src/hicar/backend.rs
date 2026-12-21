@@ -551,7 +551,12 @@ impl Owner{
         // on the hotspot cannot join the session.
         let source=match address.ip(){std::net::IpAddr::V4(v)=>v,_=>continue};
         let Some(changed)=admit_peer(self.offered_peer_ip,self.local,&mut self.peer_bound,&mut self.peer_ip,source,self.authenticated) else {continue};
-        if self.channels.len()>=8||self.channels.iter().any(|c|c.kind==kind&&(kind!=Kind::Nearby||c.radio_stream.is_none())){continue;}
+        // A channel that is already closing is being torn down by stop_projection() and
+        // must not block a fresh connection: the phone reconnecting right after a media
+        // worker fault would otherwise be rejected because the old Control had not been
+        // reaped yet (Codex P2-6).
+        if self.channels.iter().any(|c|!c.closing&&c.kind==kind&&(kind!=Kind::Nearby||c.radio_stream.is_none())){continue;}
+        if self.channels.iter().filter(|c|!c.closing).count()>=8{continue;}
         // A second control connection while a projection is already active must
         // not tear down the working session: reject it and keep the old one.
         // (begin_media() fails with "projection already active", and the generic
