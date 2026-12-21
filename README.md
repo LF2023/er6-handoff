@@ -42,8 +42,7 @@
 2. **第二步：插车机 USB 提权 root** —— 开发板插到车机 USB 口，三键重启车机（不用整车断电）；车机和电脑连上同一个 Wi-Fi（比如手机开热点）后，经 4444 拿到 root，并把 4445 常驻 root shell 固化好，之后拔掉开发板。验收：car_shell 返回 uid=0(root)，carsh2 也能拿到 uid=0(root)。
 3. **第三步：上传并安装升级包** —— 先开启手机热点，让车机和笔记本电脑都连上这个热点；剩下的交给 DeepSeek Harness：经 4445 把 hicar 目录下最新的升级包传到车机安装（第一次要填 hellocar.env：蓝牙 MAC、热点密码）。验收：install.sh 输出 [install] done，并记下 PIN。
 4. **第四步：启动、连接手机** —— 车机上打开 Wi-Fi 热点，先断开外部 Wi-Fi，再启动会话；手机上打开 HiCar 搜「HelloCar」，输入安装时打印的 PIN。验收：车机屏幕出现手机画面、触摸可用。
-5. **第五步：开机自启** —— 用 hellocar-autostart 脚本的 install 固化开机自启（装 hellocar-daily.service；默认保留远程 4445：HELLOCAR_DAILY_DISCONNECT_WIFI=0，不自动断开外部 Wi-Fi，4445 保持可达；以后每次上车自动启动会话，不想用了用 uninstall 撤掉）。验收：systemctl is-enabled hellocar-daily.service 显示 enabled。
-6. **第六步：收尾工作** —— 固化开机自启，默认保留远程 4445（hellocar-autostart 脚本的 install，HELLOCAR_DAILY_DISCONNECT_WIFI=0 不自动断开外部 Wi-Fi）；确认车机上有手机画面、触摸能用、有声音（没声音就按一下方向盘「下一首」）；清理车机 /tmp 里的安装包；不再需要远程 4445 就把它撤掉（停用并删掉 rootshell 服务），开发板收好。
+5. **第五步：开机自启 / 收尾工作** —— 用 hellocar-autostart 脚本的 install 固化开机自启（装 hellocar-daily.service；默认保留远程 4445：HELLOCAR_DAILY_DISCONNECT_WIFI=0，不自动断开外部 Wi-Fi，4445 保持可达；以后每次上车自动启动会话，不想用了用 uninstall 撤掉）。验收：systemctl is-enabled hellocar-daily.service 显示 enabled。然后收尾：确认车机上有手机画面、触摸能用、有声音（没声音就按一下方向盘「下一首」）；清理车机 /tmp 里的安装包；不再需要远程 4445 就把它撤掉（停用并删掉 rootshell 服务），开发板收好。
 
 > 4445 是**无鉴权 root shell**，只在受控网络（家里路由 / 车主手机热点）使用。4444 是**一次性**会话：任何 TCP 连接（含端口探测）都会消耗它，失败了要重新重启车机（三键重启，见上）。
 
