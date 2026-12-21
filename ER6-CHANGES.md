@@ -535,3 +535,44 @@ hicar-consumer 838,676 B sha256 `4e1a601a256c83a4282f17f5d364ef5dd203a4fd58a60a8
 新包 `hicar/er6-hellocar-m3-20261221r.tar.gz` 12.7 MB，sha256
 `34ae21a209f72b4a58a17abcc95f578aaf8b36e700ace2add63e83998403e6b9`；回滚包 i–q 与 h 保留。
 **未实车验证。**
+
+## 2026-12-21 v15-r2s：自查复审 r2q + r2r（电脑侧；未实车验证）
+
+复审对象是 r2q + r2r 的完整 diff（`d050378..f9975eb`，+987/−268，12 文件），目标是找
+**修复本身引入的缺陷**。找到 7 处，其中 5 处是那两轮自己引入的。
+
+**r2q/r2r 引入的（5 处）**
+- `Radio::call`：积压满时，**不带 fd** 的事件直接返回 Err → 队列里所有带 fd 的事件连同
+  `OwnedFd` 一起丢弃，正是 r2r 想避免的丢失。改为挤掉最旧的普通事件；抽出
+  `enqueue_radio_event()` 并加单测（已确认回退后失败）。
+- 麦克风：`silence` 结束后 worker 已退出但 `exhausted=false`，而 `mic` 仍持有 `Some(..)`
+  → 重发同 generation 的 MicCtl 既不匹配"已放弃"也不匹配"generation 不同"，**采集卡死**。
+  用探针实测（starts 1→1，"NOT RESTARTED"）。已修；`exhausted` 场景仍不重启，两者各有测试。
+- `pid_alive` 用 `awk '{print $3}'` 解析 `/proc/<pid>/stat`，但 comm（第 2 字段）不转义、
+  可含空格和括号 → 带空格时返回 `prog)`，僵尸检测从未生效。改为取最后一个 `)` 之后的内容。
+- `spawn_video_pipe_reader` 用 `push(b as char)` 累积字节 → UTF-8 多字节变 mojibake
+  （它替换掉的 `BufReader::lines()` 本来解码正确）。改为按完成行解码。
+- r2r 的热点 /24 校验会拒绝 `ip -j address` 根本没描述该地址的情况（正是 owner IP 来自
+  ifconfig 兜底时）——原本能启动的热点会被拒。改为只在**已知**非 /24 时失败，未知则记日志
+  并沿用 /24 假设。
+
+**原有、同根因（2 处）**
+- `proc_starttime` 用 `awk '{print $22}'` 解析同一行 → 带空格 comm 时 starttime 读到 `1`，
+  `pid_matches` 失败。在真实进程（comm=`my prog (x)`）上实测：旧 state=`prog`、starttime=`1`；
+  新 state=`S`、starttime 为真实值。
+- `audio_line` 同样的 `push(b as char)` mojibake。
+
+**覆盖缺口**：r2r 的 `push()` 溢出路径与 radio 积压驱逐**都没有测试**。各补一个，均已确认
+回退修复后失败。
+
+**测试**：hellocar `--lib` 84/84（+2）；consumer `--lib` 18/18 + bin 9/9；backend/live/hisight/
+dmsdp/identity-init harness PASS；`test-consumer-mic.py` 32/32（+2）；`test-consumer-audio.py`
+6/6；`test-consumer-input.py` 2/2；`test-audiokeep.py` 8/8；`test-hellocar-session.py` 19/19
+（stat 解析改动后重跑）。**未验证**：qemu `spawn-selftest` 仍受本机 binfmt_misc 不可写限制，
+`consumer_tests2.py` 未跑。
+
+**Artifacts**：hellocar 1,363,204 B sha256 `ca8f92f51b71d99ed7be1ab6a3eb9781a33e4adac979b5a62b35a0c7c8aa30af`；
+hicar-consumer 838,540 B sha256 `d2561a73e081425c79be6f9e1dc35cf3b3e21b098d2e303b71cae757388bcf25`；
+新包 `hicar/er6-hellocar-m3-20261221s.tar.gz` 12.7 MB，sha256
+`e6340abbdb89502872303234f645e25f480fd60c0588479e568e215216951da3`；回滚包 i–r 与 h 保留。
+**未实车验证。**
