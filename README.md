@@ -91,12 +91,6 @@
 - `https://github.com/lampofaladdin/banma-er6-linuxplay` — ER6 的 LinuxPlay 适配记录，**适配苹果手机（iPhone）的无线 CarPlay**；同一台车的另一条路线，和本项目的华为 HiCar 互斥（ER6 HiCar 的适配资料已提到它的 PR：pull/1）
 - `https://github.com/Aki894/HelloCar` — HelloCar（Linux 无线 HiCar 接收端；当前候选包 v16 对应提交 `caecafe`）
 
-## 不在本仓库里的
-
-- 小丫板整片备份 `xiaoya-esp32s3-full-20261218.bin`（含 NVS/配对数据，不公开；在 Windows PC 的 `er6-prep\backup\`）
-- `飞凡er6/` 原始照片（含 VIN/MAC）
-- 未打包的中间产物（解压后的 deb、qemu、`work/` 中间目录）—— 可用仓库里的 debs 与脚本重建
-
 ## 背景（一句话）
 
 - 车机：2020 款荣威 ER6 620 智享版，V3.1.0（770883P），硬件 2.4.7.1.5，AliOS 1.0.0-R-20200930.1625，A/B 槽当前 SYSTEMB，预计 Linux 4.4.84 ARMv7。
