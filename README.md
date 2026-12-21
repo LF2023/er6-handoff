@@ -12,6 +12,13 @@ https://github.com/user-attachments/assets/47529d42-cb40-4205-aafa-818eeccdcc8f
 
 按下面四步操作，即可在 ER6 上实现 HiCar 车机互联（首次需要刷 ESP32 并取 root；车机已固化 4445 的话可直接从第三步开始）。
 
+**工具列表**
+
+1. ESP32（ESP32-S3 开发板）
+2. DeepSeek Harness（AI 助手）
+3. 笔记本电脑
+4. 手机（华为，开 HiCar）
+
 也可以把本仓库链接直接发给 AI Agent（DSH、Claude、Codex 等），让它照本 README 和 [HANDOFF-MAC-DSH.md](HANDOFF-MAC-DSH.md) 自动操作。
 
 傻瓜式的一步步文档（完整命令 + 常见问题）：[升级操作文档.md](升级操作文档.md)。
