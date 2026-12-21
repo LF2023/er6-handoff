@@ -349,6 +349,19 @@ fn enqueue_radio_event(pending:&mut VecDeque<Packet>,packet:Packet,limit:usize)-
         None=>Err(packet),
     }
 }
+/// Route one event that arrived while a call() was in flight: into the backlog when it
+/// fits, otherwise into the bounded overflow queue. Returns false only when both are
+/// full, in which case the packet is dropped (and its fd closed) — which is logged by
+/// the caller. Parking rather than dropping is the point: dropping a Packet closes its
+/// OwnedFd and loses the phone's RFCOMM attempt with no trace.
+fn route_radio_event(pending:&mut VecDeque<Packet>,overflow:&mut VecDeque<Packet>,packet:Packet,limit:usize,overflow_limit:usize)->bool{
+    match enqueue_radio_event(pending,packet,limit){
+        Ok(())=>true,
+        Err(packet)=>{
+            if overflow.len()<overflow_limit{overflow.push_back(packet);true}else{false}
+        }
+    }
+}
 struct Radio{fd:OwnedFd,child:Option<Child>,next:u64,pending:VecDeque<Packet>,closed:bool,
     /// Descriptors that arrived when the backlog held only fd events. They are parked
     /// here instead of being dropped, so the call can keep waiting for its reply
@@ -382,13 +395,9 @@ impl Radio{
                 // in `overflow` and keep waiting for the reply — both failing the call
                 // (which propagates out of Owner::start and closes every queued fd) and
                 // dropping the packet here would lose the descriptor.
-                if let Err(packet)=enqueue_radio_event(&mut self.pending,packet,RADIO_BACKLOG){
+                if !route_radio_event(&mut self.pending,&mut self.overflow,packet,RADIO_BACKLOG,RADIO_OVERFLOW){
                     self.backlog_deferred+=1;
-                    if self.overflow.len()<RADIO_OVERFLOW{
-                        self.overflow.push_back(packet);
-                    }else{
-                        logln!("[radio] overflow full ({} parked); dropping an event",self.overflow.len());
-                    }
+                    logln!("[radio] backlog and overflow both full ({} parked); dropping an event",self.overflow.len());
                 }
             }
             if Instant::now()>=until{return Err("radio operation timeout".into());}
@@ -731,6 +740,29 @@ impl Drop for Owner{fn drop(&mut self){self.shutdown();}}
         assert!(back.fd.is_some(),"the fd must be handed back, not closed");
         assert_eq!(q.len(),3,"no fd may be dropped to make room");
         assert_eq!(q.iter().filter(|p|p.fd.is_some()).count(),3);
+    }
+    #[test]fn radio_call_routes_an_unqueueable_packet_to_overflow_instead_of_dropping_it(){
+        // The path Radio::call actually takes. Testing only enqueue_radio_event gave
+        // false confidence: reverting the park logic left that test green, because the
+        // bug was in the caller, not in the queue function.
+        let plain=|n:u64|Packet{value:json!({"event":"stage","n":n}),fd:None};
+        let with_fd=|n:u64|Packet{value:json!({"event":"rfcomm","n":n}),fd:Some(dup_fd())};
+        let (mut pending,mut overflow)=(VecDeque::new(),VecDeque::new());
+        // Backlog fills with fd events, then more arrive: they must be parked, not lost.
+        for i in 0..3{assert!(route_radio_event(&mut pending,&mut overflow,with_fd(i),3,8));}
+        assert_eq!(overflow.len(),0,"nothing overflows while the backlog has room");
+        for i in 10..13{assert!(route_radio_event(&mut pending,&mut overflow,with_fd(i),3,8));}
+        assert_eq!(pending.len(),3,"backlog must stay capped");
+        assert_eq!(overflow.len(),3,"unqueueable packets must be parked, not dropped");
+        assert_eq!(overflow.iter().filter(|p|p.fd.is_some()).count(),3,"every parked packet keeps its fd");
+        // Overflow is bounded: once it is full the packet really is dropped (logged).
+        // 3 are already parked, so 5 more reach the limit of 8.
+        for i in 20..25{assert!(route_radio_event(&mut pending,&mut overflow,with_fd(i),3,8));}
+        assert_eq!(overflow.len(),8,"overflow must stay capped at its limit");
+        assert!(!route_radio_event(&mut pending,&mut overflow,with_fd(99),3,8),"both full must report a drop");
+        // Total descriptors ever held must equal what was accepted.
+        let held=pending.iter().chain(overflow.iter()).filter(|p|p.fd.is_some()).count();
+        assert_eq!(held,11,"11 fd packets were accepted (3 backlog + 8 overflow); held {held}");
     }
     fn dup_fd()->OwnedFd{
         let raw=unsafe{libc::dup(libc::STDIN_FILENO)};

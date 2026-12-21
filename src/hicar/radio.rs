@@ -79,6 +79,17 @@ fn hotspot_prefix_len(addresses:&Value,interface:&str,owner:&str)->Option<u64>{
         .find(|address|address["family"]=="inet"&&address["local"]==owner)
         .and_then(|address|address["prefixlen"].as_u64())
 }
+/// What `hotspot()` should do about the /24 assumption. Split out so the decision is
+/// testable: testing only `hotspot_prefix_len` gave false confidence, because the bug
+/// was in how the caller treated `None` (an owner address from the ifconfig fallback).
+enum HotspotPrefix{Ok24,Not24(u64),Unknown}
+fn hotspot_prefix_verdict(addresses:&Value,interface:&str,owner:&str)->HotspotPrefix{
+    match hotspot_prefix_len(addresses,interface,owner){
+        Some(24)=>HotspotPrefix::Ok24,
+        Some(prefix)=>HotspotPrefix::Not24(prefix),
+        None=>HotspotPrefix::Unknown,
+    }
+}
 /// P1-1: derive/validate the client address offered to the phone from the
 /// hotspot owner address; it must be another host in the same /24.
 fn client_ip_for(owner:&str,configured:Option<&str>)->Result<String>{
@@ -604,13 +615,15 @@ impl Radio{
         // owner IP can come from the ifconfig fallback, in which case there is nothing
         // to check and rejecting would break a hotspot that used to start.
         if let Some(links)=addresses.as_ref(){
-            if let Some(prefix)=hotspot_prefix_len(links,&interface,&owner){
-                if prefix!=24{
+            match hotspot_prefix_verdict(links,&interface,&owner){
+                HotspotPrefix::Not24(prefix)=>{
                     logerrln!("[radio] hotspot {owner} is /{prefix}, not /24; peer admission compares three octets");
                     return self.fail_stage("network_ready","hotspot_prefix_not_24");
                 }
-            }else{
-                logerrln!("[radio] hotspot prefix for {owner} unknown (ifconfig fallback); assuming /24");
+                HotspotPrefix::Unknown=>{
+                    logerrln!("[radio] hotspot prefix for {owner} unknown (ifconfig fallback); assuming /24");
+                }
+                HotspotPrefix::Ok24=>{}
             }
         }
         let password=std::env::var("HELLOCAR_AP_PASSWORD").map_err(|_|"HELLOCAR_AP_PASSWORD required for the vendor hotspot")?;
@@ -816,19 +829,20 @@ pub fn run(fd:i32)->Result<()>{#[cfg(unix)]{linux::run(fd)}#[cfg(not(unix))]{let
         // The check is against the address actually found, not a hardcoded subnet.
         let mut addresses=json!([{"ifname":"other0","addr_info":[{"family":"inet","local":"192.168.49.1","prefixlen":24}]},{"ifname":"wlan0","addr_info":[]}]);
         // Wrong interface / empty addr_info: nothing to check, so None (not a failure).
-        assert_eq!(hotspot_prefix_len(&addresses,"wlan0","192.168.49.1"),None);
+        assert!(matches!(hotspot_prefix_verdict(&addresses,"wlan0","192.168.49.1"),HotspotPrefix::Unknown));
         addresses[1]["addr_info"]=json!([{"family":"inet","local":"192.168.49.1","prefixlen":16}]);
-        assert_eq!(hotspot_prefix_len(&addresses,"wlan0","192.168.49.1"),Some(16));
+        assert!(matches!(hotspot_prefix_verdict(&addresses,"wlan0","192.168.49.1"),HotspotPrefix::Not24(16)));
         addresses[1]["addr_info"][0]["prefixlen"]=24.into();
-        assert_eq!(hotspot_prefix_len(&addresses,"wlan0","192.168.49.1"),Some(24));
+        assert!(matches!(hotspot_prefix_verdict(&addresses,"wlan0","192.168.49.1"),HotspotPrefix::Ok24));
         // An address the owner did not come from (e.g. the ifconfig fallback picked a
-        // different one) must not be misread as this hotspot's prefix.
+        // different one) must not be misread as this hotspot's prefix — and must NOT
+        // fail the stage either, which is what the r2r bug did.
         addresses[1]["addr_info"][0]["family"]="inet6".into();
-        assert_eq!(hotspot_prefix_len(&addresses,"wlan0","192.168.49.1"),None);
+        assert!(matches!(hotspot_prefix_verdict(&addresses,"wlan0","192.168.49.1"),HotspotPrefix::Unknown));
         // A different hotspot subnet is fine as long as it is a /24.
         let other=json!([{"ifname":"wlan0","addr_info":[{"family":"inet","local":"192.168.161.1","prefixlen":24}]}]);
-        assert_eq!(hotspot_prefix_len(&other,"wlan0","192.168.161.1"),Some(24));
-        assert_eq!(hotspot_prefix_len(&other,"wlan0","192.168.49.1"),None);
+        assert!(matches!(hotspot_prefix_verdict(&other,"wlan0","192.168.161.1"),HotspotPrefix::Ok24));
+        assert!(matches!(hotspot_prefix_verdict(&other,"wlan0","192.168.49.1"),HotspotPrefix::Unknown));
     }
     #[test]fn reconnect_hint_does_not_select_or_steal_a_pairing_window(){
         let c:Config=serde_json::from_value(json!({"model":"00040A00","network":false,"manage_controller":false,"pair_seconds":120,"reconnect_peer":"02:00:00:00:00:01"})).unwrap();validate(&c).unwrap();
