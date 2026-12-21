@@ -1338,8 +1338,61 @@ fn spawn_video_pipe_reader<R: Read + AsRawFd + Send + 'static>(
         let mut line: Vec<u8> = Vec::with_capacity(512);
         let mut last: Option<GstStage> = None;
         let mut logged = 0u32;
+        // Handle one completed line. Shared by the read loop, the stop drain and the
+        // final flush so a bus message cannot be lost on the way out.
+        let mut handle = |line: &mut Vec<u8>, last: &mut Option<GstStage>, logged: &mut u32, fb: &Arc<Feedback>| {
+            let l = String::from_utf8_lossy(line);
+            let l = l.trim();
+            if !l.is_empty() {
+                let shown: String = l.chars().take(300).collect();
+                if *logged < VIDEO_LOG_LIMIT {
+                    *logged += 1;
+                    logln!("[consumer] [video] {shown}");
+                }
+                if let Some(stage) = classify_gst_line(l) {
+                    if *last != Some(stage) {
+                        *last = Some(stage);
+                        match stage {
+                            GstStage::Prerolled => {
+                                logln!("[consumer] stage video=prerolled");
+                                send_fb(fb, &display_feedback("prerolled"));
+                            }
+                            GstStage::Playing => {
+                                logln!("[consumer] stage video=playing");
+                                send_fb(fb, &display_feedback("playing"));
+                            }
+                            GstStage::Error => {
+                                logln!("[consumer] stage video=error");
+                                send_fb(fb, &display_feedback("error"));
+                            }
+                            GstStage::Eos => {
+                                logln!("[consumer] stage video=eos");
+                            }
+                        }
+                    }
+                }
+            }
+            line.clear();
+        };
         loop {
             if stop.load(Ordering::SeqCst) {
+                // Drain what the child already wrote before stopping: alive() joins
+                // this reader as soon as the process exits, and an undrained
+                // "ERROR: from element ..." would leave consumer_display at "playing".
+                // Bounded like the audio reader so a grandchild cannot hang the join.
+                let stop_at = Instant::now() + Duration::from_millis(200);
+                while Instant::now() < stop_at {
+                    let n = unsafe { libc::read(fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
+                    if n > 0 {
+                        for &b in &buf[..n as usize] {
+                            if b == b'\n' { handle(&mut line, &mut last, &mut logged, &fb); }
+                            else if line.len() < 4096 { line.push(b); }
+                        }
+                        continue;
+                    }
+                    if n < 0 && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted { continue; }
+                    break;
+                }
                 break;
             }
             let mut pfd = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
@@ -1365,44 +1418,12 @@ fn spawn_video_pipe_reader<R: Read + AsRawFd + Send + 'static>(
                 break;
             }
             for &b in &buf[..n as usize] {
-                if b == b'\n' {
-                    let l = String::from_utf8_lossy(&line);
-                    let l = l.trim();
-                    if !l.is_empty() {
-                        let shown: String = l.chars().take(300).collect();
-                        if logged < VIDEO_LOG_LIMIT {
-                            logged += 1;
-                            logln!("[consumer] [video] {shown}");
-                        }
-                        if let Some(stage) = classify_gst_line(l) {
-                            if last != Some(stage) {
-                                last = Some(stage);
-                                match stage {
-                                    GstStage::Prerolled => {
-                                        logln!("[consumer] stage video=prerolled");
-                                        send_fb(&fb, &display_feedback("prerolled"));
-                                    }
-                                    GstStage::Playing => {
-                                        logln!("[consumer] stage video=playing");
-                                        send_fb(&fb, &display_feedback("playing"));
-                                    }
-                                    GstStage::Error => {
-                                        logln!("[consumer] stage video=error");
-                                        send_fb(&fb, &display_feedback("error"));
-                                    }
-                                    GstStage::Eos => {
-                                        logln!("[consumer] stage video=eos");
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    line.clear();
-                } else if line.len() < 4096 {
-                    line.push(b);
-                }
+                if b == b'\n' { handle(&mut line, &mut last, &mut logged, &fb); }
+                else if line.len() < 4096 { line.push(b); }
             }
         }
+        // A final line without a trailing newline would otherwise be lost.
+        if !line.is_empty() { handle(&mut line, &mut last, &mut logged, &fb); }
         logln!("[consumer] [video] output closed");
         let _ = pipe;
     })

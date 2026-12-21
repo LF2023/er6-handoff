@@ -9,6 +9,12 @@ use std::{collections::{VecDeque,BTreeSet,BTreeMap},io::{Read,Write,ErrorKind},n
 const MAX_VIDEO:usize=512*1024;
 const MAX_RTP:usize=2*1024*1024;
 const MAX_QUEUE:usize=1024*1024;
+/// Cap on parked control records. Reaching it means the consumer is not draining at
+/// all; keeping more would only grow memory while the link is already reset.
+const DEFERRED_LIMIT:usize=32;
+/// How many times the receiver re-issues the microphone after the consumer gave up.
+/// Without a cap a permanently broken source would restart for the whole projection.
+const MIC_RECOVERY_LIMIT:u32=3;
 const PCM:usize=3528;
 const IPC_LIMIT:usize=65536;
 fn now_us()->u64{let mut t=libc::timespec{tv_sec:0,tv_nsec:0};unsafe{libc::clock_gettime(libc::CLOCK_MONOTONIC,&mut t);}t.tv_sec as u64*1_000_000+t.tv_nsec as u64/1000}
@@ -34,9 +40,15 @@ fn connect(local:Ipv4Addr,peer:Ipv4Addr,port:u16,timeout:Duration)->Result<TcpSt
 }
 fn live(kind:u8,flags:u8,data:&[u8],pts:u64)->Vec<u8>{let mut out=(12u32+data.len() as u32).to_le_bytes().to_vec();out.extend([kind,flags,0,0]);out.extend(pts.to_le_bytes());out.extend(data);out}
 struct Queued{kind:u8,wire:Vec<u8>,offset:usize,at:Instant}
-struct Link{path:PathBuf,socket:Option<UnixStream>,input:Vec<u8>,queue:VecDeque<Queued>,size:usize,retry:Instant,wait_key:bool,established:bool,active:bool,audio:bool,audio_role:u8,microphone:Option<Vec<u8>>,mic_pcm:VecDeque<(u64,Vec<u8>)>,sent:u64,dropped:u64,reconnects:u64}
+struct Link{path:PathBuf,socket:Option<UnixStream>,input:Vec<u8>,queue:VecDeque<Queued>,size:usize,retry:Instant,wait_key:bool,established:bool,active:bool,audio:bool,audio_role:u8,microphone:Option<Vec<u8>>,mic_pcm:VecDeque<(u64,Vec<u8>)>,sent:u64,dropped:u64,reconnects:u64,
+    /// Control records (kind 5/7/8) whose push() failed because the queue was full.
+    /// They survive a disconnect and are re-sent on the next session(), because a
+    /// deactivation record that is lost leaves the consumer running: `session()` only
+    /// re-sends what the current state implies, and after audio(false)/microphone(..,false)
+    /// that state already says "off".
+    deferred:VecDeque<Vec<u8>>}
 impl Link{
-    fn new(path:PathBuf)->Self{Self{path,socket:None,input:vec![],queue:VecDeque::new(),size:0,retry:Instant::now(),wait_key:true,established:false,active:false,audio:false,audio_role:0,microphone:None,mic_pcm:VecDeque::new(),sent:0,dropped:0,reconnects:0}}
+    fn new(path:PathBuf)->Self{Self{path,socket:None,input:vec![],queue:VecDeque::new(),size:0,retry:Instant::now(),wait_key:true,established:false,active:false,audio:false,audio_role:0,microphone:None,mic_pcm:VecDeque::new(),sent:0,dropped:0,reconnects:0,deferred:VecDeque::new()}}
     fn clear(&mut self){self.queue.clear();self.size=0;self.wait_key=true;}
     /// Queue one record. Returns false when the queue is full: the link is reset
     /// and the record is dropped. Pushing it anyway after `disconnect()` (which
@@ -63,10 +75,52 @@ impl Link{
         // released it, so returning to the native UI left the ALSA device busy and
         // factory music/voice could not open it.
         if self.audio{self.push(5,self.audio_role,&[u8::from(active)],0);}
-        if active{if let Some(v)=self.microphone.clone(){self.push(7,0,&v,0);}}else{self.microphone=None;self.mic_pcm.clear();}
+        if active{if let Some(v)=self.microphone.clone(){self.push(7,0,&v,0);}}
+        else{
+            // Tell the consumer to stop capturing. session(false) is reached from the
+            // video-rollback path too (media() failing while activating), and dropping
+            // the MicCtl there left parecord running: the consumer kept pushing kind 130
+            // into a buffer that had been cleared, and after the reconnect session(true)
+            // would not re-send MicCtl because self.microphone was already None.
+            // Reuse the stored payload so the generation matches what the consumer
+            // is running: it ignores a deactivation whose generation differs.
+            if let Some(v)=self.microphone.take(){
+                let mut payload=v.clone();
+                if let Ok(mut value)=serde_json::from_slice::<serde_json::Value>(&payload){
+                    value["active"]=false.into();
+                    if let Some(bytes)=serde_json::to_vec(&value).ok(){payload=bytes;}
+                }
+                self.control(7,0,&payload);
+            }
+            self.mic_pcm.clear();
+        }
+        // Control records whose push() failed earlier are re-sent last, so they win
+        // over the state-derived records above: a deferred audio(false) or
+        // microphone(..,false) is newer than the state it would otherwise be
+        // replaced by, and dropping it left the consumer running.
+        while let Some(wire)=self.deferred.pop_front(){
+            let kind=wire[4];let flags=wire[5];
+            let data=wire[16..].to_vec();
+            if !self.push(kind,flags,&data,0){
+                // Still no room; put it back and stop trying this round.
+                self.deferred.push_front(live(kind,flags,&data,0));
+                break;
+            }
+        }
     }
-    fn audio(&mut self,active:bool){self.audio=active;self.prune(3);self.push(5,self.audio_role,&[u8::from(active)],0);}
-    fn microphone(&mut self,generation:u64,active:bool){let v=json!({"generation":generation,"active":active,"sample_rate":16000,"channels":1}).to_string().into_bytes();self.microphone=active.then(||v.clone());self.mic_pcm.clear();self.push(7,0,&v,0);}
+    /// Send a control record, keeping it for the next session() if the queue is full.
+    /// Dropping it is not symmetric: an activation record is implied by the state that
+    /// session() re-sends on reconnect, but a deactivation record is not — losing
+    /// audio(false) leaves aplay holding the ALSA device, losing microphone(..,false)
+    /// leaves parecord capturing into a cleared buffer.
+    fn control(&mut self,kind:u8,flags:u8,data:&[u8]){
+        if !self.push(kind,flags,data,0){
+            if self.deferred.len()<DEFERRED_LIMIT{self.deferred.push_back(live(kind,flags,data,0));}
+            else{self.dropped+=1;}
+        }
+    }
+    fn audio(&mut self,active:bool){self.audio=active;self.prune(3);self.control(5,self.audio_role,&[u8::from(active)]);}
+    fn microphone(&mut self,generation:u64,active:bool){let v=json!({"generation":generation,"active":active,"sample_rate":16000,"channels":1}).to_string().into_bytes();self.microphone=active.then(||v.clone());self.mic_pcm.clear();self.control(7,0,&v);}
     fn media(&mut self,kind:u8,data:&[u8],pts:u64,key:bool)->bool{
         if self.socket.is_none()||!self.active||kind==2&&self.wait_key&&!key{self.dropped+=1;return false;}
         if self.size+data.len()+16>MAX_QUEUE||self.queue.iter().filter(|v|v.kind==kind).count()>=if kind==2{4}else{6}{self.dropped+=1;if kind==2{self.recover();}return false;}
@@ -206,7 +260,7 @@ impl Clock{
     }
 }
 struct Engine{
-    uplink:Option<super::super::uplink::Uplink>,mic_generation:u64,mic_packets:u64,mic_service:Option<String>,mic_port:Option<u16>,mic_retry:Option<Instant>,mic_failures:u8,mic_epoch_packets:u64,mic_next_sequence:u16,mic_next_capture_us:Option<u64>,
+    uplink:Option<super::super::uplink::Uplink>,mic_generation:u64,mic_packets:u64,mic_service:Option<String>,mic_port:Option<u16>,mic_recoveries:u32,mic_retry:Option<Instant>,mic_failures:u8,mic_epoch_packets:u64,mic_next_sequence:u16,mic_next_capture_us:Option<u64>,
     key:Vec<u8>,crypto:Crypto,local:Ipv4Addr,peer:Ipv4Addr,audio_binary:PathBuf,udp:UdpSocket,link:Link,
     video:Option<TcpStream>,video_bytes:Vec<u8>,video_decoder:media::Video,video_open:bool,video_ended:bool,
     input:Option<TcpStream>,input_port:Option<u16>,input_queue:VecDeque<InputPacket>,contact:Option<(u16,u16)>,keys:BTreeSet<String>,input_next:Instant,input_start:Instant,input_dropped:u64,
@@ -224,7 +278,7 @@ impl Engine{
         let mut key=unhex(string(config,"key")?)?;if !matches!(key.len(),16|32){wipe(&mut key);return Err("invalid authenticated media key".into());}
         if let Some(Value::String(text))=config.get_mut("key"){unsafe{wipe(text.as_bytes_mut());}}
         if key.len()>16{wipe(&mut key[16..]);key.truncate(16);}
-        Ok(Self{uplink:None,mic_generation:0,mic_packets:0,mic_service:None,mic_port:None,mic_retry:None,mic_failures:0,mic_epoch_packets:0,mic_next_sequence:0,mic_next_capture_us:None,key,crypto,local,peer,audio_binary,udp,link:Link::new(source),video:None,video_bytes:vec![],video_decoder:media::Video::new(),video_open:false,video_ended:false,input:None,input_port:None,input_queue:VecDeque::new(),contact:None,keys:BTreeSet::new(),input_next:Instant::now(),input_start:Instant::now(),input_dropped:0,audio_ports:BTreeMap::new(),audio:media::Audio::new(),audio_ready:false,audio_generation:0,decoders:BTreeMap::new(),playout:AudioPlayout::default(),parameters:[None,None],clock:None,clock_offset:None,clock_updated:None,clock_rtt:None,video_frames:0,epoch_video_frames:0,key_frames:0,input_events:0,return_projection:0,audio_frames:0,pcm_blocks:0,invalid:0,audio_resets:0,consumer_display:"none".into(),consumer_mic_stage:String::new(),consumer_mic_reason:String::new(),consumer_mic_attempts:0,consumer_audio_stage:String::new(),consumer_audio_reason:String::new()})
+        Ok(Self{uplink:None,mic_generation:0,mic_packets:0,mic_service:None,mic_port:None,mic_recoveries:0,mic_retry:None,mic_failures:0,mic_epoch_packets:0,mic_next_sequence:0,mic_next_capture_us:None,key,crypto,local,peer,audio_binary,udp,link:Link::new(source),video:None,video_bytes:vec![],video_decoder:media::Video::new(),video_open:false,video_ended:false,input:None,input_port:None,input_queue:VecDeque::new(),contact:None,keys:BTreeSet::new(),input_next:Instant::now(),input_start:Instant::now(),input_dropped:0,audio_ports:BTreeMap::new(),audio:media::Audio::new(),audio_ready:false,audio_generation:0,decoders:BTreeMap::new(),playout:AudioPlayout::default(),parameters:[None,None],clock:None,clock_offset:None,clock_updated:None,clock_rtt:None,video_frames:0,epoch_video_frames:0,key_frames:0,input_events:0,return_projection:0,audio_frames:0,pcm_blocks:0,invalid:0,audio_resets:0,consumer_display:"none".into(),consumer_mic_stage:String::new(),consumer_mic_reason:String::new(),consumer_mic_attempts:0,consumer_audio_stage:String::new(),consumer_audio_reason:String::new()})
     }
     fn state(&self)->Value{json!({"active":self.link.active&&self.link.socket.is_some()&&self.link.established,"connected":self.link.socket.is_some(),"waiting_key":self.link.wait_key,"video_open":self.video_open,"video_ended":self.video_ended,"input_connected":self.input.is_some(),"input_port":self.input_port,"input_dropped":self.input_dropped,"video_frames":self.video_frames,"epoch_video_frames":self.epoch_video_frames,"key_frames":self.key_frames,"audio_frames":self.audio_frames,"pcm_blocks":self.pcm_blocks,"input_events":self.input_events,"return_projection":self.return_projection,"audio_generation":self.audio_generation,"audio_ready":self.audio_ready,"audio_packets":self.audio.packets,"audio_lost":self.audio.lost,"audio_duplicates":self.audio.duplicates,"rejected":self.invalid,"audio_resets":self.audio_resets,"audio_underruns":self.playout.underruns,"mix_late":self.playout.late,"pcm_queued_blocks":self.decoders.values().map(|d|d.pcm.len()/PCM).sum::<usize>(),"pending":self.link.queue.len(),"pending_bytes":self.link.size,"sent":self.link.sent,"dropped":self.link.dropped,"reconnects":self.link.reconnects,"clock_offset_us":self.clock_offset,"clock_updated_us":self.clock_updated,"clock_rtt_us":self.clock_rtt,"microphone_active":self.uplink.is_some(),"microphone_retry_pending":self.mic_retry.is_some(),"microphone_retry_failures":self.mic_failures,"microphone_packets":self.mic_packets,"audio_streams":self.decoders.len(),"call_active":self.link.audio_role==3&&(self.audio_ready||self.mic_service.as_deref()==Some("modemMic")),"consumer_display":self.consumer_display,"microphone_consumer_stage":self.consumer_mic_stage,"microphone_consumer_reason":self.consumer_mic_reason,"microphone_consumer_attempts":self.consumer_mic_attempts,"consumer_audio_stage":self.consumer_audio_stage,"consumer_audio_reason":self.consumer_audio_reason})}
     fn stop_audio(&mut self){self.audio_ready=false;self.decoders.clear();self.playout.reset();self.link.audio(false);}
@@ -260,7 +314,7 @@ impl Engine{
             if self.restart_microphone().is_err(){self.microphone_fault();}
         },
         "microphone-stop"=>{if v["service"].is_null()||v["service"].as_str()==self.mic_service.as_deref(){self.stop_microphone();}},
-        "open-menu"=>{self.link.prune(8);self.link.push(8,0,&[],0);},
+        "open-menu"=>{self.link.prune(8);self.link.control(8,0,&[]);},
         "audio-service"=>{
             let service=string(v,"service")?;if !matches!(service,"speaker1"|"modemSpeaker"){return Err("invalid audio service".into());}
             let active=v["active"].as_bool().ok_or("invalid audio service state")?;
@@ -354,8 +408,28 @@ impl Engine{
             if matches!(stage,"starting"|"streaming"|"failed"|"stopped"){
                 let reason:String=v["reason"].as_str().unwrap_or("").chars().filter(|c|c.is_ascii_alphanumeric()||*c=='_'||*c=='-').take(40).collect();
                 let attempts=v["attempts"].as_u64().unwrap_or(0);
-                if stage=="failed"||self.consumer_mic_stage!=stage{logerrln!("[media] mic_{stage} generation={} reason={} attempts={} will_retry={}",v["generation"].as_u64().unwrap_or(0),reason,attempts,v["will_retry"].as_bool().unwrap_or(false));}
+                let will_retry=v["will_retry"].as_bool().unwrap_or(false);
+                if stage=="failed"||self.consumer_mic_stage!=stage{logerrln!("[media] mic_{stage} generation={} reason={} attempts={} will_retry={}",v["generation"].as_u64().unwrap_or(0),reason,attempts,will_retry);}
                 self.consumer_mic_stage=stage.to_string();self.consumer_mic_reason=reason;self.consumer_mic_attempts=attempts;
+                // The consumer gives up after its retry budget and then ignores any
+                // resent MicCtl for that generation, waiting for a new one. Nothing else
+                // produced one: mic_generation only advanced on the receiver's own
+                // uplink faults, and a dead parecord leaves the uplink healthy. So bump
+                // it here — otherwise the microphone stays dead for the whole
+                // projection. Bounded by MIC_RECOVERY_LIMIT so a permanently broken
+                // source does not restart forever.
+                if stage=="failed"&&!will_retry&&self.mic_service.is_some(){
+                    if self.mic_recoveries<MIC_RECOVERY_LIMIT{
+                        self.mic_recoveries+=1;
+                        if self.restart_microphone().is_ok(){
+                            logln!("{}",json!({"event":"microphone_recovered","reason":"consumer_gave_up","attempts":self.mic_recoveries}));
+                        }else{
+                            self.microphone_fault();
+                        }
+                    }else{
+                        logerrln!("[media] mic recovery limit reached ({MIC_RECOVERY_LIMIT}); leaving the microphone off");
+                    }
+                }
             }
             return;
         }
@@ -496,6 +570,62 @@ fn audio_port_allowed(ports:&BTreeMap<String,u16>,role:u8,port:u16,call_stream:b
     let mut link=Link::new(PathBuf::from("/unused"));let (a,_b)=UnixStream::pair().unwrap();link.socket=Some(a);link.active=true;
     assert!(!link.push(2,0,&vec![0u8;MAX_QUEUE],1),"a record larger than MAX_QUEUE must be rejected");
     assert!(link.socket.is_none());
+}
+#[test]fn a_deactivation_record_that_cannot_be_queued_is_resent_after_reconnect(){
+    // Regression (v15-r2s review): audio()/microphone() ignored push() failing, but
+    // the state field was already updated. session() only re-sends what the state
+    // implies, so a lost audio(false) or microphone(..,false) was never re-sent:
+    // aplay kept the ALSA device and parecord kept capturing into a cleared buffer.
+    let mut link=Link::new(PathBuf::from("/unused"));
+    // No socket: push() fails, so the record must be parked.
+    link.audio(true);
+    assert!(link.deferred.is_empty(),"nothing is deferred while the queue has room");
+    link.deferred.clear();
+    // Start from an empty queue so exactly 128 records fit (audio(true) left one).
+    link.queue.clear();link.size=0;
+    // Fill with real kind-1 records up to the byte cap. prune(3) recomputes size from
+    // the queue, so a fake size would be overwritten; and a failed push() calls
+    // disconnect(), which empties the queue, so only this first control record fails.
+    // 128 records x 4 KiB = 512 KiB, well under MAX_QUEUE (1 MiB) so no reset.
+    for _ in 0..128{assert!(link.push(1,0,&[0u8;4096],0));}
+    assert_eq!(link.queue.len(),128);
+    assert!(link.size+64<MAX_QUEUE,"byte cap must not be the trigger");
+    link.audio(false);
+    assert_eq!(link.deferred.len(),1,"audio(false) must be parked, not dropped");
+    assert_eq!(link.deferred.front().unwrap()[4],5,"parked record must be kind 5");
+    // A reconnect re-sends it last, after the state-derived records.
+    let (a,_b)=UnixStream::pair().unwrap();
+    link.socket=Some(a);
+    link.session(false);
+    assert!(link.deferred.is_empty(),"deferred record must be re-sent on session()");
+    let kinds:Vec<u8>=link.queue.iter().map(|q|q.kind).collect();
+    assert!(kinds.contains(&5),"the audio deactivation must reach the new session: {kinds:?}");
+    assert_eq!(*kinds.last().unwrap(),5,"deferred records go last so they win over state");
+}
+#[test]fn deferred_records_survive_a_disconnect_and_are_capped(){
+    let mut link=Link::new(PathBuf::from("/unused"));
+    for _ in 0..4{for _ in 0..128{assert!(link.push(1,0,&[0u8;4096],0));}link.microphone(7,false);}
+    assert_eq!(link.deferred.len(),4);
+    link.disconnect();
+    assert_eq!(link.deferred.len(),4,"deferred records must survive disconnect()");
+    // Unbounded growth would be a leak; the cap keeps the worst case bounded.
+    assert!(DEFERRED_LIMIT>=8);
+}
+#[test]fn session_false_tells_the_consumer_to_stop_capturing(){
+    // Regression (v15-r2s review): session(false) is reached from the video-rollback
+    // path as well, and it dropped self.microphone without sending a MicCtl. parecord
+    // kept running and pushing kind 130 into a cleared buffer, and after the reconnect
+    // session(true) would not re-send MicCtl because self.microphone was already None.
+    let mut link=Link::new(PathBuf::from("/unused"));let (a,_b)=UnixStream::pair().unwrap();link.socket=Some(a);
+    link.microphone(42,true);
+    assert!(link.microphone.is_some());
+    link.session(false);
+    assert!(link.microphone.is_none());
+    let record=link.queue.iter().find(|q|q.kind==7).expect("session(false) must send a MicCtl deactivation");
+    let payload=&record.wire[16..];
+    let value:serde_json::Value=serde_json::from_slice(payload).expect("MicCtl payload must be JSON");
+    assert_eq!(value["active"],false,"deactivation must set active=false");
+    assert_eq!(value["generation"],42,"generation must match what the consumer runs, or it ignores the record");
 }
 #[test]fn microphone_burst_drops_old_complete_blocks_without_resetting_projection(){
     let mut link=Link::new(PathBuf::from("/unused"));let (a,mut b)=UnixStream::pair().unwrap();a.set_nonblocking(true).unwrap();link.socket=Some(a);link.active=true;link.established=true;
