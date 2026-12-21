@@ -8,6 +8,55 @@ https://github.com/user-attachments/assets/47529d42-cb40-4205-aafa-818eeccdcc8f
 
 [直接打开视频](media/er6-hicar-demo.mp4)（31 秒，608×1080 H.264，5.2 MB）：车上装的 v13 包，ER6 车机 960×1280 竖屏 HiCar 投屏 + 触摸操作。
 
+## 升级步骤
+
+按下面四步操作，即可在 ER6 上实现 HiCar 车机互联（首次需要刷 ESP32 并取 root；车机已固化 4445 的话可直接从第三步开始）。
+
+> 4445 是**无鉴权 root shell**，只在受控网络（家里路由 / 车主手机热点）使用。4444 是**一次性**会话：任何 TCP 连接（含端口探测）都会消耗它，重试要重新整车断电冷启动。
+
+### 第一步：刷 ESP32（注入固件 mg6-inject）
+
+1. 准备 ESP32-S3（16 MB Flash，如泽杰 N16R8 DevKitC）和 `banma-er6-linuxplay` 仓库的 `root-tools/esp32s3/mg6-inject/firmware/mg6-inject-app.bin`（主载荷，起 4444 一次性 root shell）。
+2. 板子的 CH343 串口接电脑；按住 BOOT → 短按 RST → 松 BOOT 进下载模式，只写 app 区（不动 bootloader / 分区表）：
+   ```
+   esptool --chip esp32s3 --port <串口> --before no-reset --after hard-reset write-flash 0x10000 mg6-inject-app.bin
+   ```
+3. 插车机时用板子的**原生 USB 口**（GPIO19/20），不是 CH343 口。
+
+### 第二步：插车机 USB 提权 root
+
+1. 板子原生 USB 口插车机 USB 口——必须在车机冷启动**之前**插好（运行中插拔不保证触发）。
+2. 整车彻底断电再上电：熄火锁车，等 USB 真正断电（以板子电源灯熄灭为准；纯电车锁车后车机可能仍供电），再上电；等 40–60 秒。
+3. 车机连上电脑可达的 Wi-Fi（同一局域网，可用手机热点），先用 `ping` / `arp -a` 找到车机 IP（不要探测 4444）。
+4. 连 4444 一次性 root shell：
+   ```
+   python3 -u tools/car_shell.py --ip <车机IP> "id"
+   ```
+   看到 `uid=0(root) gid=0(root)` 即成功。
+5. 在**同一次 4444 会话**里固化 4445 常驻 root shell（写 `/etc/rootshell.sh` + `/etc/systemd/system/rootshell.service`，命令见 [reference/er6固化序列.md](reference/er6固化序列.md)），再用 `python3 -u tools/carsh2.py --ip <车机IP> "id"` 验证。之后 4444 可断开，板子可拔。
+
+### 第三步：上传并安装升级包（经 4445）
+
+1. 上传到车机 `/tmp`：
+   ```
+   python3 -u tools/push2.py --ip <车机IP> hicar/er6-hellocar-m3-<版本>.tar.gz /tmp/er6-hellocar-m3.tar.gz
+   ```
+2. 解压并安装（BusyBox 的 `tar xzf` 会返回 1，用 `gunzip -c | tar xf -`）：
+   ```
+   python3 -u tools/carsh2.py --ip <车机IP> "cd /tmp && rm -rf er6-hellocar-m3 && gunzip -c er6-hellocar-m3.tar.gz | tar xf - && cd er6-hellocar-m3 && sh install.sh"
+   ```
+   安装包会保留 `/data/hellocar/hellocar.env` 与 `state/`，打印 6 位 PIN（只在首次配对时给手机看，不入文档）。
+3. 编辑 `/data/hellocar/hellocar.env`：`BT_MAC`、`AP_PASSWORD` 必填；`PHONE_MAC` 可选（见包内 `hellocar.env.sample`）。
+
+### 第四步：启动 / 开机自启 / 恢复
+
+```
+python3 -u tools/carsh2.py --ip <车机IP> "sh /data/hellocar/scripts/hellocar-session.sh start"
+python3 -u tools/carsh2.py --ip <车机IP> "sh /data/hellocar/scripts/hellocar-session.sh status"
+```
+- 开机自启：`sh /data/hellocar/scripts/hellocar-autostart.sh install`
+- 停止并恢复原厂蓝牙：`sh /data/hellocar/scripts/hellocar-session.sh stop`；应急 `restore`
+
 ## 目录
 
 | 路径 | 内容 |
