@@ -383,3 +383,98 @@ Codex 对包 o（HelloCar `c75f027` / 公开 `30b95d0`）复审：writer_dead/in
 - 新增 `m3/tests/test-consumer-input.py`：FIFO 假 touch/key 设备持续写 8 字节短读事件，客户端半关闭后 session 必须在 <1 s 内结束且 consumer 保持存活（实测 0.02 s）。
 - 测试（home-ai，fake/合成，非实车，作者报告）：hellocar `--lib` 81/81；hicar-consumer `--lib` 18/18；backend/live harness PASS；`test-consumer-input.py` PASS；`test-consumer-mic.py` 27/27；`test-consumer-audio.py` 5/5；`test-audiokeep.py` 8/8；`test-hellocar-session.py` 19/19（脚本未变，最终脚本全量）；ARMv7 consumer 重编（hellocar 未变）+ qemu `spawn-selftest` rc=0、`hicar-consumer --help`、qemu `consumer_tests2.py` 8/8；`sh -n` 通过。
 - **Artifacts**：hellocar 1,355,012 B sha256 `97cdda41dada71969b06bcff9113e7e20f890185e453170ab6226a2aeaedc70c`（未变）；hicar-consumer 837,264 B sha256 `1bcee2b4d0ec8516a7d57eb0394651849454c07dafd78b635c9f4eadda406a4a`；新包 `hicar/er6-hellocar-m3-20261220p.tar.gz` 13,297,944 B，sha256 `e98485045d72a1d8381b28f1c6494e75b36df881a6c0604f548c718b9c82f8fc`；回滚包 i/j/k/l/m/n/o/h 保留。**未实车验证。**
+
+## 2026-12-21 v15-r2q：自查审查（50 条）后的 P0 + P1 修复（电脑侧；未实车验证）
+
+本轮不是 Codex 复审驱动的，而是 Claude 自查：四路并行只读审查 + 逐条实测核实（报告
+`er6-prep/work/review-v15r2p-claude.md`，830 行）。共 50 条（2 个 P0、14 个 P1、15 个 P2、
+19 个 P3），另有 14 条候选经实测推翻或降级（BusyBox ash 的 exec 优化、evdev 短读、
+`mac_at` 越界、AGC 噪声门影响量级等）。只修 P0 + P1 + 与之直接相关的脚本项。
+
+**P0（2 条，均已实测复现）**
+- `redact_log` 的 `dev_at` 长度守卫是 `len<20`，但 k=5 时读 `s[20]`（`dev_` + 6 对 = 21 字节）
+  → 以 20 字节 `dev_` 前缀结尾的日志行越界 panic；release 是 `panic = "abort"` → 整个接收端
+  SIGABRT。真实 crate 代码上实测复现：`index out of bounds: the len is 20 but the index is 20`。
+- 同一函数步进量是 20 而非 21 → 完整 BlueZ 路径脱敏后**末位 hex 原样留在日志里**
+  （实测 `dev_AA_BB_CC_DD_EE_FF` → `dev_xx_xx_xx_xx_xx_xxF`），违反"设备唯一编号不入库"。
+- 修复：引入 `MAC_LEN=17` / `DEV_LEN=21` 常量，守卫与步进都用精确长度；新增
+  `redaction_never_panics_on_truncated_or_exact_length_identifiers`（长度 19..24 全覆盖 +
+  断言无标识符字节残留）。MAC 那条原本就是字节精确的（17/17），未改。
+
+**P1 接收端（4 条，会拆掉整个会话）**
+- 第二条 control 连接：`begin_media()` 返回 `projection already active` 后错误分支调
+  `stop_projection()` 拆掉正在工作的投屏，且 `next_epoch()` 已先执行使旧 channel 被跳过
+  `dmsdp-close`。改为投影已活跃时拒绝新连接（`control_stream_rejected`），保旧。
+- 非选定 RFCOMM 描述符：`attach_radio` 直接 `Err` → 冒泡出 `run()` → `exit(1)` → watcher
+  恢复原厂蓝牙。改为释放描述符并记 `rfcomm_descriptor_rejected` 后返回 Ok。
+- media worker 崩溃：`stats()` 的 `media_call(...)?` 冒泡终止 owner，且 owner 无重启 media
+  worker 的能力。改为结束本次投影（`media_worker_lost`），不终止 owner。
+- control 8 秒超时：`last_valid` 只在产生 events 时刷新，8 秒预算同时覆盖 DMSDP 协商阶段。
+  改为协商前 30 秒、协商后 8 秒。**初判"8 秒会杀空闲会话"不成立**（harness 注释明确
+  "Partial data must not refresh valid-message time"，decoder 会缓冲半包不报错），只修协商期。
+
+**P1 consumer 麦克风（7 条，会叠加成"通话中自己断链 + 无限重启"）**
+- 数字静音误判：`stalled` 同时看 `last_valid`（非零 PCM），主麦静音/切 modem 路径时
+  2 秒后被杀。改为 `stalled` 只看字节流停顿；静音单独用 `HELLOCAR_MIC_SILENCE_MS`
+  （默认 60 s，0=永不），报 `stage mic=ended reason=silence` 且**不计入重试**。
+- 重试上限被绕过：`if end.blocks > 0 { failures = 0 }` 使任何"流出数据后"的失败
+  `will_retry` 恒为 true，`HELLOCAR_MIC_MAX_RETRIES` 形同虚设。改为建立失败与流建立后中断
+  分开计数（`after_stream=true`），上限对两者都生效。
+- 同 generation 无限重启：`m.finished()` 让重发的同 generation MicCtl 重新拉起整个重试周期。
+  改为 worker 放弃时置 `exhausted`，主循环对已放弃的 generation 忽略重发。
+- 停止时冻结主循环：`pulse_command` 不感知 stop，`MicCapture::stop()` 同步 join 卡满 5 秒。
+  加 `cancel: &AtomicBool` 参数，命中即 kill 子进程返回 `stopped`。
+- CID 刷新误判 stalled：刷新在读循环内最长 5 秒且不读 stdout。刷新后重置 `last_data`。
+- 视频写失败无节流重启：`SinkWrite::Failed/Blocked` 无条件 `p.restart()`，而 exited 路径是
+  节流的；`sh -c` 找不到 gst-launch 时返回 127（spawn 成功、Err 分支不触发），每个 GOP 重启
+  一次并写 4 条日志。两条路径统一按 `next_video_restart` 节流。
+- `AudioWatch` 读-改-写竞态：`tick()` 先 clone stage 再重新取锁写 `alive`，可能覆盖读线程
+  刚写的 `opened`（`restart_failures` 永不清零，退避卡在 4 秒）或 `error`（故障不上报）。
+  改为单次持锁完成"判断 + 写 alive"。
+
+**P1 aplay 释放（跨端）**
+- consumer 的 `Source active=false` / `return_to_car` 分支只停 video 和 mic，不停 audio sink。
+- 接收端 `session(false)` 推完 kind 4 之后又**无条件推 kind 5 = ON**，会立刻重启 aplay 抵消
+  consumer 的释放。两边都改：consumer 在两个分支调 `stop_audio_output()`；接收端改为
+  AudioCtl 跟随会话状态。回原车 UI 后 ALSA 设备不再被占（与此前"播放器抢 hicar 声音"相关）。
+
+**P1 日志（`println!` panic + 无轮转）**
+- 全部 `println!`/`eprintln!`（consumer 88 处、接收端 42 处）替换为不 panic 的
+  `logln!`/`logerrln!` 宏（`writeln!` + 忽略错误）。实测 `println!` 在 ENOSPC 下 panic
+  退出码 101；`/data` 写满会让投屏直接消失，接收端同样中招（`panic=abort`）。
+- `hellocar-session.sh` 加日志轮转（`HELLOCAR_LOG_MAX_KB` 默认 4096，保留一代），start 时与
+  watcher 循环里各转一次。
+
+**脚本（与 P1 直接相关）**
+- watcher 的 6 次全量 `grep -n` 每 0.4 秒一次；`bridge_stats` 每秒 ~1.9 KB，1.5 小时到 10 MB，
+  按车机 eMMC 冷读估算 10 MB 时每 tick 扫描 0.75–2 秒，会拖慢同一循环里的崩溃检测。
+  改为只扫尾部 `HELLOCAR_AUDIO_SCAN_LINES`（默认 20000 行），行号仍为绝对值。
+- `pid_alive` 把僵尸（Z 状态）视为已退出：实测 `kill -0` 对僵尸仍成功，旧逻辑对每个进程白等
+  2.5 秒 + 无效 SIGKILL + 1 秒，`restore_all` 停 5 个进程最多多花 ~17 秒。
+- `sweep_procs` 的 `proc_is_our_cmd` 增加 audiokeep helper：`_audio_dead` 分支会 `rm` pid 文件，
+  之后 `stop_pid audio` 直接 return、sweep 也不匹配 → 孤儿 helper 持续每 0.3 秒改 mixer。
+- `BT_MAC` 解析补 `tr -d ' \r\n\t'`（与 `norm_mac` 一致）：CRLF 行尾的 env 会让 start 静默失败。
+- audiokeep 的 mixer 读取取多值控件的第一个值（`: values=5,5`），否则 `mix_set_verify` 永远
+  判失败。ER6 上三个 `Asp Primary-*` 是否多值**仍无实车 `amixer contents` 记录**。
+
+**流程**
+- 部署脚本（935 行）与主机测试（2544 行）首次纳入版本控制：私有交接仓 `deployment/`
+  （`scripts/`、`tests/`、`install.sh`、README）。此前只存在于本地 prep 目录和已发布 tarball，
+  `hellocar-session.sh` 含 GPIO/patchram/BlueZ/恢复原厂蓝牙逻辑却无版本控制与回滚点。
+
+**测试（home-ai，fake/合成，非实车，作者报告）**
+hellocar `--lib` 82/82（+1）；hicar-consumer `--lib` 18/18；backend/live/hisight/dmsdp/
+identity-init harness PASS；`test-consumer-mic.py` 30/30（+3）；`test-consumer-audio.py` 6/6（+1）；
+`test-consumer-input.py` PASS；`test-audiokeep.py` 8/8；`test-hellocar-session.py` 19/19（sudo）；
+三个脚本 `busybox sh -n` 与 `dash -n` 均通过。
+**新增的 4 个场景均已确认能抓到 bug**：把对应修复回退后它们全部失败（mic 3 个 + audio 1 个）。
+**未验证**：ARMv7 交叉编译成功（hellocar 1,359,108 B、hicar-consumer 841,224 B），
+但 qemu `spawn-selftest` 本轮**未能复现历史记录的 rc=0** —— worker 重新 exec 时丢失 qemu 包装
+（"Syntax error: word unexpected"），本机 binfmt_misc 不可写无法注册 qemu-arm。
+`consumer_tests2.py` 同样依赖 binfmt，本轮未跑。
+
+**Artifacts**：hellocar 1,359,108 B sha256 `6d4ae0ce382d85a2ff1da6694e991dc48cdd0719a834adad06f253e3929f7d3b`；
+hicar-consumer 841,224 B sha256 `773d3a6780b2aa768f45d9be821dba4fa3de3dbe5a28edf0ac77fc3d057ae811`；
+新包 `hicar/er6-hellocar-m3-20261221q.tar.gz` 12.7 MB，sha256
+`689cf71f80f4e7acc0456e00e58bbf9363d6f574b36cef198c88ec8992e1c86c`；回滚包 i–p 与 h 保留。
+**未实车验证；P2/P3 共 34 条未修（详见报告）。**
