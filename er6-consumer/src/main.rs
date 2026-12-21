@@ -826,8 +826,11 @@ fn run_mic_session(
             // The refresh runs up to 5 s inside this read loop and delivers no PCM
             // meanwhile. Without resetting the stall clock the very next check saw
             // `last_data` older than stall_ms and tore down a healthy stream as
-            // "stalled".
+            // "stalled". `last_valid` needs the same treatment: it only advances on
+            // non-zero PCM, so a short HELLOCAR_MIC_SILENCE_MS would otherwise trip
+            // `silence` on a single refresh.
             last_data = Instant::now();
+            stream.last_valid = Instant::now();
         }
         let now = Instant::now();
         if !stream.started {
@@ -1002,7 +1005,10 @@ impl MicCapture {
     fn finished(&self) -> bool {
         self.join.as_ref().is_some_and(|j| j.is_finished())
     }
-    fn stop(mut self) {
+    /// Stop the worker and reap parecord. Takes &mut self so Drop can call it: a
+    /// future early return in serve() would otherwise leave the worker thread and
+    /// the parecord child running for the rest of the process.
+    fn stop(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
         if let Ok(mut g) = self.child.lock() {
             if let Some(mut c) = g.take() {
@@ -1016,6 +1022,7 @@ impl MicCapture {
     }
 }
 
+impl Drop for MicCapture{fn drop(&mut self){self.stop();}}
 /// Bounded debug recorder (P1-4). One instance lives for the whole consumer
 /// process so byte/time budgets persist across receiver reconnects; existing
 /// target files count toward the byte budget. Created only with --record DIR.
@@ -2030,7 +2037,7 @@ fn serve(args: &Args, stream: UnixStream, recorder: &mut Option<Recorder>) {
                         if let Some(p) = audio.as_mut() {
                             p.stop_audio_output();
                         }
-                        if let Some(m) = mic.take() {
+                        if let Some(mut m) = mic.take() {
                             let g = m.generation;
                             m.stop();
                             send_fb(&fb, &mic_status_feedback("stopped", g, "", 0, false));
@@ -2091,7 +2098,7 @@ fn serve(args: &Args, stream: UnixStream, recorder: &mut Option<Recorder>) {
                             if spent {
                                 logln!("[consumer] mic ctl ignored generation={} (already gave up; waiting for a new generation)", c.generation);
                             } else if mic.as_ref().map(|m| m.generation) != Some(c.generation) || stale {
-                                if let Some(m) = mic.take() {
+                                if let Some(mut m) = mic.take() {
                                     let g = m.generation;
                                     m.stop();
                                     send_fb(&fb, &mic_status_feedback("stopped", g, "", 0, false));
@@ -2101,7 +2108,7 @@ fn serve(args: &Args, stream: UnixStream, recorder: &mut Option<Recorder>) {
                             }
                         }
                         Some(c) if !c.active => {
-                            if let Some(m) = mic.take() {
+                            if let Some(mut m) = mic.take() {
                                 if m.generation == c.generation {
                                     logln!("[consumer] mic capture stop generation={}", c.generation);
                                     m.stop();
@@ -2137,7 +2144,7 @@ fn serve(args: &Args, stream: UnixStream, recorder: &mut Option<Recorder>) {
                     if let Some(p) = audio.as_mut() {
                         p.stop_audio_output();
                     }
-                    if let Some(m) = mic.take() {
+                    if let Some(mut m) = mic.take() {
                         let g = m.generation;
                         m.stop();
                         send_fb(&fb, &mic_status_feedback("stopped", g, "", 0, false));
@@ -2152,7 +2159,7 @@ fn serve(args: &Args, stream: UnixStream, recorder: &mut Option<Recorder>) {
         }
     }
     // Release input and sinks for this session.
-    if let Some(m) = mic.take() {
+    if let Some(mut m) = mic.take() {
         let g = m.generation;
         m.stop();
         send_fb(&fb, &mic_status_feedback("stopped", g, "", 0, false));
@@ -2366,10 +2373,25 @@ mod tests {
         // re-arm the retry budget.
         let (a, _b) = pair();
         let fb = Feedback::new(a);
-        let m = MicCapture::start(7, fb);
+        let mut m = MicCapture::start(7, fb);
         assert!(!m.gave_up(), "a fresh capture has not given up");
         assert_eq!(m.generation, 7);
         m.stop();
+        assert!(m.join.is_none(), "stop() must reap the worker");
+    }
+
+    #[test]
+    fn dropping_a_mic_capture_stops_the_worker_and_the_child() {
+        // Regression (v15-r2s review): MicCapture had no Drop, so any early return in
+        // serve() would leave the worker thread and the parecord child running for
+        // the rest of the process.
+        let (a, _b) = pair();
+        let fb = Feedback::new(a);
+        let stop = {
+            let m = MicCapture::start(9, fb);
+            m.stop.clone()
+        };
+        assert!(stop.load(Ordering::SeqCst), "Drop must set the stop flag");
     }
 
     #[test]
