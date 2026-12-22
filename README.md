@@ -72,7 +72,6 @@
 | `reference/er6固化序列.md` | 4444 会话内固化 4445 的原始命令序列 |
 | `reference/nc监听注意事项.md` | 一次性端口/时序/写 /etc 的注意事项 |
 | `docs/` | 项目记录：`PROGRESS.md`、`RESEARCH.md`、`HARDWARE.md`、`AGENTS.md`、`README.md`（项目原 README）、`MANIFEST-er6-prep.md`、`logs/`、`scripts/` |
-| `linuxplay-stage/stage-linuxplay.tar.gz` | LinuxPlay 路线 PC 侧部署包（原 `er6-prep/stage`，112 MB 目录打包；解压得 `stage/`） |
 | `linuxplay-stage/debs-debian9-armhf.tar.gz` | 组 glibc 2.24 sysroot 用的 Debian 9 armhf debs |
 | `hicar/hicar-sysroot.tar.gz` | Debian 12 armhf glibc 2.36 sysroot 候选（78 个库，解压得 `hicar-sysroot/`） |
 | `hicar/hellocar-linux-armv7.tar.gz` / `hellocar-linux-x86_64.tar.gz` | HelloCar 接收端包（`fc4eae2`，来自 GitHub Actions 产物） |
@@ -81,9 +80,24 @@
 | `hicar/m2-bluez.tar.gz` | BlueZ 5.66 二进制（bluetoothd、btmgmt、bluetoothctl、hcitool、hciconfig、sdptool、btmon）+ 配置，供 M2 临时运行 |
 | `hicar/scripts/m2-run.sh`、`m2-restore.sh` | M2 车机运行态验证（停 bt.service→hci0→BlueZ 5.66→恢复）与应急恢复 |
 | `hicar/er6-hellocar-m3-20261219.tar.gz` | M3 手动试验部署包（13.1 MB，解压得 `er6-hellocar-m3/`）：fork 版 hellocar + hicar-consumer（armv7）、HelloCar 包 lib、glibc 2.36 sysroot、BlueZ 5.66、`install.sh`、`hellocar-session.sh`（start/stop/status/restore） |
-| `hicar/er6-hellocar-m3-20261221t.tar.gz` | **当前候选**（v15-r2t，13.3 MB，sha256 `5a6be28f4ba5e0781f2078cd34e28e576425ef4e61f7ac7821ed9bb0e8d66ad9`）：Codex 独立复审包 s 的 10 条 P1 + 10 条 P2 全部修复；hellocar 1,367,300 B `846dd3ea…e757556`、hicar-consumer 844,320 B `34f7315a…b851e3d`；回滚包 i–s 与 h 均保留。**未实车验证。** |
-| `hicar/er6-hellocar-m3-20261221v16.tar.gz` | **当前候选**（v16，13.3 MB，sha256 `3864b37d3f6831bc118f9a170e0dda95d037098905a58e43637cf553fa5e49ee`）：投屏成功后暂停 HiCar BLE 发现广播（认证 + session_established + 首个有效视频帧），真实投影结束后 `HELLOCAR_ADV_RESUME_DELAY_SECS`（默认 10 秒）恢复；只动广播，不动适配器/BlueZ/热点/RFCOMM/SDP/会话；BlueZ Release 回调区分主动暂停与意外释放；`HELLOCAR_PAUSE_ADV_ON_PROJECTION=0` 恢复旧行为。hellocar 1,383,684 B `1d33f090…c025bb8`、hicar-consumer 844,320 B `34f7315a…b851e3d`；回滚包 i–t 与 h 均保留。**未实车验证；待 Codex 独立审查。** |
+| `hicar/er6-hellocar-m3-20261221t.tar.gz` | **历史包**（v15-r2t，13.3 MB，sha256 `5a6be28f4ba5e0781f2078cd34e28e576425ef4e61f7ac7821ed9bb0e8d66ad9`）：Codex 独立复审包 s 的 10 条 P1 + 10 条 P2 全部修复；hellocar 1,367,300 B `846dd3ea…e757556`、hicar-consumer 844,320 B `34f7315a…b851e3d`；回滚包 i–s 与 h 均保留。**未实车验证。** |
+| `hicar/er6-hellocar-m3-20261221v16.tar.gz` | **回退包**（v16，13.3 MB，sha256 `3864b37d3f6831bc118f9a170e0dda95d037098905a58e43637cf553fa5e49ee`）：投屏成功后暂停 HiCar BLE 发现广播（认证 + session_established + 首个有效视频帧），真实投影结束后 `HELLOCAR_ADV_RESUME_DELAY_SECS`（默认 10 秒）恢复；只动广播，不动适配器/BlueZ/热点/RFCOMM/SDP/会话；BlueZ Release 回调区分主动暂停与意外释放；`HELLOCAR_PAUSE_ADV_ON_PROJECTION=0` 恢复旧行为。hellocar 1,383,684 B `1d33f090…c025bb8`、hicar-consumer 844,320 B `34f7315a…b851e3d`；回滚包 i–t 与 h 均保留。**未实车验证；待 Codex 独立审查。** |
+| `hicar/er6-hellocar-m3-20261222v17.tar.gz` | **v17**，下载地址、长度与 SHA-256 见 [update.json](update.json) |
 | `hicar/hellocar-validation.json`、`hellocar-SHA256SUMS.txt`、`debian12-debs.txt` | 校验与依赖清单 |
+
+## 版本追溯与打包
+
+[历史包与源码对照表](hicar/M3-SOURCES.md)按 SHA-256 区分同名包。独立的 HelloCar 双架构包使用上游 fc4eae2f 的验证记录，在 `hicar/` 下可运行 `sha256sum -c hellocar-SHA256SUMS.txt`。M3 安装包使用各自的 `.sha256`。
+
+维护者生成新 M3 包时，先从受控部署目录构建候选包，再运行以下命令。输入和输出须使用不同文件名。此步骤仅用于后续发版，车主安装无需执行。
+
+```sh
+python3 tools/package_m3.py candidate.tar.gz "$NEW_PACKAGE" "$HELLOCAR_COMMIT"
+```
+
+`NEW_PACKAGE` 是未使用过的新包路径，`HELLOCAR_COMMIT` 是实际构建使用的 40 位源码提交号。工具在包内 `er6-hellocar-m3/notices/` 加入许可、第三方声明和源码地址，生成新包及校验文件。发布前核对新增依赖、包内声明与源码对应关系，补充版本清单，完成实车验收后再发布。工具不会修改更新源。
+
+LinuxPlay 预编译包已撤下，认证材料的再分发授权尚未确认。HiCar 安装与更新均不依赖该包。
 
 ## 开源许可
 
@@ -98,7 +112,7 @@ HelloCar、LinuxPlay、Debian 软件包及其他第三方内容保留各自的�
 - `https://gitee.com/lf5949/er6car` — 本仓库的 Gitee 地址
 - `https://github.com/LF2023/er6play` — `banma-er6-linuxplay` 的 fork（root-tools 全量源码、LinuxPlay 适配源码、补丁、releases）
 - `https://github.com/lampofaladdin/banma-er6-linuxplay`（Gitee：`https://gitee.com/lampofaladdin/banma-er6-linuxplay`） — ER6 的 LinuxPlay 适配记录，**适配苹果手机（iPhone）的无线 CarPlay**；同一台车的另一条路线，和本项目的华为 HiCar 互斥（ER6 HiCar 的适配资料已提到它的 PR：pull/1）
-- `https://github.com/LF2023/er6car/tree/hellocar/main` — HelloCar（Linux 无线 HiCar 接收端；ER6 适配源码在本仓库 `hellocar/main` 分支，原 fork 已并入本仓库并删除；当前候选包 v17 对应提交 `fdcc01e`；上游 `https://github.com/Aki894/HelloCar`）
+- `https://github.com/LF2023/er6car/tree/hellocar/main` — HelloCar（Linux 无线 HiCar 接收端；ER6 适配源码在本仓库 `hellocar/main` 分支，原 fork 已并入本仓库并删除；v17 打包时对应 `797fbb4`，`fdcc01e` 补充了测试和记录；上游 `https://github.com/Aki894/HelloCar`）
 
 ## 背景（一句话）
 

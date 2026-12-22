@@ -4,13 +4,15 @@
 
 ## HelloCar 与 HiCar 运行库
 
-- [HelloCar 上游](https://github.com/Aki894/HelloCar) 的项目代码采用 MIT，版权声明为 `Copyright (c) 2026 CarLink contributors`。ER6 v17 的[接收端与 er6-consumer 源码](https://github.com/LF2023/er6car/tree/fdcc01e32c15bb3fd75cf60f881a8aa4fff098b4)及[适配记录](https://github.com/LF2023/er6car/blob/fdcc01e32c15bb3fd75cf60f881a8aa4fff098b4/ER6-CHANGES.md)保留该分支的许可。
+- [HelloCar 上游](https://github.com/Aki894/HelloCar) 的项目代码采用 MIT，版权声明为 `Copyright (c) 2026 CarLink contributors`。ER6 v17 的[接收端与 er6-consumer 源码](https://github.com/LF2023/er6car/tree/797fbb4ff415bf747afb8eed2cb0ee8badfd273b)及[适配记录](https://github.com/LF2023/er6car/blob/fdcc01e32c15bb3fd75cf60f881a8aa4fff098b4/ER6-CHANGES.md)保留该分支的许可。
 - [HelloCar 许可与版权原文](licenses/HelloCar.txt)汇集了 `hicar/hellocar-linux-armv7.tar.gz` 和 `hicar/hellocar-linux-x86_64.tar.gz` 中相同的 LICENSE、NOTICE 及 share/licenses 文件。单独转发 M3 包时，请随附相应声明。
 - OpenHarmony DeviceAuth、HUKS 采用 Apache-2.0，securec 采用 MulanPSL-2.0。具体版本见[原生依赖清单](https://github.com/LF2023/er6car/blob/fdcc01e32c15bb3fd75cf60f881a8aa4fff098b4/native/sources.json)。cJSON、mbed TLS、OpenSSL 及 Rust 依赖各自的条款见汇编中的 runtime 和 rust 部分。
 
-## LinuxPlay 与 Node.js
+## LinuxPlay 与 Node.js（历史归档）
 
-- `linuxplay-stage/stage-linuxplay.tar.gz` 中的 LinuxPlay 1.0.0 由 [Roylyl](https://github.com/Roylyl/LinuxPlay) 开发，采用 GPL-3.0-or-later。参见 [ER6 适配仓库的源代码和补丁](https://github.com/LF2023/er6play/tree/68463561846cbb04b9fa4b0c3b9851c86f31627e)及[适配项目上游](https://github.com/lampofaladdin/banma-er6-linuxplay)。
+LinuxPlay 预编译包已从当前版本撤下。上游 NOTICE 说明认证材料需单独授权，其再分发权尚未确认。下列原始声明仅用于追溯。
+
+- 历史部署包中的 LinuxPlay 1.0.0 由 [Roylyl](https://github.com/Roylyl/LinuxPlay) 开发，采用 GPL-3.0-or-later。参见 [ER6 适配仓库的源代码和补丁](https://github.com/LF2023/er6play/tree/68463561846cbb04b9fa4b0c3b9851c86f31627e)及[适配项目上游](https://github.com/lampofaladdin/banma-er6-linuxplay)。
 - [LinuxPlay 原始声明](licenses/LinuxPlay.txt)来自上述适配仓库的 `upstream/linuxplay/`，包括 LICENSE、NOTICE、MacPlay-NOTICE 和第三方依赖声明。上游列出的组件与本仓库实际打包范围可能不同。
 - [Node.js 16.20.2 和 npm 依赖许可](licenses/LinuxPlay-runtime.txt)按部署包内路径汇集，包含应用和 Node.js 自带依赖的声明。
 

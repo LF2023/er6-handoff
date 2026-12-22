@@ -1,5 +1,5 @@
 {
-  "commit": "fdcc01e32c15bb3fd75cf60f881a8aa4fff098b4",
+  "commit": "fc4eae2f25522aa279fda54c703554852a182c60",
   "host_full_tests": true,
   "armv7_qemu_protocol_crypto_auth_session": true,
   "package_checksums": true,

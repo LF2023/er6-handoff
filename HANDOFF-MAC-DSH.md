@@ -21,7 +21,7 @@ git clone https://github.com/LF2023/er6-handoff.git ~/er6-handoff
 | `tools/push2.py` | 经 4445 分块 base64 上传文件（bytes/md5 校验，断点重试） |
 | `reference/er6固化序列.md`、`reference/nc监听注意事项.md` | 固化命令原文与踩坑（来自 banma-er6-linuxplay） |
 | `docs/` | 项目记录：`PROGRESS.md`、`RESEARCH.md`、`HARDWARE.md`、`AGENTS.md`、`README.md`、`logs/`、`scripts/`、`MANIFEST-er6-prep.md` |
-| `linuxplay-stage/` | LinuxPlay 路线部署包（`stage-linuxplay.tar.gz`，112 MB 目录打包）+ Debian 9 armhf debs |
+| `linuxplay-stage/` | 仅保留 Debian 9 armhf debs。LinuxPlay 部署包已撤下，HiCar 安装无需该目录。 |
 | `hicar/` | HiCar 路线 PC 侧核对产物：`hicar-sysroot.tar.gz`（Debian 12 glibc 2.36 sysroot 候选，78 库）、`hellocar-linux-armv7.tar.gz` / `hellocar-linux-x86_64.tar.gz`、`debs-debian12-armhf.tar.gz`、`scripts/`、`hellocar-validation.json`、`hellocar-SHA256SUMS.txt` |
 
 - 完整源码仓库（不在本包内，按需 clone）：
