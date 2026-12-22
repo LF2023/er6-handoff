@@ -4,8 +4,8 @@
   "tag": "v20",
   "file": "er6-hellocar-m3-20261222v20.tar.gz",
   "url": "https://gitee.com/lf5949/er6car/releases/download/v20/er6-hellocar-m3-20261222v20.tar.gz",
-  "size": 13332328,
-  "sha256": "795d406b48318d3146088cac6633a0cd1adc313c1cbca073297686bd45403e68",
+  "size": 13334301,
+  "sha256": "f1aa9c86034201cceb878822cf1c72a6597573329ef37a92fd5513ce24becf0c",
   "released": "2026-12-22",
-  "notes": "Rename Bluetooth advertised/display name HelloCar -> Er6Car (radio LocalName/Alias, raw-HCI adv name, DMSDP deviceName/btName, auth devicename, session alias); same as v19 otherwise"
+  "notes": "Rename Bluetooth advertised/display name HelloCar -> ER6Car (radio LocalName/Alias, raw-HCI adv name, DMSDP deviceName/btName, auth devicename, session alias); same as v19 otherwise"
 }
