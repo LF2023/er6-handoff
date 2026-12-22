@@ -26,7 +26,7 @@ git clone https://github.com/LF2023/er6-handoff.git ~/er6-handoff
 
 - 完整源码仓库（不在本包内，按需 clone）：
   - `https://github.com/LF2023/er6play` — `banma-er6-linuxplay` 的 fork（root-tools 全量源码与文档、LinuxPlay 适配源码、补丁、releases）
-  - `https://github.com/Aki894/HelloCar` — HiCar 接收端（本包对应 `fc4eae2`）
+- `https://github.com/LF2023/er6car/tree/hellocar/main` — HiCar 接收端源码（ER6 适配版；上游 `https://github.com/Aki894/HelloCar`，原 fork 已并入本仓库 `hellocar/*` 分支）
 - **未上传到公开仓库**：小丫板整片备份 `xiaoya-esp32s3-full-20261218.bin`（含 NVS/配对数据，留在 Windows PC 的 `er6-prep\backup\`）；`飞凡er6/` 原始照片（含 VIN/MAC）。阶段 1 与只读核对都不需要它们。
 
 ## 1. 一句话目标
