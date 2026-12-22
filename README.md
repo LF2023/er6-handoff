@@ -83,7 +83,8 @@
 | `hicar/er6-hellocar-m3-20261221t.tar.gz` | **历史包**（v15-r2t，13.3 MB，sha256 `5a6be28f4ba5e0781f2078cd34e28e576425ef4e61f7ac7821ed9bb0e8d66ad9`）：Codex 独立复审包 s 的 10 条 P1 + 10 条 P2 全部修复；hellocar 1,367,300 B `846dd3ea…e757556`、hicar-consumer 844,320 B `34f7315a…b851e3d`；回滚包 i–s 与 h 均保留。**未实车验证。** |
 | `hicar/er6-hellocar-m3-20261221v16.tar.gz` | **回退包**（v16，13.3 MB，sha256 `3864b37d3f6831bc118f9a170e0dda95d037098905a58e43637cf553fa5e49ee`）：投屏成功后暂停 HiCar BLE 发现广播（认证 + session_established + 首个有效视频帧），真实投影结束后 `HELLOCAR_ADV_RESUME_DELAY_SECS`（默认 10 秒）恢复；只动广播，不动适配器/BlueZ/热点/RFCOMM/SDP/会话；BlueZ Release 回调区分主动暂停与意外释放；`HELLOCAR_PAUSE_ADV_ON_PROJECTION=0` 恢复旧行为。hellocar 1,383,684 B `1d33f090…c025bb8`、hicar-consumer 844,320 B `34f7315a…b851e3d`；回滚包 i–t 与 h 均保留。**未实车验证；待 Codex 独立审查。** |
 | `hicar/er6-hellocar-m3-20261222v17.tar.gz` | 上一版（v17，13.3 MB，sha256 `a93161dca083e472c06a08c43f5ebab0329e155c22c0281b781913910d3d9136`）：HiCar 发现广播暂停/恢复修复（Issue #2）；保留作回退包 |
-| `hicar/er6-hellocar-m3-20261222v19.tar.gz` | **当前版本 v19**，下载地址、长度与 SHA-256 见 [update.json](update.json)；投屏时方向盘按键 EVIOCGRAB（原厂不再同时响应）+ uinput 回灌音量/静音键、电话键→接听/挂断、语音/SRC 键映射（HELLOCAR_KEY_VOICE / HELLOCAR_KEY_SRC）、audiokeep `have()` 修复 |
+| `hicar/er6-hellocar-m3-20261222v20.tar.gz` | **当前版本 v20**，下载地址、长度与 SHA-256 见 [update.json](update.json)；蓝牙广播/显示名 HelloCar → **Er6Car**（其余同 v19） |
+| `hicar/er6-hellocar-m3-20261222v19.tar.gz` | 上一版（v19），下载地址、长度与 SHA-256 见 [update.json](update.json)；投屏时方向盘按键 EVIOCGRAB（原厂不再同时响应）+ uinput 回灌音量/静音键、电话键→接听/挂断、语音/SRC 键映射（HELLOCAR_KEY_VOICE / HELLOCAR_KEY_SRC）、audiokeep `have()` 修复 |
 | `hicar/hellocar-validation.json`、`hellocar-SHA256SUMS.txt`、`debian12-debs.txt` | 校验与依赖清单 |
 
 ## 版本追溯与打包
