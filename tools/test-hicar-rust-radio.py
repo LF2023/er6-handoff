@@ -132,7 +132,7 @@ class Channel:
             if 'event' in value:
                 self.events.append((value, descriptors)); continue
             for descriptor in descriptors: os.close(descriptor)
-            assert value.get('id') == self.next and value.get('ok'), 'radio command failed'
+            assert value.get('id') == self.next and value.get('ok'), f'radio command failed: {value!r}'
             return value
 
     def close(self):
