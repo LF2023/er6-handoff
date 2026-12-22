@@ -837,7 +837,7 @@ impl Radio{
         self.stage_ok("bluetooth_ready","adapter");
         // ---- stage services_ready: RFCOMM listener bound + FE35/FE36 records registered ----
         // user-space RFCOMM (L2CAP PSM 3) listener replaces kernel RFCOMM (kernel has no rfcomm.ko; see hicar::user_rfcomm).
-        match start_listeners(self.c.channel){Ok(l)=>self.listeners=Some(l),Err(_)=>return self.fail_stage("services_ready","rfcomm_listen_failed")}
+        match start_listeners(self.c.channel){Ok(l)=>self.listeners=Some(l),Err(e)=>{logerrln!("[radio] RFCOMM listener failed: {e}");return self.fail_stage("services_ready","rfcomm_listen_failed")}}
         // SDP: register FE35/FE36 records with the BlueZ SDP server (it owns PSM 1).
         // No "Channel" option: BlueZ registers the ServiceRecord without opening a kernel RFCOMM socket.
         for (suffix,uuid,channel,business) in [("business",FE36,self.c.channel+1,true),("profile",FE35,self.c.channel,false)]{
