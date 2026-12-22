@@ -90,7 +90,7 @@
 - `https://gitee.com/lf5949/er6car` — 本仓库的 Gitee 地址
 - `https://github.com/LF2023/er6play` — `banma-er6-linuxplay` 的 fork（root-tools 全量源码、LinuxPlay 适配源码、补丁、releases）
 - `https://github.com/lampofaladdin/banma-er6-linuxplay`（Gitee：`https://gitee.com/lampofaladdin/banma-er6-linuxplay`） — ER6 的 LinuxPlay 适配记录，**适配苹果手机（iPhone）的无线 CarPlay**；同一台车的另一条路线，和本项目的华为 HiCar 互斥（ER6 HiCar 的适配资料已提到它的 PR：pull/1）
-- `https://github.com/LF2023/er6car/tree/hellocar/main` — HelloCar（Linux 无线 HiCar 接收端；ER6 适配源码在本仓库 `hellocar/main` 分支，原 fork 已并入本仓库并删除；当前候选包 v17 对应提交 `ed5b9a4`；上游 `https://github.com/Aki894/HelloCar`）
+- `https://github.com/LF2023/er6car/tree/hellocar/main` — HelloCar（Linux 无线 HiCar 接收端；ER6 适配源码在本仓库 `hellocar/main` 分支，原 fork 已并入本仓库并删除；当前候选包 v17 对应提交 `fdcc01e`；上游 `https://github.com/Aki894/HelloCar`）
 
 ## 背景（一句话）
 
