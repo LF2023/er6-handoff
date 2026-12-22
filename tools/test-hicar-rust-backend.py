@@ -683,6 +683,38 @@ def run_advertising_tests(binary):
         redial.close()
     redial.check()
 
+    # 5b. Reconnect SUCCESS at 8 s (acceptance): the new projection qualifies before
+    #     the original 10 s deadline and cancels it; the broadcast stays paused past
+    #     that deadline; when this projection ends its own fresh countdown runs.
+    redial8 = Harness(binary, media_count=2)
+    try:
+        redial8.authenticate(); redial8.project()
+        redial8.wait(lambda: bool(redial8.event('advertising_paused')), seconds=5)
+        redial8.ended.set()
+        redial8.wait(lambda: len(event_times(redial8, 'advertising_resume_scheduled')) == 1, seconds=8)
+        t_sched = event_times(redial8, 'advertising_resume_scheduled')[0]
+        wait_until(redial8, t_sched + 8.0, 9)
+        redial8.authenticate(); redial8.project()
+        redial8.wait(lambda: bool(redial8.event('advertising_resume_cancelled')), seconds=3)
+        assert redial8.media_state is redial8.media_states[1]
+        wait_until(redial8, t_sched + 11.3, 4)
+        assert not redial8.event('advertising_resumed') and resume_requests(redial8) == 0, \
+            'the 8 s reconnect must cancel the original deadline'
+        assert pause_requests(redial8) == 1 and redial8.adv_paused, 'still paused during the new projection'
+        redial8.ended.set()
+        redial8.wait(lambda: len(event_times(redial8, 'advertising_resume_scheduled')) == 2, seconds=8)
+        t_end = event_times(redial8, 'advertising_resume_scheduled')[1]
+        redial8.wait(lambda: bool(redial8.event('advertising_resumed')), seconds=12)
+        t_resume = event_times(redial8, 'advertising_resumed')[0]
+        assert 9.7 <= t_resume - t_end <= 11.5, f'resumed {t_resume - t_end:.3f} s after the second end'
+        assert 17.0 <= t_resume - t_sched <= 24.0
+        assert resume_requests(redial8) == 1 and len(redial8.event('advertising_resumed')) == 1
+        assert not redial8.adv_paused and redial8.process.poll() is None
+        assert len(redial8.event('advertising_pause_requested')) == 1
+    finally:
+        redial8.close()
+    redial8.check()
+
     # 6. Return to the car UI, phone lock screen (frames stop), a temporary stream
     #    stall and an ACL disconnect (Wi-Fi takeover) do not end the projection and
     #    must not resume while it is paused; only the real end starts the countdown.

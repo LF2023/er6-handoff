@@ -746,11 +746,12 @@ pause；P1-5 cancelled 后又 scheduled；P1-3 空闲 Release 后 3 s 无恢复�
   （x86_64 实测 `advertising_resume_scheduled`→resume 请求 10.0085 s、事件 10.0148 s；ARM QEMU
   落在 9.7–11.5 s 断言内；恢复后 3 s 保持广播、每轮 pause/resume 各 1 次，观察至断开后 ≥13 s）；开关关闭；停播失败 3 次（1 s/2 s 间隔，首 0.9 s
   仅 1 次）后 abandoned、会话保持；失败后重试成功；第 8 s 两次失败重连保留原截止时间、约 10 s
-  恢复；第 3 s 成功重投取消旧计时、第 6 s 再断 → ~16 s 恢复；回原车/锁屏(停帧)/临时断流/ACL
+  恢复；第 3 s 成功重投取消旧计时、第 6 s 再断 → ~16 s 恢复；第 8 s 成功重投同样取消旧计时、越过原截止
+  时间仍保持暂停，新投屏结束后重新计 10 s；回原车/锁屏(停帧)/临时断流/ACL
   断开不误恢复、真结束才计时；意外释放（空闲 1 s 后恢复；投屏中等到结束）；IPC 超时后迟到成功
   （late=true，取消重试，resume 请求仍 1 次）；退出取消耗时器且不再 scheduled；恢复失败 3 次
   abandoned；**连续 50 轮**（pause/resume/scheduled 各 50，无 failed/abandoned，fd 不增、RSS 增幅
-  < 8 MiB）；阻塞暂停 1.2 s 对心跳影响实测（x86_64 暂停调用 1.205 s→最大心跳间隔 1.423 s；ARM 1.202 s→1.414 s，会话不丢）。
+  < 8 MiB）；阻塞暂停 1.2 s 对心跳影响实测（x86_64 暂停调用 1.207 s→最大心跳间隔 1.424 s；ARM 1.203 s→1.415 s，会话不丢）。
   x86_64 源码编译与 ARMv7 包内二进制 QEMU 均 PASS。
 - 新增 `tools/test-hicar-rust-advertising.py`（真实 radio-worker + 私有 dbus-daemon 模拟 BlueZ，
   需 dbus-next）：确认暂停/恢复、重复 pause/resume 不重复 D-Bus、注销拒绝回滚 On、注销超时
