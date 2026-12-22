@@ -69,7 +69,14 @@ fn safe_failure(value:&str)->&'static str{
         "auth_native_text"=>"auth_native_text",
         "private worker reply timeout"=>"worker_timeout","private worker reply unavailable"=>"worker_closed",
         "private worker reply truncated"=>"worker_truncated","private response exceeds limit"=>"worker_oversize",
-        "private worker send failed"=>"worker_send",_=>"protocol_error",
+        "private worker send failed"=>"worker_send",
+        // Radio worker advertising state machine tokens (v16 issue #2).
+        "advertising_not_started"=>"advertising_not_started","advertising_busy"=>"advertising_busy",
+        "advertising_state_invalid"=>"advertising_state_invalid","advertising_pause_rejected"=>"advertising_pause_rejected",
+        "advertising_pause_timeout"=>"advertising_pause_timeout","advertising_resume_rejected"=>"advertising_resume_rejected",
+        "advertising_resume_timeout"=>"advertising_resume_timeout","advertising_released"=>"advertising_released",
+        "radio operation timeout"=>"radio_timeout","radio operation rejected"=>"radio_rejected","private radio closed"=>"radio_closed",
+        _=>"protocol_error",
     }
 }
 fn authentication_timeout(pairing:bool,pair_seconds:u64)->Duration{
@@ -213,21 +220,28 @@ fn persist_last_peer(identity:&Path,address:&str){
         Err(e)=>emit(json!({"event":"last_peer_save_failed","error":e.to_string()})),
     }
 }
-/// Whether a projection is far enough along to pause the discovery broadcast.
+/// Whether the *current* projection is far enough along to count for the discovery
+/// broadcast (P0-1).
 ///
 /// Deliberately narrow: rfcomm_connected, target_selected and projection_active all
 /// occur while the connection is still being negotiated, so none of them qualifies.
 /// display_ready is not required either — v11/v13 produced a picture on the car
-/// without that event appearing reliably in the log.
-fn projection_ready_to_pause(authenticated:bool,stage_bits:u64)->bool{
-    // bit 1 = session_established (DMSDP negotiated), bit 2 = media_received (first
-    // valid video frame of this epoch).
-    authenticated&&stage_bits&1!=0&&stage_bits&2!=0
+/// without that event appearing reliably in the log. The three inputs are live
+/// flags set by the events themselves and cleared by stop_projection()/next_epoch();
+/// the stage_bits log markers are deliberately not consulted.
+fn projection_active(authenticated:bool,session_live:bool,media_live:bool)->bool{
+    authenticated&&session_live&&media_live
 }
 /// Delay before the next resume attempt: linear in the configured delay, doubling per
 /// failure and capped, so a broken advertisement can never turn into a fast loop.
 fn adv_resume_backoff_secs(delay:u64,failures:u32)->u64{
     (1u64<<failures.min(4)).saturating_mul(delay).min(600)
+}
+/// P1-1: pause attempts per projection (first try plus bounded retries).
+const ADV_PAUSE_MAX_ATTEMPTS:u32=3;
+/// Backoff before the next pause retry: 1 s, 2 s, ... (never a per-loop retry storm).
+fn adv_pause_backoff_secs(failures:u32)->u64{
+    (1u64<<failures.saturating_sub(1).min(4)).min(30)
 }
 /// Environment flag: "0"/"false"/"no"/"off" (case-insensitive) turn it off, an empty
 /// or unparsable value keeps the default. A missing variable never overrides anything.
@@ -243,6 +257,9 @@ fn env_u64(name:&str,default:u64)->u64{
 struct Config{model:String,identity:PathBuf,library:PathBuf,store:PathBuf,interface:String,live:PathBuf,audio_binary:PathBuf,
     adapter:String,peer:Option<String>,reconnect_peer:Option<String>,excluded:Vec<String>,pair:bool,pair_seconds:u64,sequence:u8,duration:u64,power:i16,channel:u16,
     managed_handoff:bool,test:bool,test_preauth:bool,fds:[Option<i32>;3],test_ip:Option<Ipv4Addr>,test_port:Option<u16>,
+    /// Additional mock media descriptors for multi-projection (reconnect) tests:
+    /// each begin_media() consumes the next one in FIFO order.
+    extra_media_fds:Vec<i32>,
     /// Pause the HiCar discovery broadcast once a projection is running. Default on;
     /// set HELLOCAR_PAUSE_ADV_ON_PROJECTION=0 to keep the old always-advertise behaviour.
     pause_adv_on_projection:bool,
@@ -253,7 +270,7 @@ impl Config{
         let mut c=Self{model:"00040A00".into(),identity:"/var/lib/hellocar/identity.json".into(),
             library:std::env::var_os("HELLOCAR_AUTH_LIBRARY").map(PathBuf::from).unwrap_or_else(||"/usr/local/lib/hellocar/libhellocar_hichain.so".into()),store:"/var/lib/hellocar/keys".into(),
             interface:String::new(),live:"/run/hellocar/media.sock".into(),audio_binary:std::env::var_os("HELLOCAR_AUDIO_BINARY").map(PathBuf::from).unwrap_or_else(||"/usr/bin/ffmpeg".into()),adapter:"/org/bluez/hci0".into(),
-            peer:None,reconnect_peer:None,excluded:vec![],pair:false,pair_seconds:120,sequence:0,duration:0,power:11,channel:23,managed_handoff:false,test:false,test_preauth:false,fds:[None;3],test_ip:None,test_port:None,
+            peer:None,reconnect_peer:None,excluded:vec![],pair:false,pair_seconds:120,sequence:0,duration:0,power:11,channel:23,managed_handoff:false,test:false,test_preauth:false,fds:[None;3],test_ip:None,test_port:None,extra_media_fds:vec![],
             pause_adv_on_projection:env_flag("HELLOCAR_PAUSE_ADV_ON_PROJECTION",true),
             adv_resume_delay_secs:env_u64("HELLOCAR_ADV_RESUME_DELAY_SECS",10).min(3600)};
         let mut i=0;while i<args.len(){let name=args[i].as_str();i+=1;
@@ -272,7 +289,8 @@ impl Config{
                 "--duration"=>c.duration=value.parse().map_err(|_|"invalid duration")?,"--pair-seconds"=>c.pair_seconds=value.parse().map_err(|_|"invalid pairing duration")?,
                 "--tx-power"=>c.power=value.parse().map_err(|_|"invalid transmit power")?,"--channel"=>c.channel=value.parse().map_err(|_|"invalid RFCOMM channel")?,
                 "--rust-session-binary"|"--rust-media-binary"=>{},
-                "--test-radio-fd"|"--test-session-fd"|"--test-media-fd"=>{let n=if name=="--test-radio-fd"{0}else if name=="--test-session-fd"{1}else{2};c.fds[n]=Some(value.parse().map_err(|_|"invalid test descriptor")?);},
+                "--test-radio-fd"|"--test-session-fd"=>{let n=if name=="--test-radio-fd"{0}else{1};c.fds[n]=Some(value.parse().map_err(|_|"invalid test descriptor")?);},
+                "--test-media-fd"=>{let fd:i32=value.parse().map_err(|_|"invalid test descriptor")?;if c.fds[2].is_none(){c.fds[2]=Some(fd);}else{c.extra_media_fds.push(fd);}},
                 "--test-listen-ip"=>c.test_ip=Some(value.parse().map_err(|_|"invalid test address")?),
                 "--test-base-port"=>c.test_port=Some(value.parse().map_err(|_|"invalid test port")?),
                 _=>return Err("unknown HiCar backend option".into()),
@@ -285,8 +303,8 @@ impl Config{
         if c.test{
             // Only the radio socket is mandatory in test mode: omitted session/media fds make the owner spawn the real workers (loader/spawn regression tests).
             if c.fds[0].is_none()||c.test_ip!=Some(Ipv4Addr::LOCALHOST)||!c.test_port.is_some_and(|p|(1024..=65532).contains(&p)){return Err("mock backend requires a private radio socket and loopback listeners".into());}
-            let mut f:Vec<_>=c.fds.iter().flatten().copied().collect();let count=f.len();f.sort();f.dedup();if f.len()!=count{return Err("mock descriptors must be distinct".into());}
-        }else if c.fds.iter().any(Option::is_some)||c.test_ip.is_some()||c.test_port.is_some()||c.test_preauth{return Err("private mock descriptors require explicit test mode".into());}
+            let mut f:Vec<_>=c.fds.iter().flatten().copied().chain(c.extra_media_fds.iter().copied()).collect();let count=f.len();f.sort();f.dedup();if f.len()!=count{return Err("mock descriptors must be distinct".into());}
+        }else if c.fds.iter().any(Option::is_some)||!c.extra_media_fds.is_empty()||c.test_ip.is_some()||c.test_port.is_some()||c.test_preauth{return Err("private mock descriptors require explicit test mode".into());}
         if !c.test&&(c.interface.is_empty()||c.interface=="end0"||c.interface.len()>15||!c.interface.bytes().all(|b|b.is_ascii_alphanumeric()||b"_.-".contains(&b))){return Err("wireless interface required".into());}
         for path in [&c.identity,&c.library,&c.store,&c.live,&c.audio_binary]{if !path.is_absolute()||path.as_os_str().len()>4096{return Err("absolute bounded backend paths required".into());}}
         Ok(c)
@@ -488,23 +506,35 @@ fn admit_peer(offered:Ipv4Addr,local:Ipv4Addr,bound:&mut bool,peer:&mut Ipv4Addr
         let _=offered;*peer=source;*bound=true;Some(true)
     }else{None}
 }
-struct Owner{config:Config,radio:Radio,worker:Rpc,media:Option<Rpc>,mock_media:Option<i32>,channels:Vec<Channel>,listeners:Vec<TcpListener>,
+struct Owner{config:Config,radio:Radio,worker:Rpc,media:Option<Rpc>,channels:Vec<Channel>,listeners:Vec<TcpListener>,
     offer:Value,address:String,own:String,local:Ipv4Addr,peer_ip:Ipv4Addr,base:u16,auth:Option<u64>,authenticated:bool,key:Vec<u8>,epoch:u64,
-    audio_services:AudioServices,return_projection:u64,video_set:bool,clock_set:bool,last_stats:Instant,last_poll:Instant,closing:bool,stage_bits:u64,offered_peer_ip:Ipv4Addr,peer_bound:bool,mock_media_expected:bool,mic_consumer_stage:String,
-    /// Discovery broadcast is currently paused by us.
+    audio_services:AudioServices,return_projection:u64,video_set:bool,clock_set:bool,last_stats:Instant,last_poll:Instant,closing:bool,stage_bits:u64,offered_peer_ip:Ipv4Addr,peer_bound:bool,mock_media_expected:bool,mock_media:VecDeque<i32>,mic_consumer_stage:String,
+    /// Discovery broadcast is paused / off. Set only by a confirmed worker reply,
+    /// a confirmed late Release or an unexpected Release reported by the worker.
     adv_paused:bool,
     /// Monotonic deadline for resuming the broadcast; None when no timer is armed.
-    /// At most one exists: a repeated disconnect does not reset a running one.
+    /// At most one exists: a repeated disconnect does not reset a running one, and a
+    /// failed reconnect attempt does not discard it (P0-2).
     adv_resume_at:Option<Instant>,
-    /// Epoch the armed timer belongs to, so a stale timer cannot resume during a
-    /// newer session.
-    adv_resume_epoch:u64,
     /// Bounded retries after a failed resume (no fast infinite retry).
-    adv_resume_failures:u32}
+    adv_resume_failures:u32,
+    /// P0-1: live qualification of the *current* projection. Set by the same events
+    /// that log session_established / media_received, cleared when the projection
+    /// really ends (stop_projection / next_epoch); stage_bits is a log marker only.
+    session_live:bool,
+    media_live:bool,
+    /// The current projection's pause decision is settled (already paused, pause
+    /// confirmed, or the bounded pause retries were exhausted).
+    adv_projection_handled:bool,
+    /// P1-1: bounded pause retries with backoff for the current projection.
+    adv_pause_failures:u32,
+    adv_pause_retry_at:Option<Instant>,
+    /// P1-5: teardown started — never schedule, pause, resume or log a countdown.
+    adv_shutdown:bool}
 impl Owner{
     fn start(config:Config)->Result<Self>{
         // Validate every inherited mock endpoint before opening any real worker.
-        if config.test{for (i,fd)in config.fds.iter().enumerate(){if let Some(fd)=fd{validate_fd(*fd,if i==0{libc::SOCK_SEQPACKET}else{libc::SOCK_STREAM})?;}}}
+        if config.test{for (i,fd)in config.fds.iter().enumerate(){if let Some(fd)=fd{validate_fd(*fd,if i==0{libc::SOCK_SEQPACKET}else{libc::SOCK_STREAM})?;}}for fd in &config.extra_media_fds{validate_fd(*fd,libc::SOCK_STREAM)?;}}
         let mut radio=Radio::new(config.fds[0])?;
         let prepared_result=radio.call(json!({"model":config.model,"sequence":config.sequence,"peer":config.peer,"reconnect_peer":config.reconnect_peer,"exclude_peers":config.excluded,
             "pair_seconds":if config.pair{config.pair_seconds}else{0},"channel":config.channel,"tx_power":config.power,"interface":config.interface,
@@ -531,18 +561,19 @@ impl Owner{
         radio.emit_stages();
         activated?;
         event("ready",0);
-        let preauth=config.test&&config.test_preauth;let mock_media_expected=config.test&&config.fds[2].is_some();
-        Ok(Self{mock_media:config.fds[2],config,radio,worker,media:None,channels:vec![],listeners,offer,address,own,local,peer_ip,base,
-            auth:None,authenticated:preauth,key:if preauth{vec![3u8;16]}else{vec![]},epoch:0,audio_services:AudioServices::default(),return_projection:0,video_set:false,clock_set:false,last_stats:Instant::now(),last_poll:Instant::now(),closing:false,stage_bits:0,offered_peer_ip:peer_ip,peer_bound:false,mock_media_expected,mic_consumer_stage:String::new(),adv_paused:false,adv_resume_at:None,adv_resume_epoch:0,adv_resume_failures:0})
+        let preauth=config.test&&config.test_preauth;let mock_media_expected=config.test&&(config.fds[2].is_some()||!config.extra_media_fds.is_empty());
+        let mut mock_media=VecDeque::new();if config.test{if let Some(fd)=config.fds[2]{mock_media.push_back(fd);}mock_media.extend(config.extra_media_fds.iter().copied());}
+        Ok(Self{mock_media,config,radio,worker,media:None,channels:vec![],listeners,offer,address,own,local,peer_ip,base,
+            auth:None,authenticated:preauth,key:if preauth{vec![3u8;16]}else{vec![]},epoch:0,audio_services:AudioServices::default(),return_projection:0,video_set:false,clock_set:false,last_stats:Instant::now(),last_poll:Instant::now(),closing:false,stage_bits:0,offered_peer_ip:peer_ip,peer_bound:false,mock_media_expected,mic_consumer_stage:String::new(),adv_paused:false,adv_resume_at:None,adv_resume_failures:0,session_live:false,media_live:false,adv_projection_handled:false,adv_pause_failures:0,adv_pause_retry_at:None,adv_shutdown:false})
     }
-    fn next_epoch(&mut self)->Result<()>{self.epoch=self.epoch.checked_add(1).ok_or("projection epoch exhausted")?;self.stage_bits=0;Ok(())}
+    fn next_epoch(&mut self)->Result<()>{self.epoch=self.epoch.checked_add(1).ok_or("projection epoch exhausted")?;self.stage_bits=0;self.session_live=false;self.media_live=false;self.adv_projection_handled=false;self.adv_pause_failures=0;self.adv_pause_retry_at=None;Ok(())}
     /// Emit a staged readiness event at most once per projection epoch.
     fn emit_stage_once(&mut self,bit:u64,stage:&str,detail:&str,epoch:u64){if self.stage_bits&bit!=0{return;}self.stage_bits|=bit;emit(json!({"event":"stage","stage":stage,"ok":true,"session_epoch":epoch,"detail":detail}));}
     fn begin_media(&mut self)->Result<Value>{
         if self.media.is_some(){return Err("projection already active".into());}
-        if self.mock_media_expected&&self.mock_media.is_none(){return Err("mock media descriptor already consumed".into());}
-        let real_media=!self.mock_media_expected;let mut media=Rpc::new("media-worker",self.mock_media.take(),65536)?;let mut config=json!({"key":hex(&self.key),"local_ip":self.local,"peer_ip":self.peer_ip,"live_socket":self.config.live,"audio_binary":self.config.audio_binary});
-        let ready=media.call(&config);wipe_field(&mut config,"key");let ready=ready?;emit(json!({"event":"stage","stage":"media_worker_ready","ok":true,"detail":if real_media{"worker"}else{"mock"}}));if !self.config.test{self.radio.call(json!({"op":"projection","active":true}),Duration::from_secs(1))?;}self.media=Some(media);self.video_set=false;self.clock_set=false;self.return_projection=0;self.audio_services=AudioServices::default();Ok(ready)
+        if self.mock_media_expected&&self.mock_media.is_empty(){return Err("mock media descriptor already consumed".into());}
+        let real_media=!self.mock_media_expected;let inherited_mock=if self.mock_media_expected{self.mock_media.pop_front()}else{None};let mut media=Rpc::new("media-worker",inherited_mock,65536)?;let mut config=json!({"key":hex(&self.key),"local_ip":self.local,"peer_ip":self.peer_ip,"live_socket":self.config.live,"audio_binary":self.config.audio_binary});
+        let ready=media.call(&config);wipe_field(&mut config,"key");let ready=ready?;emit(json!({"event":"stage","stage":"media_worker_ready","ok":true,"detail":if real_media{"worker"}else{"mock"}}));if !self.config.test{self.radio.call(json!({"op":"projection","active":true}),Duration::from_secs(1))?;}self.media_live=false;self.media=Some(media);self.video_set=false;self.clock_set=false;self.return_projection=0;self.audio_services=AudioServices::default();Ok(ready)
     }
     fn media_call(&mut self,v:Value)->Result<Value>{self.media.as_mut().ok_or("media worker unavailable")?.call(&v)}
     fn auth_close(&mut self){if let Some(generation)=self.auth.take(){let _=self.worker.call(&json!({"op":"auth-close","generation":generation}));}self.authenticated=false;wipe(&mut self.key);self.key.clear();}
@@ -575,14 +606,25 @@ impl Owner{
                 if let Some(reason)=v["reason"].as_str(){emit(json!({"event":name,"session_epoch":self.epoch,"reason":safe_failure(reason)}));}else{event(name,self.epoch);}
             },
             Some("stage")=>{logln!("{}",v);},
-            // The worker could not pause or resume the broadcast; the projection is
-            // unaffected, so this is reported rather than acted on.
             Some("advertising_started")=>{emit(json!({"event":"advertising_started","session_epoch":self.epoch,"method":v["method"]}));}
-            Some("advertising_released_unexpectedly")=>{
-                // BlueZ dropped the advertisement on its own. The session keeps running;
-                // treat it as paused so a later projection end still arms the resume.
-                emit(json!({"event":"advertising_released_unexpectedly","session_epoch":self.epoch}));
-                if !self.adv_paused{self.adv_paused=true;}
+            // P1-2/P1-3: worker-side broadcast transitions reported outside a reply.
+            Some("advertising_pause_confirmed")=>{self.advertising_paused_confirmed(v["method"].clone(),true);}
+            Some("advertising_released_unexpectedly")=>{self.advertising_released(v["method"].clone());}
+            // P1-4: late replies to advertising requests whose 2 s owner wait expired
+            // while the worker finished afterwards. They still carry the request id.
+            // Late failures are ignored: the timeout already counted as the failure.
+            Some("advertising_paused") if v.get("id").is_some()=>{self.advertising_paused_confirmed(v["method"].clone(),true);}
+            Some("advertising_resumed") if v.get("id").is_some()=>{
+                if self.adv_shutdown{return Ok(());}
+                if self.adv_paused{
+                    self.adv_paused=false;self.adv_resume_failures=0;self.adv_resume_at=None;
+                    emit(json!({"event":"advertising_resumed","session_epoch":self.epoch,"method":v["method"],"late":true}));
+                    // A qualified projection that believed the broadcast was still
+                    // paused must ask for the pause again now that it is back on.
+                    if projection_active(self.authenticated,self.session_live,self.media_live)&&self.adv_projection_handled{
+                        self.adv_projection_handled=false;self.adv_pause_failures=0;self.adv_pause_retry_at=None;
+                    }
+                }
             }
             Some("stopped")=>return Err("radio registration ended".into()),
             // ACL disconnect also occurs during normal Wi-Fi handoff.
@@ -656,7 +698,7 @@ impl Owner{
         // partial data without error, so raw byte arrival must not refresh the clock.
         if result["events"].as_array().is_some_and(|v|!v.is_empty()){c.last_valid=Instant::now();}
         pending(c,&result)?;let state=&result["state"];c.negotiated=state["negotiated"]==true;
-        if c.negotiated{self.emit_stage_once(1,"session_established","dmsdp_negotiated",c.epoch);}
+        if c.negotiated{self.session_live=true;self.emit_stage_once(1,"session_established","dmsdp_negotiated",c.epoch);}
         if let Some(events)=result["events"].as_array(){for e in events{
             if e["microphone_ready"]==true||e["microphone_stopped"]==true||e["audio_ready"]==true||e["audio_stopped"]==true{
                 emit(json!({"event":"hicar_audio_service","service":e["service"].as_str().filter(|n|matches!(*n,"speaker1"|"mic1"|"modemMic"|"modemSpeaker")).unwrap_or("speaker1"),"ready":e["microphone_ready"]==true||e["audio_ready"]==true,"stopped":e["microphone_stopped"]==true||e["audio_stopped"]==true}));
@@ -737,85 +779,135 @@ impl Owner{
     fn advertising_call(&mut self,op:&str,reason:&str)->Result<Value>{
         self.radio.call(json!({"op":op,"reason":reason}),Duration::from_secs(2))
     }
-    /// Pause the broadcast once a projection is really running.
-    ///
-    /// Requires authentication, a negotiated DMSDP session AND the first valid video
-    /// frame of this epoch. rfcomm_connected, target_selected and projection_active are
-    /// deliberately not enough: they still occur during connection negotiation.
-    /// display_ready is not required either — v11/v13 produced a picture on the car
-    /// without that event appearing reliably.
-    fn maybe_pause_advertising(&mut self){
-        if !self.config.pause_adv_on_projection||self.adv_paused{return;}
-        if !projection_ready_to_pause(self.authenticated,self.stage_bits){return;}
-        // A projection is running, so any pending resume timer is void.
-        if self.adv_resume_at.take().is_some(){
-            emit(json!({"event":"advertising_resume_cancelled","session_epoch":self.epoch}));
+    /// The worker confirmed a pause outside a normal reply: a late BlueZ Release
+    /// after the D-Bus call timed out, or a late reply whose owner wait expired
+    /// (P1-2/P1-4). Idempotent: a second confirmation changes nothing.
+    fn advertising_paused_confirmed(&mut self,method:Value,late:bool){
+        if self.adv_shutdown||self.adv_paused{return;}
+        self.adv_paused=true;self.adv_pause_failures=0;self.adv_pause_retry_at=None;
+        self.adv_resume_failures=0;
+        emit(json!({"event":"advertising_paused","session_epoch":self.epoch,"method":method,"late":late}));
+        if projection_active(self.authenticated,self.session_live,self.media_live){
+            self.adv_projection_handled=true;
+        }else{
+            // The pause settled while no qualified projection owns the broadcast
+            // (e.g. the projection ended before the confirmation arrived): the idle
+            // resume must still be scheduled or the broadcast would stay off.
+            self.schedule_advertising_resume();
         }
+    }
+    /// BlueZ released the advertisement on its own (P1-3). The worker has already
+    /// marked the broadcast off; unify the owner state and decide what follows.
+    fn advertising_released(&mut self,method:Value){
+        emit(json!({"event":"advertising_released_unexpectedly","session_epoch":self.epoch,"method":method}));
+        if self.adv_shutdown{return;}
+        self.adv_paused=true;
+        self.adv_pause_failures=0;self.adv_pause_retry_at=None;
+        if projection_active(self.authenticated,self.session_live,self.media_live){
+            // The broadcast is already off for this running projection: its pause
+            // is settled; the countdown starts when the projection really ends.
+            self.adv_projection_handled=true;
+        }else{
+            // Idle: schedule the recovery so the discovery broadcast comes back.
+            self.schedule_advertising_resume();
+        }
+    }
+    /// Pause the broadcast once the *current* projection is really running (P0-1).
+    ///
+    /// Qualification is the live state (authenticated + negotiated DMSDP session +
+    /// first valid video frame of this epoch), cleared when the projection really
+    /// ends; the stage_bits log markers are not used. Pause attempts are bounded per
+    /// projection with backoff (P1-1); a failure never disturbs the session.
+    fn maybe_pause_advertising(&mut self){
+        if !self.config.pause_adv_on_projection||self.adv_shutdown{return;}
+        if !projection_active(self.authenticated,self.session_live,self.media_live){return;}
+        if self.adv_projection_handled{return;}
+        // A new qualified projection owns the broadcast from now on: only here is the
+        // countdown armed by an earlier projection cancelled (P0-2). A failed
+        // reconnect attempt never gets this far, so it cannot swallow the deadline.
+        if self.adv_resume_at.take().is_some(){
+            emit(json!({"event":"advertising_resume_cancelled","session_epoch":self.epoch,"reason":"new_projection"}));
+        }
+        self.adv_resume_failures=0;
+        if self.adv_paused{
+            // Already paused (the previous projection ended during its countdown, or
+            // an unexpected Release turned the broadcast off): nothing to send.
+            self.adv_projection_handled=true;self.adv_pause_failures=0;self.adv_pause_retry_at=None;
+            return;
+        }
+        if let Some(at)=self.adv_pause_retry_at{if Instant::now()<at{return;}}
+        self.adv_pause_retry_at=None;
         emit(json!({"event":"advertising_pause_requested","session_epoch":self.epoch}));
         match self.advertising_call("advertising-pause","projection"){
             Ok(v) if v["event"]=="advertising_paused"=>{
-                self.adv_paused=true;self.adv_resume_failures=0;
+                self.adv_paused=true;self.adv_projection_handled=true;
+                self.adv_pause_failures=0;self.adv_pause_retry_at=None;self.adv_resume_failures=0;
                 emit(json!({"event":"advertising_paused","session_epoch":self.epoch,"method":v["method"]}));
             }
-            Ok(v)=>{
-                // A failed pause must never disturb the projection: just report it.
-                emit(json!({"event":"advertising_pause_failed","session_epoch":self.epoch,"reason":safe_failure(v["reason"].as_str().unwrap_or(""))}));
-            }
-            Err(e)=>{
-                emit(json!({"event":"advertising_pause_failed","session_epoch":self.epoch,"reason":safe_failure(&e)}));
-            }
+            Ok(v)=>self.pause_attempt_failed(safe_failure(v["reason"].as_str().unwrap_or(""))),
+            Err(e)=>self.pause_attempt_failed(safe_failure(&e)),
         }
     }
-    /// Arm the single resume timer after a projection really ended.
+    /// One failed pause attempt: bounded retry with backoff, then give up for this
+    /// projection only (the session and the broadcast are left as they are).
+    fn pause_attempt_failed(&mut self,reason:&'static str){
+        self.adv_pause_failures=self.adv_pause_failures.saturating_add(1);
+        emit(json!({"event":"advertising_pause_failed","session_epoch":self.epoch,"failures":self.adv_pause_failures,"reason":reason}));
+        if self.adv_pause_failures<ADV_PAUSE_MAX_ATTEMPTS{
+            let backoff=adv_pause_backoff_secs(self.adv_pause_failures);
+            self.adv_pause_retry_at=Some(Instant::now()+Duration::from_secs(backoff));
+        }else{
+            self.adv_projection_handled=true;self.adv_pause_retry_at=None;
+            emit(json!({"event":"advertising_pause_abandoned","session_epoch":self.epoch,"failures":self.adv_pause_failures}));
+        }
+    }
+    /// Arm the single resume timer after a projection really ended (or the idle
+    /// broadcast was released unexpectedly).
     ///
     /// A timer that is already running is left alone: repeated disconnect events must
-    /// not push the deadline out indefinitely.
+    /// not push the deadline out; a fresh timer starts a fresh retry budget.
     fn schedule_advertising_resume(&mut self){
-        if !self.config.pause_adv_on_projection||!self.adv_paused{return;}
+        // Not gated on pause_adv_on_projection: with the switch off nothing is ever
+        // paused, but a broadcast BlueZ released unexpectedly still has to come back.
+        if self.adv_shutdown||!self.adv_paused{return;}
         if self.adv_resume_at.is_some(){return;}
+        self.adv_resume_failures=0;
         self.adv_resume_at=Some(Instant::now()+Duration::from_secs(self.config.adv_resume_delay_secs));
-        self.adv_resume_epoch=self.epoch;
         emit(json!({"event":"advertising_resume_scheduled","session_epoch":self.epoch,"delay":self.config.adv_resume_delay_secs}));
     }
     /// Fire the resume timer when it expires. Non-blocking: called from the main loop,
     /// which keeps polling; nothing sleeps for the delay.
     fn poll_advertising_resume(&mut self){
+        if self.adv_shutdown{return;}
         let Some(at)=self.adv_resume_at else {return};
         if Instant::now()<at{return;}
+        // A qualified live projection owns the pause and has cancelled the timer in
+        // maybe_pause_advertising(); never resume under it.
+        if projection_active(self.authenticated,self.session_live,self.media_live){return;}
         self.adv_resume_at=None;
-        // A newer session already owns the projection: this timer belongs to an old one.
-        if self.adv_resume_epoch!=self.epoch{return;}
-        match self.advertising_call("advertising-resume","session_gone"){
+        let outcome=self.advertising_call("advertising-resume","session_gone");
+        match outcome{
             Ok(v) if v["event"]=="advertising_resumed"=>{
                 self.adv_paused=false;self.adv_resume_failures=0;
                 emit(json!({"event":"advertising_resumed","session_epoch":self.epoch,"method":v["method"]}));
             }
-            Ok(v)=>{
-                // Bounded retry with backoff; never a fast infinite loop.
-                self.adv_resume_failures=self.adv_resume_failures.saturating_add(1);
-                let reason=safe_failure(v["reason"].as_str().unwrap_or(""));
-                emit(json!({"event":"advertising_resume_failed","session_epoch":self.epoch,"failures":self.adv_resume_failures,"reason":reason}));
-                if self.adv_resume_failures<3{
-                    let backoff=adv_resume_backoff_secs(self.config.adv_resume_delay_secs,self.adv_resume_failures);
-                    self.adv_resume_at=Some(Instant::now()+Duration::from_secs(backoff));
-                    self.adv_resume_epoch=self.epoch;
-                }else{
-                    // Give up rather than retry forever; the projection is unaffected and
-                    // the next stop/start cycle arms a fresh timer.
-                    emit(json!({"event":"advertising_resume_abandoned","session_epoch":self.epoch}));
-                }
-            }
-            Err(e)=>{
-                self.adv_resume_failures=self.adv_resume_failures.saturating_add(1);
-                emit(json!({"event":"advertising_resume_failed","session_epoch":self.epoch,"failures":self.adv_resume_failures,"reason":safe_failure(&e)}));
-                if self.adv_resume_failures<3{
-                    let backoff=(1u64<<self.adv_resume_failures.min(4))*self.config.adv_resume_delay_secs;
-                    self.adv_resume_at=Some(Instant::now()+Duration::from_secs(backoff.min(600)));
-                    self.adv_resume_epoch=self.epoch;
-                }else{
-                    emit(json!({"event":"advertising_resume_abandoned","session_epoch":self.epoch}));
-                }
-            }
+            other=>self.resume_attempt_failed(match &other{
+                Ok(v)=>safe_failure(v["reason"].as_str().unwrap_or("")),
+                Err(e)=>safe_failure(e),
+            }),
+        }
+    }
+    /// One failed resume attempt: bounded retry with backoff, then abandon.
+    fn resume_attempt_failed(&mut self,reason:&'static str){
+        self.adv_resume_failures=self.adv_resume_failures.saturating_add(1);
+        emit(json!({"event":"advertising_resume_failed","session_epoch":self.epoch,"failures":self.adv_resume_failures,"reason":reason}));
+        if self.adv_resume_failures<3{
+            let backoff=adv_resume_backoff_secs(self.config.adv_resume_delay_secs,self.adv_resume_failures);
+            self.adv_resume_at=Some(Instant::now()+Duration::from_secs(backoff));
+        }else{
+            // Give up rather than retry forever; the projection is unaffected and
+            // the next stop/start cycle (or fresh schedule) arms a fresh timer.
+            emit(json!({"event":"advertising_resume_abandoned","session_epoch":self.epoch}));
         }
     }
     fn stats(&mut self)->Result<()>{if self.media.is_none()||self.last_poll.elapsed()<Duration::from_millis(250){return Ok(());}self.last_poll=Instant::now();
@@ -833,7 +925,7 @@ impl Owner{
         if mic_stage=="failed"&&self.mic_consumer_stage!="failed"{emit(json!({"event":"mic_failed","session_epoch":self.epoch,"reason":state["microphone_consumer_reason"].as_str().unwrap_or(""),"attempts":state["microphone_consumer_attempts"].as_u64().unwrap_or(0)}));}
         else if mic_stage=="streaming"&&self.mic_consumer_stage!="streaming"{emit(json!({"event":"mic_streaming","session_epoch":self.epoch}));}
         if !mic_stage.is_empty(){self.mic_consumer_stage=mic_stage.to_string();}
-        if video_this_epoch{self.emit_stage_once(2,"media_received","video_frames",self.epoch);}
+        if video_this_epoch{self.media_live=true;self.emit_stage_once(2,"media_received","video_frames",self.epoch);}
         match state["consumer_display"].as_str(){Some("playing") if video_this_epoch=>self.emit_stage_once(4,"display_ready","pipeline_playing_after_video",self.epoch),Some("error")=>{if self.stage_bits&8==0{self.stage_bits|=8;emit(json!({"event":"stage","stage":"display_ready","ok":false,"reason":"pipeline_error","session_epoch":self.epoch}));}},None|Some("none")|Some("stopped")|Some("exit")|Some("prerolled")|Some("playing")=>{},_=>{}}
         if let Some(request)=state["return_projection"].as_u64(){if request!=self.return_projection{
             self.return_projection=request;
@@ -848,14 +940,19 @@ impl Owner{
         // Flush RTSP TEARDOWN while its authenticated worker still exists.
         for c in &mut self.channels{if c.kind==Kind::Sight&&!c.closing{if let Ok(v)=self.worker.call(&json!({"op":"hisight-teardown","session":c.token})){if let Some(w)=v["teardown"].as_str(){if let Ok(w)=unhex(w){let _=c.enqueue(w);}}let _=pending(c,&v);}let until=Instant::now()+Duration::from_millis(150);while !c.output.is_empty()&&Instant::now()<until{let _=c.flush();std::thread::sleep(Duration::from_millis(2));}let _=self.worker.call(&json!({"op":"hisight-close","session":c.token}));c.closing=true;}}
         for c in &mut self.channels{if c.kind==Kind::Control&&!c.closing{if let Ok(v)=self.worker.call(&json!({"op":"dmsdp-stop-audio","session":c.token})){let _=pending(c,&v);let _=c.flush();}let _=self.worker.call(&json!({"op":"dmsdp-close","session":c.token}));c.closing=true;}}
+        // P0-1: a real end is media being torn down. Temporary states (source pause,
+        // return to car UI, video fence, decoder restart, brief stall) never reach
+        // this function. The live qualification is invalidated here so a later
+        // resume can never mistake the finished projection for a running one.
+        let projection_ended=self.media.is_some();
         if let Some(mut media)=self.media.take(){media.close();if !self.config.test{let _=self.radio.call(json!({"op":"projection","active":false}),Duration::from_secs(1));}emit(json!({"event":"bridge_stats","session_epoch":self.epoch,"active":false,"connected":false,"video_frames":0,"epoch_video_frames":0}));event("hisight_closed",self.epoch);}
         self.video_set=false;self.clock_set=false;self.audio_services=AudioServices::default();self.closing=false;self.mic_consumer_stage.clear();
         self.peer_ip=self.offered_peer_ip;self.peer_bound=false;
-        // A real projection ended (media was running and has just been torn down), so
-        // start the resume countdown. A temporary state change never reaches here:
-        // source pause, a return to the car UI, a video fence, a decoder restart or a
-        // brief network stall keep the projection alive and do not call this.
-        self.schedule_advertising_resume();
+        self.session_live=false;self.media_live=false;
+        self.adv_projection_handled=false;self.adv_pause_failures=0;self.adv_pause_retry_at=None;
+        // Only a real projection end starts the resume countdown (never teardown,
+        // never a broadcast that was not paused).
+        if projection_ended{self.schedule_advertising_resume();}
     }
     fn run(&mut self)->Result<()>{let started=Instant::now();loop{
         if STOP.load(Ordering::Relaxed)||self.config.duration!=0&&started.elapsed()>=Duration::from_secs(self.config.duration){return Ok(());}
@@ -868,8 +965,12 @@ impl Owner{
         for l in &self.listeners{fds.push(libc::pollfd{fd:l.as_raw_fd(),events:libc::POLLIN,revents:0});}for c in &self.channels{fds.push(libc::pollfd{fd:c.fd.as_raw_fd(),events:libc::POLLIN|if c.output.is_empty(){0}else{libc::POLLOUT},revents:0});}unsafe{libc::poll(fds.as_mut_ptr(),fds.len() as libc::nfds_t,10);}
     }}
     fn shutdown(&mut self){
-        // Exiting or restoring the factory stack must never turn the broadcast back on.
-        if self.adv_resume_at.take().is_some(){emit(json!({"event":"advertising_resume_cancelled","session_epoch":self.epoch,"reason":"shutdown"}));}
+        // P1-5: exiting or restoring the factory stack must never turn the broadcast
+        // back on, re-arm a countdown or log one during teardown.
+        self.adv_shutdown=true;
+        let armed=self.adv_resume_at.take().is_some();
+        self.adv_pause_retry_at=None;
+        if armed{emit(json!({"event":"advertising_resume_cancelled","session_epoch":self.epoch,"reason":"shutdown"}));}
         self.stop_projection();self.channels.clear();self.auth_close();self.worker.close();self.radio.close_for_handoff(self.config.managed_handoff&&HANDOFF.load(Ordering::Relaxed));event("stopped",self.epoch);}
 }
 impl Drop for Owner{fn drop(&mut self){self.shutdown();}}
@@ -954,16 +1055,25 @@ impl Drop for Owner{fn drop(&mut self){self.shutdown();}}
     }
     #[test]fn advertising_pauses_only_after_a_real_projection(){
         // rfcomm_connected / target_selected / projection_active are not enough: they
-        // still occur while the connection is being negotiated. Authentication plus
-        // session_established (bit 1) plus media_received (bit 2) is the bar.
-        assert!(!projection_ready_to_pause(false,0),"unauthenticated");
-        assert!(!projection_ready_to_pause(true,0),"authenticated but nothing established");
-        assert!(!projection_ready_to_pause(true,1),"session_established without a video frame");
-        assert!(!projection_ready_to_pause(true,2),"a video frame without a negotiated session");
-        assert!(!projection_ready_to_pause(false,3),"unauthenticated even with both stages");
-        assert!(projection_ready_to_pause(true,3),"authenticated + session + first frame");
-        // Later stage bits (display_ready, pipeline_error) must not change the answer.
-        assert!(projection_ready_to_pause(true,3|4|8));
+        // still occur while the connection is being negotiated. Authentication plus a
+        // live negotiated session plus a live video frame is the bar; the end of the
+        // projection clears the live flags (P0-1), so a finished projection never
+        // qualifies again after its resume.
+        assert!(!projection_active(false,false,false),"unauthenticated");
+        assert!(!projection_active(true,false,false),"authenticated but nothing established");
+        assert!(!projection_active(true,true,false),"session_established without a video frame");
+        assert!(!projection_active(true,false,true),"a video frame without a negotiated session");
+        assert!(!projection_active(false,true,true),"unauthenticated even with both live");
+        assert!(projection_active(true,true,true),"authenticated + session + first frame");
+        // stage_bits (display_ready, pipeline_error, historical bits) are not inputs.
+    }
+    #[test]fn pause_retry_backoff_is_bounded(){
+        assert_eq!(adv_pause_backoff_secs(1),1);
+        assert_eq!(adv_pause_backoff_secs(2),2);
+        assert_eq!(adv_pause_backoff_secs(3),4);
+        assert_eq!(adv_pause_backoff_secs(99),16,"capped at 16 s");
+        // Three attempts per projection: first try plus two backed-off retries.
+        assert_eq!(ADV_PAUSE_MAX_ATTEMPTS,3);
     }
     #[test]fn advertising_resume_backoff_is_bounded(){
         assert_eq!(adv_resume_backoff_secs(10,1),20);

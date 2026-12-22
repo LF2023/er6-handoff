@@ -45,7 +45,14 @@ const EVT_CMD_STATUS: u8 = 0x0f;
 const OGF_LE: u16 = 0x08;
 const ADV_INTERVAL: u16 = 0x00a0; // 100 ms
 const MAX_ADV_DATA: usize = 31;
-const CMD_TIMEOUT: Duration = Duration::from_secs(2);
+/// Per-command budget for the advertising commands the radio worker issues during
+/// pause/resume (and the initial fallback activation). The owner waits at most 2 s
+/// for an advertising IPC reply; a start sequence is three commands, so
+/// 3 x 500 ms plus overhead stays inside that wait and a healthy controller never
+/// produces an owner-side IPC timeout (P1-4 timeout boundary).
+pub const ADV_COMMAND_TIMEOUT: Duration = Duration::from_millis(500);
+/// Overall budget for one start sequence (parameters + data + enable).
+pub const ADV_START_BUDGET: Duration = Duration::from_millis(1500);
 
 /// OCF values for the three legacy LE advertising commands.
 pub const OCF_SET_ADV_PARAMS: u16 = 0x0006;
@@ -79,6 +86,34 @@ pub enum EventResult {
     StatusError(u8),
     /// Command Complete for this opcode, carrying the return status.
     Complete(u8),
+}
+
+/// Typed failure of an HCI command sequence. Pause/resume must tell a definite
+/// controller rejection from a timeout whose outcome is unknown (P1-4).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HciFailure {
+    /// Command Complete / Command Status answered with a non-zero status.
+    Status { opcode: u16, status: u8 },
+    /// No matching completion arrived before the command or budget deadline.
+    Timeout { opcode: u16 },
+    /// Local socket failure: the command was not accepted for certain.
+    Local(String),
+}
+impl HciFailure {
+    /// Command Disallowed (0x0C) on `LE Set Advertising Enable(0)` means the
+    /// controller was not advertising (the disable is already satisfied).
+    pub fn is_disallowed(&self) -> bool {
+        matches!(self, Self::Status { status: 0x0c, .. })
+    }
+}
+impl std::fmt::Display for HciFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Status { opcode, status } => write!(f, "HCI command 0x{opcode:04x} failed: status 0x{status:02x}"),
+            Self::Timeout { opcode } => write!(f, "HCI command 0x{opcode:04x} timeout"),
+            Self::Local(message) => f.write_str(message),
+        }
+    }
 }
 
 /// HCI command packet for an `HCI_CHANNEL_RAW` socket:
@@ -183,12 +218,16 @@ fn open_hci(dev: u16) -> Result<i32> {
 /// A Command Status with status 0 is treated as "accepted" and the wait
 /// continues for the Command Complete that carries the real status.
 pub fn wait_command(fd: i32, opcode: u16, timeout: Duration) -> Result<()> {
+    wait_command_within(fd, opcode, timeout).map_err(|e| e.to_string())
+}
+
+fn wait_command_within(fd: i32, opcode: u16, timeout: Duration) -> std::result::Result<(), HciFailure> {
     let deadline = Instant::now() + timeout;
     let mut buf = [0u8; 260];
     loop {
         let left = deadline.saturating_duration_since(Instant::now());
         if left.is_zero() {
-            return Err(format!("HCI command 0x{opcode:04x} timeout"));
+            return Err(HciFailure::Timeout { opcode });
         }
         let mut pfd = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
         let r = unsafe { libc::poll(&mut pfd, 1, left.as_millis().min(i32::MAX as u128) as i32) };
@@ -197,7 +236,7 @@ pub fn wait_command(fd: i32, opcode: u16, timeout: Duration) -> Result<()> {
             if e.kind() == io::ErrorKind::Interrupted {
                 continue;
             }
-            return Err(format!("HCI command 0x{opcode:04x} poll failed: {e}"));
+            return Err(HciFailure::Local(format!("HCI command 0x{opcode:04x} poll failed: {e}")));
         }
         if r == 0 {
             continue;
@@ -208,25 +247,25 @@ pub fn wait_command(fd: i32, opcode: u16, timeout: Duration) -> Result<()> {
             if e.kind() == io::ErrorKind::Interrupted {
                 continue;
             }
-            return Err(format!("HCI command 0x{opcode:04x} read failed: {e}"));
+            return Err(HciFailure::Local(format!("HCI command 0x{opcode:04x} read failed: {e}")));
         }
         match parse_event(&buf[..n as usize], opcode) {
             EventResult::Ignore => {}
             EventResult::StatusOk => {} // accepted; wait for Command Complete
-            EventResult::StatusError(s) => {
-                return Err(format!("HCI command 0x{opcode:04x} failed: status 0x{s:02x}"));
-            }
+            EventResult::StatusError(status) => return Err(HciFailure::Status { opcode, status }),
             EventResult::Complete(0) => return Ok(()),
-            EventResult::Complete(s) => {
-                return Err(format!("HCI command 0x{opcode:04x} failed: status 0x{s:02x}"));
-            }
+            EventResult::Complete(status) => return Err(HciFailure::Status { opcode, status }),
         }
     }
 }
 
-fn send_cmd(fd: i32, ocf: u16, params: &[u8]) -> Result<()> {
+/// Send one command and wait for its completion, never past `deadline`.
+fn send_cmd_until(fd: i32, ocf: u16, params: &[u8], deadline: Instant) -> std::result::Result<(), HciFailure> {
     let opcode = (OGF_LE << 10) | (ocf & 0x03ff);
-    let pkt = command_packet(opcode, params)?;
+    if Instant::now() >= deadline {
+        return Err(HciFailure::Timeout { opcode });
+    }
+    let pkt = command_packet(opcode, params).map_err(HciFailure::Local)?;
     let mut sent = 0usize;
     while sent < pkt.len() {
         let n = unsafe {
@@ -237,14 +276,42 @@ fn send_cmd(fd: i32, ocf: u16, params: &[u8]) -> Result<()> {
             if e.kind() == io::ErrorKind::Interrupted {
                 continue;
             }
-            return Err(format!("HCI command 0x{opcode:04x} send failed: {e}"));
+            return Err(HciFailure::Local(format!("HCI command 0x{opcode:04x} send failed: {e}")));
         }
         if n == 0 {
-            return Err(format!("HCI command 0x{opcode:04x} send failed: zero write"));
+            return Err(HciFailure::Local(format!("HCI command 0x{opcode:04x} send failed: zero write")));
         }
         sent += n as usize;
     }
-    wait_command(fd, opcode, CMD_TIMEOUT)
+    let left = deadline.saturating_duration_since(Instant::now());
+    if left.is_zero() {
+        return Err(HciFailure::Timeout { opcode });
+    }
+    wait_command_within(fd, opcode, left)
+}
+
+/// Run the three-command enable sequence over an already-open channel. Split out
+/// so tests can drive the exact bytes over a socketpair (no adapter needed).
+fn start_sequence(fd: i32, adv_data: &[u8], command_timeout: Duration, budget: Duration) -> std::result::Result<(), HciFailure> {
+    if adv_data.len() > MAX_ADV_DATA {
+        return Err(HciFailure::Local("advertising data exceeds 31 bytes".into()));
+    }
+    let total = Instant::now() + budget;
+    for (ocf, params) in [
+        (OCF_SET_ADV_PARAMS, adv_params().to_vec()),
+        (OCF_SET_ADV_DATA, adv_data_params(adv_data)),
+        (OCF_SET_ADV_ENABLE, vec![0x01u8]),
+    ] {
+        let per_command = Instant::now() + command_timeout;
+        let deadline = if per_command < total { per_command } else { total };
+        send_cmd_until(fd, ocf, &params, deadline)?;
+    }
+    Ok(())
+}
+
+/// Run the disable command over an already-open channel.
+fn stop_sequence(fd: i32, command_timeout: Duration) -> std::result::Result<(), HciFailure> {
+    send_cmd_until(fd, OCF_SET_ADV_ENABLE, &[0x00], Instant::now() + command_timeout)
 }
 
 /// Legacy advertising data matching BlueZ's `bt_ad_generate()` for HelloCar:
@@ -301,28 +368,35 @@ pub fn adv_data_params(adv_data: &[u8]) -> Vec<u8> {
 }
 
 /// Enable legacy connectable advertising (ADV_IND, public address) on `dev`
-/// with the given ADV data (<= 31 bytes).
-pub fn start_advertising(dev: u16, adv_data: &[u8]) -> Result<()> {
+/// with the given ADV data (<= 31 bytes), each command bounded by
+/// `command_timeout` and the sequence by `budget`. A typed failure tells a
+/// definite controller rejection from a timeout whose outcome is unknown.
+pub fn start_advertising_within(dev: u16, adv_data: &[u8], command_timeout: Duration, budget: Duration) -> std::result::Result<(), HciFailure> {
     if adv_data.len() > MAX_ADV_DATA {
-        return Err("advertising data exceeds 31 bytes".into());
+        return Err(HciFailure::Local("advertising data exceeds 31 bytes".into()));
     }
-    let fd = open_hci(dev)?;
-    let res = (|| -> Result<()> {
-        send_cmd(fd, OCF_SET_ADV_PARAMS, &adv_params())?;
-        send_cmd(fd, OCF_SET_ADV_DATA, &adv_data_params(adv_data))?;
-        send_cmd(fd, OCF_SET_ADV_ENABLE, &[0x01])?;
-        Ok(())
-    })();
+    let fd = open_hci(dev).map_err(HciFailure::Local)?;
+    let res = start_sequence(fd, adv_data, command_timeout, budget);
     unsafe { libc::close(fd) };
     res
 }
 
-/// Disable advertising on `dev`.
-pub fn stop_advertising(dev: u16) -> Result<()> {
-    let fd = open_hci(dev)?;
-    let res = send_cmd(fd, OCF_SET_ADV_ENABLE, &[0x00]);
+/// Disable advertising on `dev` with a bounded wait (one command).
+pub fn stop_advertising_within(dev: u16, command_timeout: Duration) -> std::result::Result<(), HciFailure> {
+    let fd = open_hci(dev).map_err(HciFailure::Local)?;
+    let res = stop_sequence(fd, command_timeout);
     unsafe { libc::close(fd) };
     res
+}
+
+/// Legacy entry point (initial fallback activation): same bounded budgets.
+pub fn start_advertising(dev: u16, adv_data: &[u8]) -> Result<()> {
+    start_advertising_within(dev, adv_data, ADV_COMMAND_TIMEOUT, ADV_START_BUDGET).map_err(|e| e.to_string())
+}
+
+/// Legacy entry point (cleanup): same bounded budget.
+pub fn stop_advertising(dev: u16) -> Result<()> {
+    stop_advertising_within(dev, ADV_COMMAND_TIMEOUT).map_err(|e| e.to_string())
 }
 
 #[cfg(test)]
@@ -500,5 +574,129 @@ mod tests {
         let f = HciFilter { type_mask: 1 << 4, event_mask: [(1 << 0x0e) | (1 << 0x0f), 0], opcode: 0 };
         assert_eq!(f.type_mask, 0x10);
         assert_eq!(f.event_mask[0], 0xc000);
+    }
+
+    fn opcode_of(pkt: &[u8]) -> u16 { u16::from_le_bytes([pkt[1], pkt[2]]) }
+
+    #[test]
+    fn start_sequence_sends_params_data_enable_in_order_and_reports_rejection() {
+        let (rx, tx) = pair();
+        let adv = build_adv_data("HelloCar", &[1, 1, 1, 3, 0, 4, 10, 4, 0, 16, 7]);
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen_peer = seen.clone();
+        let peer = std::thread::spawn(move || {
+            for _ in 0..3 {
+                let mut buf = [0u8; 300];
+                let n = unsafe { libc::recv(tx, buf.as_mut_ptr() as *mut libc::c_void, buf.len(), 0) };
+                assert!(n > 4);
+                let pkt = buf[..n as usize].to_vec();
+                seen_peer.lock().unwrap().push(pkt.clone());
+                let v = cmd_complete(opcode_of(&pkt), 0);
+                unsafe { libc::send(tx, v.as_ptr() as *const _, v.len(), 0); }
+            }
+            unsafe { libc::close(tx) };
+        });
+        let timeout = Duration::from_millis(300);
+        start_sequence(rx, &adv, timeout, Duration::from_millis(900)).unwrap();
+        peer.join().unwrap();
+        unsafe { libc::close(rx) };
+        let pkts = seen.lock().unwrap();
+        assert_eq!(pkts.len(), 3);
+        assert_eq!(opcode_of(&pkts[0]), (OGF_LE << 10) | OCF_SET_ADV_PARAMS);
+        assert_eq!(opcode_of(&pkts[1]), (OGF_LE << 10) | OCF_SET_ADV_DATA);
+        assert_eq!(opcode_of(&pkts[2]), (OGF_LE << 10) | OCF_SET_ADV_ENABLE);
+        // HCI_COMMAND_PKT | opcode LE | plen | enable=1
+        assert_eq!(pkts[2], vec![0x01, 0x0a, 0x20, 0x01, 0x01]);
+
+        // Enable rejected with Command Disallowed: a definite typed failure.
+        let (rx, tx) = pair();
+        let peer = std::thread::spawn(move || {
+            for i in 0..3 {
+                let mut buf = [0u8; 300];
+                let n = unsafe { libc::recv(tx, buf.as_mut_ptr() as *mut libc::c_void, buf.len(), 0) };
+                let op = opcode_of(&buf[..n as usize]);
+                let v = cmd_complete(op, if i == 2 { 0x0c } else { 0 });
+                unsafe { libc::send(tx, v.as_ptr() as *const _, v.len(), 0); }
+            }
+            unsafe { libc::close(tx) };
+        });
+        let error = start_sequence(rx, &adv, timeout, Duration::from_millis(900)).unwrap_err();
+        peer.join().unwrap();
+        unsafe { libc::close(rx) };
+        assert_eq!(error, HciFailure::Status { opcode: (OGF_LE << 10) | OCF_SET_ADV_ENABLE, status: 0x0c });
+        assert!(error.is_disallowed());
+    }
+
+    #[test]
+    fn start_sequence_timeout_and_budget_are_bounded_inside_the_owner_wait() {
+        // Parameters and data succeed, enable never answers: the sequence fails
+        // after the per-command timeout, not after the old 2 s per command.
+        let (rx, tx) = pair();
+        let adv = build_adv_data("HelloCar", &[0; 11]);
+        let peer = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let mut buf = [0u8; 300];
+                let n = unsafe { libc::recv(tx, buf.as_mut_ptr() as *mut libc::c_void, buf.len(), 0) };
+                let v = cmd_complete(opcode_of(&buf[..n as usize]), 0);
+                unsafe { libc::send(tx, v.as_ptr() as *const _, v.len(), 0); }
+            }
+            std::thread::sleep(Duration::from_millis(500));
+            unsafe { libc::close(tx) };
+        });
+        let start = Instant::now();
+        let error = start_sequence(rx, &adv, Duration::from_millis(120), Duration::from_millis(360)).unwrap_err();
+        let elapsed = start.elapsed();
+        peer.join().unwrap();
+        unsafe { libc::close(rx) };
+        assert_eq!(error, HciFailure::Timeout { opcode: (OGF_LE << 10) | OCF_SET_ADV_ENABLE });
+        assert!(elapsed >= Duration::from_millis(100) && elapsed < Duration::from_millis(400), "{elapsed:?}");
+
+        // The overall budget caps the whole sequence even when the per-command
+        // timeout is longer.
+        let (rx, tx) = pair();
+        let peer = std::thread::spawn(move || {
+            let mut buf = [0u8; 300];
+            let n = unsafe { libc::recv(tx, buf.as_mut_ptr() as *mut libc::c_void, buf.len(), 0) };
+            let v = cmd_complete(opcode_of(&buf[..n as usize]), 0);
+            unsafe { libc::send(tx, v.as_ptr() as *const _, v.len(), 0); }
+            std::thread::sleep(Duration::from_millis(400));
+            unsafe { libc::close(tx) };
+        });
+        let start = Instant::now();
+        let error = start_sequence(rx, &adv, Duration::from_millis(250), Duration::from_millis(150)).unwrap_err();
+        let elapsed = start.elapsed();
+        peer.join().unwrap();
+        unsafe { libc::close(rx) };
+        assert!(matches!(error, HciFailure::Timeout { .. }), "{error:?}");
+        assert!(elapsed >= Duration::from_millis(120) && elapsed < Duration::from_millis(300), "{elapsed:?}");
+        // Production budgets: 3 x 500 ms <= 1500 ms, inside the owner's 2 s IPC wait.
+        assert!(ADV_COMMAND_TIMEOUT * 3 <= ADV_START_BUDGET);
+        assert!(ADV_START_BUDGET < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn stop_sequence_sends_disable_and_classifies_disallowed() {
+        let (rx, tx) = pair();
+        let peer = std::thread::spawn(move || {
+            let mut buf = [0u8; 64];
+            let n = unsafe { libc::recv(tx, buf.as_mut_ptr() as *mut libc::c_void, buf.len(), 0) };
+            let first = buf[..n as usize].to_vec();
+            let op = opcode_of(&first);
+            let v = cmd_complete(op, 0);
+            unsafe { libc::send(tx, v.as_ptr() as *const _, v.len(), 0); }
+            let n = unsafe { libc::recv(tx, buf.as_mut_ptr() as *mut libc::c_void, buf.len(), 0) };
+            let second = buf[..n as usize].to_vec();
+            let v = cmd_complete(op, 0x0c); // already disabled -> Command Disallowed
+            unsafe { libc::send(tx, v.as_ptr() as *const _, v.len(), 0); }
+            unsafe { libc::close(tx) };
+            (first, second)
+        });
+        stop_sequence(rx, Duration::from_millis(200)).unwrap();
+        let error = stop_sequence(rx, Duration::from_millis(200)).unwrap_err();
+        let (first, second) = peer.join().unwrap();
+        unsafe { libc::close(rx) };
+        assert_eq!(first, vec![0x01, 0x0a, 0x20, 0x01, 0x00]);
+        assert_eq!(second, first);
+        assert!(error.is_disallowed(), "{error:?}");
     }
 }

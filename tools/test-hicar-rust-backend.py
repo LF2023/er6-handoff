@@ -52,11 +52,27 @@ def free_ports():
     raise AssertionError('no three adjacent loopback ports')
 
 
+class MediaState:
+    """Per-projection mock media endpoint state.
+
+    The backend consumes one mock media descriptor per begin_media(), so a
+    reconnect scenario passes media_count > 1 and gets one state object per
+    projection in FIFO order (the old single descriptor could only ever show a
+    first projection, never a real re-projection)."""
+
+    def __init__(self):
+        self.video = threading.Event()
+        self.ended = threading.Event()
+        # Lock screen / temporary stream stall: frames stop, the projection does not end.
+        self.stalled = threading.Event()
+        self.return_projection = 0
+
+
 class Harness:
     address = '02:00:00:00:00:01'
     peer = '02:00:00:00:00:02'
 
-    def __init__(self, binary, base=None, pair_seconds=None, fail_ports=False, stall_prepare=False, managed_handoff=False, fail_auth=False, reconnect_peer=None, identity_dir=None):
+    def __init__(self, binary, base=None, pair_seconds=None, fail_ports=False, stall_prepare=False, managed_handoff=False, fail_auth=False, reconnect_peer=None, identity_dir=None, media_count=1):
         self.binary = str(Path(binary).resolve())
         self._tmpdir = None if identity_dir is not None else tempfile.TemporaryDirectory(prefix="hellocar-backend-test-")
         self.identity_dir = Path(identity_dir) if identity_dir is not None else Path(self._tmpdir.name)
@@ -69,7 +85,6 @@ class Harness:
         self.managed_handoff=managed_handoff
         self.radio_handoff=False
         self.fail_auth=fail_auth
-        self.return_projection = 0
         self.sight_connection = None
         self.control_open = False
         self.sight = socket.socket()
@@ -78,24 +93,39 @@ class Harness:
         self.sight.settimeout(15)
         self.sight_port = self.sight.getsockname()[1]
         self.trace = []
+        # (monotonic time, 'radio' | 'session' | 'media', operation) for real-time assertions.
+        self.stamped = []
         self.audio_commands = []
         self.events = []
+        # (monotonic arrival time, event name, value) for real-time assertions.
+        self.event_stamps = []
         self.errors = queue.Queue()
-        self.ended = threading.Event()
-        self.video = threading.Event()
         self.stopping = threading.Event()
         self.radio_lock = threading.Lock()
         self.adv_paused = False
         self.adv_pause_fails = False
         self.adv_resume_fails = False
+        # Radio-response shaping for timeout / late-success and main-loop stall tests.
+        self.adv_pause_delay = 0.0
+        self.adv_resume_delay = 0.0
+        self.adv_pause_late_ok = False
+        self.adv_resume_late_ok = False
+        self.adv_method = 'bluez'
+        self.adv_state = 'on'
         self.threads = []
         self.sockets = []
         radio, child_radio = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
         session, child_session = socket.socketpair()
-        media, child_media = socket.socketpair()
+        media_pairs = []
+        for _ in range(media_count):
+            media, child_media = socket.socketpair()
+            media_pairs.append((media, child_media))
         self.radio = radio
-        self.sockets.extend((radio, session, media))
-        fds = (child_radio.fileno(), child_session.fileno(), child_media.fileno())
+        self.sockets.extend((radio, session) + tuple(m for m, _ in media_pairs))
+        self.media_states = [MediaState() for _ in range(media_count)]
+        # Index of the latest mock media endpoint that received `init`.
+        self._media_index = 0
+        fds = [child_radio.fileno(), child_session.fileno()] + [c.fileno() for _, c in media_pairs]
         self.command = [*json.loads(os.environ.get('HELLOCAR_RUST_RUNNER', '[]')), self.binary]
         args = [*self.command, 'run', '--test-mode',
                 '--test-listen-ip', '127.0.0.1',
@@ -104,17 +134,38 @@ class Harness:
         args.extend(('--peer', self.peer) if pair_seconds is None else
                     ('--pair', str(pair_seconds)))
         if reconnect_peer:args.extend(('--reconnect-peer',reconnect_peer))
-        for name, fd in zip(('radio', 'session', 'media'), fds):
+        for name, fd in zip(('radio', 'session'), fds[:2]):
             args.extend((f'--test-{name}-fd', str(fd)))
+        # One --test-media-fd per projection: the receiver consumes them in order.
+        for fd in fds[2:]:
+            args.extend(('--test-media-fd', str(fd)))
         self.process = subprocess.Popen(args, pass_fds=fds, stdout=subprocess.PIPE,
                                         stderr=subprocess.PIPE, text=True)
-        for child in (child_radio, child_session, child_media):
+        for child in [child_radio, child_session] + [c for _, c in media_pairs]:
             child.close()
         self.start(self.radio_worker)
         self.start(lambda: self.rpc_worker(session, self.session))
-        self.start(lambda: self.rpc_worker(media, self.media))
+        for index, (media_endpoint, _) in enumerate(media_pairs):
+            self.start(lambda endpoint=media_endpoint, i=index: self.rpc_worker(endpoint, lambda value: self.media(value, i)))
         self.start(self.read_events)
         self.start(self.sight_worker)
+
+    # The current projection's mock media state (the one a test drives with
+    # .ended.set(), .return_projection = n, .stalled.set(), ...).
+    @property
+    def media_state(self):
+        return self.media_states[self._media_index]
+
+    @property
+    def video(self): return self.media_state.video
+    @property
+    def ended(self): return self.media_state.ended
+    @property
+    def stalled(self): return self.media_state.stalled
+    @property
+    def return_projection(self): return self.media_state.return_projection
+    @return_projection.setter
+    def return_projection(self, value): self.media_state.return_projection = value
 
     def start(self, operation):
         def checked():
@@ -152,6 +203,7 @@ class Harness:
             value = json.loads(line)
             assert 'key' not in value and 'password' not in value
             self.events.append(value)
+            self.event_stamps.append((time.monotonic(), value.get('event'), value))
 
     def send_radio(self, value, fd=None):
         with self.radio_lock:
@@ -159,11 +211,19 @@ class Harness:
                                                array.array('i', [fd]))]
             self.radio.sendmsg([json.dumps(value).encode()], ancillary)
 
+    def delayed_send(self, value):
+        # A late reply may race the harness closing once a test has already failed.
+        try:
+            self.send_radio(value)
+        except OSError:
+            pass
+
     def radio_worker(self):
         while True:
             value = json.loads(self.radio.recv(65536))
             operation = value.get('op', 'prepare')
             self.trace.append(('radio', operation))
+            self.stamped.append((time.monotonic(), 'radio', operation))
             result = {'id': value['id'], 'ok': True}
             if operation == 'prepare':
                 assert value['managed_handoff']==self.managed_handoff
@@ -182,21 +242,34 @@ class Harness:
                     with socket.create_connection(('127.0.0.1', self.base + offset), 1):
                         pass
             elif operation == "advertising-pause":
-                # A test may make the pause fail, to prove a failed pause leaves the
-                # projection alone.
+                if self.adv_pause_delay:
+                    time.sleep(self.adv_pause_delay)
                 if self.adv_pause_fails:
-                    result.update(event="advertising_pause_failed", reason="advertising_pause_rejected")
+                    result.update(event="advertising_pause_failed", reason="advertising_pause_rejected", advertising_paused=self.adv_paused)
                 else:
                     self.adv_paused = True
-                    result.update(event="advertising_paused", method="bluez")
+                    self.adv_state = 'paused'
+                    result.update(event="advertising_paused", method=self.adv_method)
+                if self.adv_pause_late_ok:
+                    # Finish after the owner's 2 s wait: late reply keeps the id.
+                    late = dict(result); late['ok'] = True
+                    threading.Timer(2.3, lambda v=late: self.delayed_send(v)).start()
+                    continue
             elif operation == "advertising-resume":
+                if self.adv_resume_delay:
+                    time.sleep(self.adv_resume_delay)
                 if self.adv_resume_fails:
-                    result.update(event="advertising_resume_failed", reason="advertising_resume_rejected")
+                    result.update(event="advertising_resume_failed", reason="advertising_resume_rejected", advertising_paused=self.adv_paused)
                 else:
                     self.adv_paused = False
-                    result.update(event="advertising_resumed", method="bluez")
+                    self.adv_state = 'on'
+                    result.update(event="advertising_resumed", method=self.adv_method)
+                if self.adv_resume_late_ok:
+                    late = dict(result); late['ok'] = True
+                    threading.Timer(2.3, lambda v=late: self.delayed_send(v)).start()
+                    continue
             elif operation == "status":
-                result.update(advertising_paused=self.adv_paused, advertising_method="bluez")
+                result.update(advertising_paused=self.adv_paused, advertising_method=self.adv_method, advertising_state=self.adv_state)
             if operation=='close':self.radio_handoff=value.get('handoff',False)
             self.send_radio(result)
             if operation == 'close':
@@ -217,6 +290,7 @@ class Harness:
     def session(self, value):
         operation = value.get('op', 'init')
         self.trace.append(('session', operation))
+        self.stamped.append((time.monotonic(), 'session', operation))
         if operation == 'init':
             seed = ('00040A00' + self.address.replace(':', '')).encode()
             own = hashlib.sha256(seed).hexdigest().upper().encode()
@@ -277,26 +351,41 @@ class Harness:
             return {'teardown': b'TEARDOWN'.hex()}
         return {'pending': []}
 
-    def media(self, value):
+    def media(self, value, index=0):
+        state = self.media_states[index]
         operation = value.get('op', 'init')
+        if operation == 'init':
+            # The receiver consumes mock media descriptors in FIFO order; the newest
+            # `init` identifies the projection the test is driving now.
+            self._media_index = index
         self.trace.append(('media', operation))
+        self.stamped.append((time.monotonic(), 'media', operation))
         if operation == 'init':
             assert value['key'] == bytes(range(16)).hex()
             assert value['audio_binary'] == '/usr/bin/ffmpeg'
             return {'ready': True, 'audio_ports': [50102, -1], 'state': {}}
         if operation == 'set-video':
-            self.video.set()
+            state.video.set()
         if operation in ('audio-service', 'audio-role', 'audio-ready', 'audio-stop'):
             self.audio_commands.append(dict(value))
-        active = self.video.is_set() and not self.ended.is_set()
-        return {'state': {'active': active, 'connected': active, 'return_projection': self.return_projection,
-                          'video_ended': self.ended.is_set(), 'video_frames': int(active),
+        active = state.video.is_set() and not state.ended.is_set() and not state.stalled.is_set()
+        return {'state': {'active': active, 'connected': active, 'return_projection': state.return_projection,
+                          'video_ended': state.ended.is_set(), 'video_frames': int(active),
                           'epoch_video_frames': int(active)}}
 
     def sight_worker(self):
-        endpoint, _ = self.sight.accept()
-        self.sockets.append(endpoint)
-        self.sight_connection = endpoint
+        # One Sight TCP connection per projection: keep accepting so a real
+        # re-projection (reconnect scenarios) is served like the first one.
+        while not self.stopping.is_set():
+            try:
+                endpoint, _ = self.sight.accept()
+            except OSError:
+                return
+            self.sockets.append(endpoint)
+            self.sight_connection = endpoint
+            self.start(lambda ep=endpoint: self.handle_sight(ep))
+
+    def handle_sight(self, endpoint):
         endpoint.settimeout(15)
         assert exact(endpoint, len(b'ANNOUNCE')) == b'ANNOUNCE'
         endpoint.sendall(b'SETUP')
@@ -311,23 +400,50 @@ class Harness:
 
     def authenticate(self):
         self.wait(lambda: bool(self.event('ready')))
+        auths_before = self.trace.count(('session', 'auth'))
+        releases_before = self.trace.count(('radio', 'release'))
         remote, handed = socket.socketpair()
         self.send_radio({'event': 'rfcomm', 'stream': 'business', 'device': '/mock/phone',
                          'address': self.peer}, handed.fileno())
         handed.close()
         remote.sendall(b'{"synthetic":true}')
-        self.wait(lambda: ('session', 'auth') in self.trace)
+        self.wait(lambda: self.trace.count(('session', 'auth')) > auths_before)
         remote.close()
-        self.wait(lambda: ('radio', 'release') in self.trace)
-        assert ('session', 'auth-close') not in self.trace
+        self.wait(lambda: self.trace.count(('radio', 'release')) > releases_before)
+        if not getattr(self, '_authenticated_once', False):
+            assert ('session', 'auth-close') not in self.trace
+            self._authenticated_once = True
+
+    def fail_reconnect(self):
+        """The same peer reopens the business channel and authentication fails."""
+        auths_before = self.trace.count(('session', 'auth'))
+        releases_before = self.trace.count(('radio', 'release'))
+        stopped_before = len(self.event('auth_parse_stopped'))
+        previous = self.fail_auth
+        self.fail_auth = True
+        remote = None
+        try:
+            remote, handed = socket.socketpair()
+            self.send_radio({'event': 'rfcomm', 'stream': 'business', 'device': '/mock/phone',
+                             'address': self.peer}, handed.fileno())
+            handed.close()
+            remote.sendall(b'{"synthetic":true}')
+            self.wait(lambda: self.trace.count(('session', 'auth')) > auths_before)
+            self.wait(lambda: len(self.event('auth_parse_stopped')) > stopped_before)
+            remote.close(); remote = None
+            self.wait(lambda: self.trace.count(('radio', 'release')) > releases_before)
+        finally:
+            if remote: remote.close()
+            self.fail_auth = previous
 
     def project(self):
         endpoint = socket.create_connection(('127.0.0.1', self.base + 2), 2)
         endpoint.settimeout(2)
         self.sockets.append(endpoint)
         assert exact(endpoint, 4) == b'INIT'
+        before = sum(1 for value in self.event('bridge_stats') if value.get('active'))
         endpoint.sendall(b'VALID')
-        self.wait(lambda: any(value.get('active') for value in self.event('bridge_stats')))
+        self.wait(lambda: sum(1 for value in self.event('bridge_stats') if value.get('active')) > before)
         return endpoint
 
     def close(self):
@@ -348,6 +464,433 @@ class Harness:
             thread.join(.3)
         if self._tmpdir is not None:
             self._tmpdir.cleanup()
+
+
+# ---- advertising pause/resume (v16 behaviour, fixed per issue #2) -------------
+
+def pause_requests(h):
+    return h.trace.count(('radio', 'advertising-pause'))
+
+
+def resume_requests(h):
+    return h.trace.count(('radio', 'advertising-resume'))
+
+
+def stamped_times(h, kind, name):
+    return [t for t, k, n in h.stamped if k == kind and n == name]
+
+
+def event_times(h, name):
+    return [t for t, n, _ in h.event_stamps if n == name]
+
+
+def wait_until(h, deadline, seconds=None):
+    h.wait(lambda: time.monotonic() >= deadline, seconds=seconds or max(1.0, deadline - time.monotonic() + 1.0))
+
+
+def run_advertising_tests(binary):
+    # 1. Normal flow with the real 10 s countdown: authentication alone never
+    #    pauses; a running projection pauses once; the projection end arms one
+    #    10 s timer; after the resume the idle broadcast stays on (P0-1).
+    normal = Harness(binary)
+    try:
+        normal.wait(lambda: bool(normal.event('ready')))
+        normal.authenticate()
+        time.sleep(0.35)  # real elapsed time: still advertising
+        assert not normal.adv_paused, 'authenticating must not pause the broadcast'
+        assert not normal.event('advertising_paused'), 'no pause before a projection'
+        assert pause_requests(normal) == 0 and not normal.event('advertising_pause_requested')
+        assert not normal.event('advertising_resume_scheduled')
+        normal.project()
+        normal.wait(lambda: bool(normal.event('advertising_paused')), seconds=6)
+        stages = [e.get('stage') for e in normal.events if e.get('event') == 'stage']
+        assert stages.index('session_established') < stages.index('media_received')
+        assert normal.adv_paused and pause_requests(normal) == 1
+        assert not normal.event('advertising_resume_scheduled'), 'no timer while projecting'
+        assert not normal.event('advertising_resumed'), 'no resume while projecting'
+        assert normal.process.poll() is None
+        time.sleep(0.3)
+        normal.ended.set()
+        normal.wait(lambda: len(event_times(normal, 'advertising_resume_scheduled')) == 1, seconds=8)
+        t_sched = event_times(normal, 'advertising_resume_scheduled')[0]
+        assert normal.event('advertising_resume_scheduled')[-1]['delay'] == 10
+        # well inside the countdown: still paused, nothing resumed yet
+        wait_until(normal, t_sched + 5.0, 7)
+        assert normal.adv_paused and not normal.event('advertising_resumed') and resume_requests(normal) == 0
+        wait_until(normal, t_sched + 9.0, 5)
+        assert normal.adv_paused and not normal.event('advertising_resumed') and resume_requests(normal) == 0
+        normal.wait(lambda: bool(normal.event('advertising_resumed')), seconds=4)
+        t_resume = event_times(normal, 'advertising_resumed')[0]
+        assert 9.7 <= t_resume - t_sched <= 11.5, f'resumed {t_resume - t_sched:.3f} s after the countdown started'
+        assert normal.event('advertising_resumed')[-1]['method'] == 'bluez'
+        assert not normal.adv_paused and resume_requests(normal) == 1
+        # P0-1: after the resume the idle broadcast must stay on (v16 paused again
+        # ~10 ms later because the ended projection still counted as qualified).
+        wait_until(normal, t_resume + 3.2, 5)
+        assert time.monotonic() >= t_sched + 13.0, 'observed at least 13 s after the end'
+        assert not normal.adv_paused, 'idle broadcast must stay on after the resume'
+        assert pause_requests(normal) == 1, f'a finished projection must not pause again: {pause_requests(normal)} pauses'
+        assert len(normal.event('advertising_paused')) == 1
+        assert len(normal.event('advertising_pause_requested')) == 1
+        assert len(normal.event('advertising_resume_scheduled')) == 1
+        assert resume_requests(normal) == 1 and len(normal.event('advertising_resumed')) == 1
+        assert normal.process.poll() is None
+    finally:
+        normal.close()
+    normal.check()
+
+    # 2. The feature can be switched off, restoring the old always-advertise behaviour.
+    os.environ['HELLOCAR_PAUSE_ADV_ON_PROJECTION'] = '0'
+    os.environ['HELLOCAR_ADV_RESUME_DELAY_SECS'] = '1'
+    off = Harness(binary)
+    try:
+        off.authenticate(); off.project()
+        off.wait(lambda: any(v.get('active') for v in off.event('bridge_stats')), seconds=5)
+        time.sleep(0.3)
+        assert not off.event('advertising_pause_requested'), 'the switch must disable pausing'
+        assert pause_requests(off) == 0 and not off.adv_paused
+        off.ended.set()
+        off.wait(lambda: bool(off.event('hisight_closed')), seconds=5)
+        time.sleep(0.4)
+        assert not off.event('advertising_resume_scheduled') and resume_requests(off) == 0
+        # an unexpected BlueZ release still recovers with the pause switch off
+        off.adv_paused = True; off.adv_state = 'off'
+        off.send_radio({'event': 'advertising_released_unexpectedly', 'method': 'bluez'})
+        off.wait(lambda: bool(off.event('advertising_resumed')), seconds=5)
+        assert resume_requests(off) == 1 and not off.adv_paused
+        assert off.process.poll() is None
+    finally:
+        off.close()
+        os.environ.pop('HELLOCAR_PAUSE_ADV_ON_PROJECTION', None)
+        os.environ.pop('HELLOCAR_ADV_RESUME_DELAY_SECS', None)
+    off.check()
+
+    # 3. A failing pause is bounded per projection with backoff (P1-1): v16 sent
+    #    117 requests in the first second; now at most three attempts (1 s / 2 s
+    #    apart), the session keeps running and the log stays bounded.
+    bounded = Harness(binary)
+    bounded.adv_pause_fails = True
+    try:
+        bounded.authenticate(); bounded.project()
+        bounded.wait(lambda: bool(bounded.event('advertising_pause_failed')), seconds=5)
+        first = event_times(bounded, 'advertising_pause_failed')[0]
+        wait_until(bounded, first + 0.9, 2)
+        assert pause_requests(bounded) == 1, f'bounded retry: {pause_requests(bounded)} requests in the first 0.9 s'
+        bounded.wait(lambda: bool(bounded.event('advertising_pause_abandoned')), seconds=10)
+        assert pause_requests(bounded) == 3, f'three bounded attempts per projection, got {pause_requests(bounded)}'
+        assert len(bounded.event('advertising_pause_failed')) == 3
+        assert len(bounded.event('advertising_pause_abandoned')) == 1
+        attempts = stamped_times(bounded, 'radio', 'advertising-pause')
+        assert attempts[1] - attempts[0] >= 0.85, 'first retry backs off about 1 s'
+        assert attempts[2] - attempts[1] >= 1.75, 'second retry backs off about 2 s'
+        assert bounded.process.poll() is None and ('radio', 'close') not in bounded.trace
+        assert bounded.event('bridge_stats')[-1].get('active') is True, 'the projection keeps running'
+        time.sleep(1.2)
+        assert pause_requests(bounded) == 3, 'no retry after abandonment'
+        # never paused, so a real end has nothing to resume
+        bounded.ended.set()
+        bounded.wait(lambda: bool(bounded.event('hisight_closed')), seconds=5)
+        time.sleep(0.4)
+        assert not bounded.event('advertising_resume_scheduled') and resume_requests(bounded) == 0
+        assert bounded.process.poll() is None
+    finally:
+        bounded.close()
+    bounded.check()
+
+    # 3b. A pause that failed once is retried after the backoff and can succeed.
+    os.environ['HELLOCAR_ADV_RESUME_DELAY_SECS'] = '1'
+    recover = Harness(binary)
+    recover.adv_pause_fails = True
+    try:
+        recover.authenticate(); recover.project()
+        recover.wait(lambda: bool(recover.event('advertising_pause_failed')), seconds=5)
+        recover.adv_pause_fails = False
+        recover.wait(lambda: bool(recover.event('advertising_paused')), seconds=5)
+        assert recover.adv_paused and pause_requests(recover) == 2
+        recover.ended.set()
+        recover.wait(lambda: bool(recover.event('advertising_resumed')), seconds=6)
+        assert not recover.adv_paused and resume_requests(recover) == 1
+    finally:
+        recover.close()
+        os.environ.pop('HELLOCAR_ADV_RESUME_DELAY_SECS', None)
+    recover.check()
+
+    # 4. Reconnect FAILURE at 8 s (P0-2): the same peer reopens the business channel
+    #    and authentication fails (epoch 2 -> 3). The failed attempt must not swallow
+    #    the original countdown; a second failed attempt must not reset it either.
+    lost = Harness(binary)
+    try:
+        lost.authenticate(); lost.project()
+        lost.wait(lambda: bool(lost.event('advertising_paused')), seconds=5)
+        lost.ended.set()
+        lost.wait(lambda: len(event_times(lost, 'advertising_resume_scheduled')) == 1, seconds=8)
+        t_sched = event_times(lost, 'advertising_resume_scheduled')[0]
+        epochs_before = {e.get('session_epoch') for e in lost.event('rfcomm_connected')}
+        wait_until(lost, t_sched + 8.0, 9)
+        lost.fail_reconnect()
+        wait_until(lost, t_sched + 8.6, 2)
+        lost.fail_reconnect()
+        epochs_after = [e.get('session_epoch') for e in lost.event('rfcomm_connected')]
+        assert max(epochs_after) > max(epochs_before), 'the reconnect attempt opened a new epoch'
+        assert len(lost.event('auth_parse_stopped')) >= 2
+        assert len(lost.event('advertising_resume_scheduled')) == 1, 'failed reconnects must not re-arm the countdown'
+        assert resume_requests(lost) == 0, 'no resume before the original deadline'
+        lost.wait(lambda: bool(lost.event('advertising_resumed')), seconds=5)
+        t_resume = event_times(lost, 'advertising_resumed')[0]
+        assert 9.7 <= t_resume - t_sched <= 11.5, f'resumed {t_resume - t_sched:.3f} s after the original end'
+        assert resume_requests(lost) == 1 and not lost.adv_paused
+        wait_until(lost, t_resume + 3.0, 5)
+        assert pause_requests(lost) == 1 and len(lost.event('advertising_paused')) == 1, 'no re-pause after the idle resume'
+        assert lost.process.poll() is None
+    finally:
+        lost.close()
+    lost.check()
+
+    # 5. Reconnect SUCCESS at 3 s (P0-2): the new qualified projection cancels the
+    #    old countdown (without asking for a second pause: already paused); when it
+    #    ends at 6 s a fresh 10 s countdown starts and resumes at about 16 s.
+    redial = Harness(binary, media_count=2)
+    try:
+        redial.authenticate(); redial.project()
+        redial.wait(lambda: bool(redial.event('advertising_paused')), seconds=5)
+        redial.ended.set()
+        redial.wait(lambda: len(event_times(redial, 'advertising_resume_scheduled')) == 1, seconds=8)
+        t_sched = event_times(redial, 'advertising_resume_scheduled')[0]
+        wait_until(redial, t_sched + 3.0, 4)
+        redial.authenticate(); redial.project()
+        redial.wait(lambda: bool(redial.event('advertising_resume_cancelled')), seconds=3)
+        assert redial.media_state is redial.media_states[1], 'the second projection must use a fresh media endpoint'
+        assert redial.event('advertising_resume_cancelled')[-1].get('reason') == 'new_projection'
+        assert redial.adv_paused and pause_requests(redial) == 1, 'already paused: no duplicate unregister'
+        assert len(redial.event('advertising_resume_scheduled')) == 1
+        wait_until(redial, t_sched + 6.0, 4)
+        assert not redial.event('advertising_resumed') and resume_requests(redial) == 0, 'old countdown was cancelled'
+        redial.ended.set()
+        redial.wait(lambda: len(event_times(redial, 'advertising_resume_scheduled')) == 2, seconds=8)
+        t_sched2 = event_times(redial, 'advertising_resume_scheduled')[1]
+        assert 5.7 <= t_sched2 - t_sched <= 7.0, f'second countdown started {t_sched2 - t_sched:.3f} s after the first'
+        assert redial.event('advertising_resume_scheduled')[-1]['delay'] == 10
+        redial.wait(lambda: bool(redial.event('advertising_resumed')), seconds=12)
+        t_resume = event_times(redial, 'advertising_resumed')[0]
+        assert 15.5 <= t_resume - t_sched <= 18.0, f'resumed {t_resume - t_sched:.3f} s after the first end'
+        assert 9.7 <= t_resume - t_sched2 <= 11.5
+        assert resume_requests(redial) == 1 and len(redial.event('advertising_resumed')) == 1
+        wait_until(redial, t_resume + 3.0, 5)
+        assert not redial.adv_paused and resume_requests(redial) == 1 and pause_requests(redial) == 1
+        assert len(redial.event('advertising_paused')) == 1
+        assert redial.process.poll() is None
+    finally:
+        redial.close()
+    redial.check()
+
+    # 6. Return to the car UI, phone lock screen (frames stop), a temporary stream
+    #    stall and an ACL disconnect (Wi-Fi takeover) do not end the projection and
+    #    must not resume while it is paused; only the real end starts the countdown.
+    os.environ['HELLOCAR_ADV_RESUME_DELAY_SECS'] = '1'
+    hold = Harness(binary)
+    try:
+        hold.authenticate(); hold.project()
+        hold.wait(lambda: bool(hold.event('advertising_paused')), seconds=5)
+        t_hold = time.monotonic()
+        before_resume = hold.trace.count(('session', 'dmsdp-display-resume'))
+        hold.return_projection += 1
+        hold.wait(lambda: hold.trace.count(('session', 'dmsdp-display-resume')) > before_resume, seconds=3)
+        hold.stalled.set()  # lock screen / temporary stall: no frames, video_ended stays false
+        hold.wait(lambda: any(v.get('active') is False for v in hold.event('bridge_stats')), seconds=4)
+        hold.send_radio({'event': 'disconnected', 'device': '/mock/phone'})
+        wait_until(hold, t_hold + 2.8, 4)  # almost three resume delays
+        assert not hold.event('hisight_closed'), 'temporary states must not end the projection'
+        assert not hold.event('advertising_resume_scheduled') and not hold.event('advertising_resumed')
+        assert resume_requests(hold) == 0 and hold.adv_paused and hold.process.poll() is None
+        hold.stalled.clear()
+        hold.wait(lambda: hold.event('bridge_stats')[-1].get('active') is True, seconds=4)
+        hold.ended.set()
+        hold.wait(lambda: bool(hold.event('advertising_resume_scheduled')), seconds=5)
+        hold.wait(lambda: bool(hold.event('advertising_resumed')), seconds=5)
+        assert not hold.adv_paused and resume_requests(hold) == 1
+    finally:
+        hold.close()
+        os.environ.pop('HELLOCAR_ADV_RESUME_DELAY_SECS', None)
+    hold.check()
+
+    # 7. BlueZ releasing the advertisement unexpectedly (P1-3), unified owner and
+    #    worker state: while idle the recovery is scheduled and re-advertises; while
+    #    projecting the session keeps running and the countdown waits for the end.
+    os.environ['HELLOCAR_ADV_RESUME_DELAY_SECS'] = '1'
+    idle = Harness(binary)
+    try:
+        idle.wait(lambda: bool(idle.event('ready')))
+        idle.adv_paused = True; idle.adv_state = 'off'  # worker's new state: broadcast gone
+        idle.send_radio({'event': 'advertising_released_unexpectedly', 'method': 'bluez'})
+        idle.wait(lambda: bool(idle.event('advertising_released_unexpectedly')), seconds=3)
+        idle.wait(lambda: bool(idle.event('advertising_resumed')), seconds=5)
+        assert resume_requests(idle) == 1 and not idle.adv_paused
+        assert idle.event('advertising_resumed')[-1].get('method') == 'bluez'
+        assert idle.process.poll() is None
+    finally:
+        idle.close()
+    idle.check()
+
+    proj_release = Harness(binary)
+    try:
+        proj_release.authenticate(); proj_release.project()
+        proj_release.wait(lambda: bool(proj_release.event('advertising_paused')), seconds=5)
+        t_rel = time.monotonic()
+        proj_release.adv_paused = True; proj_release.adv_state = 'off'
+        proj_release.send_radio({'event': 'advertising_released_unexpectedly', 'method': 'bluez'})
+        proj_release.wait(lambda: bool(proj_release.event('advertising_released_unexpectedly')), seconds=3)
+        wait_until(proj_release, t_rel + 1.8, 3)
+        assert not proj_release.event('advertising_resume_scheduled'), 'release while projecting must not arm the countdown'
+        assert resume_requests(proj_release) == 0 and proj_release.process.poll() is None
+        assert not proj_release.event('hisight_closed')
+        proj_release.ended.set()
+        proj_release.wait(lambda: bool(proj_release.event('advertising_resume_scheduled')), seconds=5)
+        proj_release.wait(lambda: bool(proj_release.event('advertising_resumed')), seconds=5)
+        assert resume_requests(proj_release) == 1 and not proj_release.adv_paused
+        assert proj_release.process.poll() is None
+    finally:
+        proj_release.close()
+        os.environ.pop('HELLOCAR_ADV_RESUME_DELAY_SECS', None)
+    proj_release.check()
+
+    # 8. Late success after the owner's 2 s IPC wait expired (P1-4, raw-HCI path can
+    #    run several HCI commands serially): the late reply reconciles the state and
+    #    cancels the scheduled retry instead of leaving the broadcast "paused".
+    os.environ['HELLOCAR_ADV_RESUME_DELAY_SECS'] = '1'
+    late = Harness(binary)
+    late.adv_resume_late_ok = True
+    try:
+        late.wait(lambda: bool(late.event('ready')))
+        late.adv_paused = True; late.adv_state = 'off'
+        late.send_radio({'event': 'advertising_released_unexpectedly', 'method': 'raw_hci'})
+        late.wait(lambda: bool(late.event('advertising_released_unexpectedly')), seconds=3)
+        late.wait(lambda: bool(late.event('advertising_resume_failed')), seconds=6)
+        assert resume_requests(late) == 1
+        assert not late.event('advertising_resumed'), 'the owner must not report success before the late reply'
+        failed = late.event('advertising_resume_failed')[-1]
+        assert failed.get('reason') == 'radio_timeout', failed
+        late.wait(lambda: bool(late.event('advertising_resumed')), seconds=4)
+        resumed = late.event('advertising_resumed')[-1]
+        assert resumed.get('late') is True, resumed
+        assert not late.adv_paused
+        wait_until(late, event_times(late, 'advertising_resumed')[0] + 1.2, 3)
+        assert resume_requests(late) == 1, 'late success must cancel the scheduled retry'
+        assert len(late.event('advertising_resume_failed')) == 1
+        assert late.process.poll() is None
+    finally:
+        late.close()
+        os.environ.pop('HELLOCAR_ADV_RESUME_DELAY_SECS', None)
+    late.check()
+
+    # 9. Shutdown while the countdown is armed (P1-5): cancel it and never arm,
+    #    resume or log a second countdown during teardown.
+    bye = Harness(binary)
+    try:
+        bye.authenticate(); bye.project()
+        bye.wait(lambda: bool(bye.event('advertising_paused')), seconds=5)
+        bye.ended.set()
+        bye.wait(lambda: len(event_times(bye, 'advertising_resume_scheduled')) == 1, seconds=8)
+        time.sleep(0.3)
+        bye.process.send_signal(signal.SIGTERM)
+        assert bye.process.wait(timeout=6) == 0
+        time.sleep(0.1)
+        names = [e.get('event') for e in bye.events]
+        scheduled = [i for i, n in enumerate(names) if n == 'advertising_resume_scheduled']
+        cancelled = [i for i, n in enumerate(names) if n == 'advertising_resume_cancelled']
+        assert len(scheduled) == 1, f'shutdown re-armed the countdown: {names[-8:]}'
+        assert len(cancelled) == 1 and cancelled[0] > scheduled[0]
+        assert bye.event('advertising_resume_cancelled')[-1].get('reason') == 'shutdown'
+        assert not bye.event('advertising_resumed') and resume_requests(bye) == 0
+    finally:
+        bye.close()
+    bye.check()
+
+    # 10. A failing resume is bounded (three attempts with backoff), then abandoned.
+    os.environ['HELLOCAR_ADV_RESUME_DELAY_SECS'] = '1'
+    retry = Harness(binary)
+    retry.adv_resume_fails = True
+    try:
+        retry.authenticate(); retry.project()
+        retry.wait(lambda: bool(retry.event('advertising_paused')), seconds=5)
+        retry.ended.set()
+        retry.wait(lambda: bool(retry.event('advertising_resume_scheduled')), seconds=6)
+        retry.wait(lambda: bool(retry.event('advertising_resume_abandoned')), seconds=20)
+        assert not retry.event('advertising_resumed'), 'a failing resume must not claim success'
+        assert retry.process.poll() is None, 'resume failures must not stop the receiver'
+        assert resume_requests(retry) == 3, f'bounded resume attempts, got {resume_requests(retry)}'
+        assert retry.adv_paused
+        last = event_times(retry, 'advertising_resume_failed')[-1]
+        wait_until(retry, last + 1.0, 2)
+        assert resume_requests(retry) == 3, 'no attempts after abandonment'
+    finally:
+        retry.close()
+        os.environ.pop('HELLOCAR_ADV_RESUME_DELAY_SECS', None)
+    retry.check()
+
+    # 11. 50 consecutive projection cycles (delay 0 for speed): one pause and one
+    #     resume per cycle, no duplicate timers, no leaked descriptors or memory.
+    os.environ['HELLOCAR_ADV_RESUME_DELAY_SECS'] = '0'
+    cycles = 50
+    ring = Harness(binary, media_count=cycles)
+    try:
+        ring.wait(lambda: bool(ring.event('ready')))
+        base_fd = base_rss = None
+        for cycle in range(1, cycles + 1):
+            ring.authenticate()
+            ring.project()
+            ring.wait(lambda: pause_requests(ring) == cycle, seconds=5)
+            assert ring.adv_paused
+            ring.ended.set()
+            ring.wait(lambda: resume_requests(ring) == cycle, seconds=5)
+            ring.wait(lambda: not ring.adv_paused, seconds=3)
+            if cycle == 2:
+                status = Path(f'/proc/{ring.process.pid}/status').read_text()
+                base_rss = int(next(l for l in status.splitlines() if l.startswith('VmRSS')).split()[1])
+                base_fd = len(os.listdir(f'/proc/{ring.process.pid}/fd'))
+        ring.wait(lambda: len(event_times(ring, 'advertising_resumed')) == cycles, seconds=5)
+        time.sleep(0.4)
+        status = Path(f'/proc/{ring.process.pid}/status').read_text()
+        end_rss = int(next(l for l in status.splitlines() if l.startswith('VmRSS')).split()[1])
+        end_fd = len(os.listdir(f'/proc/{ring.process.pid}/fd'))
+        assert pause_requests(ring) == cycles and resume_requests(ring) == cycles
+        assert len(ring.event('advertising_paused')) == cycles
+        assert len(ring.event('advertising_resumed')) == cycles
+        assert len(ring.event('advertising_resume_scheduled')) == cycles
+        assert not ring.event('advertising_resume_cancelled')
+        assert not ring.event('advertising_pause_failed') and not ring.event('advertising_resume_failed')
+        assert not ring.event('advertising_pause_abandoned') and not ring.event('advertising_resume_abandoned')
+        assert end_fd <= base_fd, f'descriptor leak across {cycles} cycles: {base_fd} -> {end_fd}'
+        assert end_rss - base_rss < 8192, f'RSS grew {end_rss - base_rss} kB across {cycles} cycles'
+        assert ring.process.poll() is None
+    finally:
+        ring.close()
+        os.environ.pop('HELLOCAR_ADV_RESUME_DELAY_SECS', None)
+    ring.check()
+
+    # 12. Main-loop impact of the synchronous pause IPC (P1-1 assessment): a 1.2 s
+    #     worker stall delays heartbeats by the same amount but they keep flowing
+    #     and the session survives; the worst healthy-worker reply is bounded below
+    #     the owner's 2 s wait by the worker-side timeouts.
+    stalled = Harness(binary)
+    stalled.adv_pause_delay = 1.2
+    try:
+        stalled.authenticate(); stalled.project()
+        stalled.wait(lambda: bool(stalled.event('advertising_paused')), seconds=6)
+        req_t = stamped_times(stalled, 'radio', 'advertising-pause')[0]
+        reply_t = event_times(stalled, 'advertising_paused')[0]
+        stall = reply_t - req_t
+        assert 1.1 <= stall <= 1.6, f'pause reply took {stall:.3f} s'
+        wait_until(stalled, reply_t + 2.4, 4)
+        beats = [t for t, k, n in stalled.stamped if k == 'session' and n == 'dmsdp-heartbeat']
+        gaps = [b - a for a, b in zip(beats, beats[1:]) if b > req_t - 1.5]
+        assert len(beats) >= 3 and gaps, f'heartbeats around the stall: {beats}'
+        biggest = max(gaps)
+        assert biggest <= 2.6, f'heartbeat gap {biggest:.3f} s across a {stall:.3f} s blocking call'
+        assert stalled.process.poll() is None and not stalled.event('hisight_closed')
+        print(f'  [measure] blocking pause call {stall:.3f} s -> largest heartbeat gap {biggest:.3f} s')
+    finally:
+        stalled.close()
+    stalled.check()
 
 
 def run(binary):
@@ -608,87 +1151,9 @@ def run(binary):
         finally:
             h.close()
         h.check()
-    # ---- advertising pause/resume (v16) -------------------------------------
-    # Normal flow: once a projection is really running the broadcast pauses; a
-    # projection that ends arms exactly one resume timer.
-    adv = Harness(binary)
-    try:
-        adv.authenticate()
-        # Authentication alone must NOT pause: no session, no video frame yet.
-        adv.wait(lambda: bool(adv.event('session_established')) or True, seconds=0.5)
-        assert not adv.adv_paused, "authenticating must not pause the broadcast"
-        assert not adv.event('advertising_paused'), "no pause before a projection"
-        adv.project()
-        adv.wait(lambda: bool(adv.event('advertising_paused')))
-        assert adv.adv_paused, "a running projection must pause the broadcast"
-        assert ('radio', 'advertising-pause') in adv.trace
-        # While the projection runs, no resume may be scheduled or performed.
-        assert not adv.event('advertising_resume_scheduled'), "no timer while projecting"
-        assert not adv.event('advertising_resumed'), "no resume while projecting"
-        assert adv.process.poll() is None, "pausing must not stop the receiver"
-    finally:
-        adv.close()
-    adv.check()
+    run_advertising_tests(binary)
 
-    # A paused broadcast must not be paused twice, and a failed pause must leave the
-    # projection alone.
-    failed = Harness(binary)
-    failed.adv_pause_fails = True
-    try:
-        failed.authenticate(); failed.project()
-        failed.wait(lambda: bool(failed.event('advertising_pause_failed')))
-        assert not failed.adv_paused, "a failed pause must not claim the broadcast is paused"
-        assert failed.process.poll() is None, "a failed pause must not disturb the session"
-        assert ('radio', 'close') not in failed.trace
-    finally:
-        failed.close()
-    failed.check()
-
-    # Ending the projection arms one resume timer; a second end must not reset it.
-    ended = Harness(binary)
-    try:
-        ended.authenticate(); ended.project()
-        ended.wait(lambda: bool(ended.event('advertising_paused')))
-        ended.ended.set()
-        ended.wait(lambda: bool(ended.event('advertising_resume_scheduled')), seconds=8)
-        scheduled = ended.event('advertising_resume_scheduled')
-        assert len(scheduled) == 1, f"exactly one timer, got {len(scheduled)}"
-        assert scheduled[-1]['delay'] == 10, f"default delay is 10 s, got {scheduled[-1]['delay']}"
-    finally:
-        ended.close()
-    ended.check()
-
-    # The feature can be switched off, restoring the old always-advertise behaviour.
-    os.environ['HELLOCAR_PAUSE_ADV_ON_PROJECTION'] = '0'
-    off = Harness(binary)
-    try:
-        off.authenticate(); off.project()
-        off.wait(lambda: any(v.get('active') for v in off.event('bridge_stats')))
-        assert not off.event('advertising_pause_requested'), "the switch must disable pausing"
-        assert not off.adv_paused
-    finally:
-        off.close()
-        os.environ.pop('HELLOCAR_PAUSE_ADV_ON_PROJECTION', None)
-    off.check()
-
-    # A failed resume retries a bounded number of times and then gives up.
-    os.environ['HELLOCAR_ADV_RESUME_DELAY_SECS'] = '1'
-    retry = Harness(binary)
-    retry.adv_resume_fails = True
-    try:
-        retry.authenticate(); retry.project()
-        retry.wait(lambda: bool(retry.event('advertising_paused')))
-        retry.ended.set()
-        retry.wait(lambda: bool(retry.event('advertising_resume_failed')), seconds=10)
-        retry.wait(lambda: bool(retry.event('advertising_resume_abandoned')), seconds=30)
-        assert not retry.event('advertising_resumed'), "a failing resume must not claim success"
-        assert retry.process.poll() is None, "resume failures must not stop the receiver"
-    finally:
-        retry.close()
-        os.environ.pop('HELLOCAR_ADV_RESUME_DELAY_SECS', None)
-    retry.check()
-
-    print('PASS: Rust backend private workers, auth EOF, duplicate control, media EOF, TIME_WAIT restart, numeric pairing window, partial-init cleanup, valid-message deadline, bounded cleanup and authenticated last_peer')
+    print('PASS: Rust backend private workers, auth EOF, duplicate control, media EOF, TIME_WAIT restart, numeric pairing window, partial-init cleanup, valid-message deadline, bounded cleanup, authenticated last_peer and advertising pause/resume')
 
 
 if __name__ == '__main__':

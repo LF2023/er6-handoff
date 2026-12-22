@@ -675,3 +675,103 @@ hicar-consumer 844,320 B sha256 `34f7315a0a3a2b05dc9f2626adfbc3ed272ddbcbf92f5aa
 新包 `hicar/er6-hellocar-m3-20261221v16.tar.gz` 13,327,356 B，sha256
 `3864b37d3f6831bc118f9a170e0dda95d037098905a58e43637cf553fa5e49ee`；回滚包 i–t 与 h 保留。
 **未实车验证；待 Codex 独立审查。**
+
+## 2026-12-22 修复 issue #2：v16 发现广播暂停/恢复逻辑（仅电脑侧；未上车）
+
+**背景**：v16 上车前复审（私仓 issue #2，结论暂缓 v16 上车）发现：投屏结束 10 秒恢复后立刻再次停播
+（P0-1）；重连失败吞掉恢复计时器、成功重连不取消旧计时（P0-2）；停播失败每个主循环都重试
+（x86_64 首秒 117 次）且同步 IPC 最长 2 s；BlueZ 注销失败后已置暂停、下次调用假成功（P1-2）；
+Release 状态 owner/worker 不同步、空闲意外释放无恢复（P1-3）；raw-HCI 三命令 2 s/命令超过
+owner 2 s IPC 等待、迟到成功被丢弃（P1-4）；退出取消耗时器后 `stop_projection()` 又输出
+`scheduled`（P1-5）。按工单要求先在隔离环境（WSL + 3da880d）复现（P0-1 10.01 s 恢复、10.02 s
+再次 pause、11.8 s 仍暂停；P0-2 第 8 s 失败重连后 11.8 s resume 计数 0；P1-1 1 s 内 117 次
+pause；P1-5 cancelled 后又 scheduled；P1-3 空闲 Release 后 3 s 无恢复），再修复。
+
+**backend.rs（owner）**
+- P0-1：新增 live 投屏状态 `session_live`/`media_live`（`receive_control` 协商成功 / `stats`
+  本 epoch 首帧时置位；`stop_projection()`、`next_epoch()`、`begin_media()` 清除）；暂停资格
+  改用 `projection_active(authenticated, session_live, media_live)`，不再读 `stage_bits`
+  日志标记；`stop_projection()` 记录 `projection_ended = media.is_some()`，只有 media 真被拆除
+  才 arm 恢复计时器（临时状态/空闲调用都不会）。
+- P0-2：去掉 `adv_resume_epoch` 校验（失败重连开新 epoch 不再使计时器失效）；只有新投屏达标
+  进入 `maybe_pause_advertising()` 才 `adv_resume_at.take()` 取消旧计时（事件
+  `advertising_resume_cancelled` reason=`new_projection`）；已暂停时新投屏直接接管（不发第二次
+  pause）；新投屏结束再 arm 新计时器（重置重试预算）。
+- P1-1：`ADV_PAUSE_MAX_ATTEMPTS=3`、`adv_pause_backoff_secs`（1 s、2 s；上限 16 s）；失败计
+  `advertising_pause_failed {failures}`，用尽后 `advertising_pause_abandoned` 且本投屏不再重试，
+  会话/投屏不受影响；`adv_pause_retry_at` 等退避。
+- P1-2/P1-3/P1-4（owner 侧）：`advertising_pause_confirmed`（迟到 Release/迟到成功，幂等；空闲时
+  自动 schedule 恢复）、`advertising_released`（空闲→安排恢复；投屏中→视为已暂停，结束后恢复）、
+  带 `id` 的迟到成功回复（`advertising_paused`/`advertising_resumed`, `late:true`；迟到成功会
+  取消已排程重试，迟到失败忽略避免重复计数）。`schedule_advertising_resume` 不再受
+  `HELLOCAR_PAUSE_ADV_ON_PROJECTION` 限制（开关关闭时 BlueZ 意外释放仍恢复）。续播失败统一走
+  `resume_attempt_failed`（3 次、2×/4× 退避、上限 600 s）。
+- P1-5：`shutdown` 先置 `adv_shutdown` 再取消耗时器并清 pause 重试；之后 schedule/pause/resume/
+  事件处理都短路，不再输出误导性的 `scheduled`。
+- 测试支持：`--test-media-fd` 可重复（其余进 `extra_media_fds`，`Owner.mock_media` 改为
+  `VecDeque`，`begin_media()` FIFO 消费；旧单 fd 行为不变），支持多会话/重连场景。
+  `safe_failure` 增加 `advertising_*`/`radio_timeout`/`radio_rejected`/`radio_closed` token。
+
+**radio.rs（worker）**
+- 新增纯状态机 `AdvMachine`（`AdvPhase`: Off/On/Pausing/PauseUnknown/Paused/Resuming/
+  ResumeUnknown；`AdvAction`/`AdvOutcome`/`ReleaseEffect`），`State.adv` 统一承载；`Release`
+  回调只经 `adv.on_release()` 分类：Pausing/PauseUnknown→PauseConfirmed；
+  On/Resuming/ResumeUnknown→Unexpected；Off/Paused→Duplicate；closing 忽略。P1-2：报成功只在确认
+  之后（Paused/On），拒绝回滚 On/Off，超时进 PauseUnknown/ResumeUnknown（`status` 暴露
+  `advertising_state`）；`advertising_paused` 字段按 `phase==Paused`。
+- BlueZ 5.66 `src/advertising.c` 核对：自己发起的 UnregisterAdvertisement 不会触发 Release
+  （只有 client_destroy/client_timeout 才发），因此 PauseUnknown 的确认主要靠重试时
+  UnregisterAdvertisement 返回 `DoesNotExist`（→Absent=已注销）；RegisterAdvertisement 返回
+  `AlreadyExists`（→Present=已注册）对账 ResumeUnknown 重试。`Bus::call` 保留 error name
+  （`dbus_message_get_error_name`，错误文案 `D-Bus error <name>`）。
+- P1-3：意外 Release → phase Off 并上报 `advertising_released_unexpectedly {method}`；再次 resume
+  走 Register/start。
+- P1-4：BlueZ advertising 调用等 800 ms（`ADV_DBUS_TIMEOUT`）；raw-HCI 每命令 500 ms、整段
+  （含 Unknown 重试前的 reconcile disable，0x0C 视为已关闭）总预算 1500 ms——最坏 worker 回复
+  < owner 2 s IPC 等待。On 时重复 resume 直接成功（不发命令）；Unknown 重试按上面规则对账。
+- cleanup 用 `adv.shutdown()` 决定是否还需 Unregister/disable。
+
+**le_adv.rs**
+- `wait_command` 改走 `wait_command_within`，新增类型化 `HciFailure::{Status{opcode,status},
+  Timeout{opcode},Local}`（保留原错误文案与既有测试）；`send_cmd_until` 按 deadline 计剩余
+  时间；拆出 `start_sequence`/`stop_sequence` 便于 socketpair 模拟控制器；
+  `ADV_COMMAND_TIMEOUT=500 ms`、`ADV_START_BUDGET=1500 ms` 取代 2 s/命令；`is_disallowed()` 识别 0x0C。
+
+**测试（电脑侧，fake/模拟；未实车）**
+- 单元：hellocar `--lib` x86_64 **107/107**（原 94 + le_adv 3 + radio `adv_tests` 9 + backend 1）：
+  AdvMachine 拒绝/超时/调用中 Release/超时后迟到 Release/意外释放/Resuming 中 Release/
+  AlreadyExists/DoesNotExist/raw-HCI 各相位/重复 resume 不再注册/shutdown/分类；le_adv 命令顺序、
+  0x0C、命令超时与总预算上限、stop 0x0C；backend live 资格与 pause 退避。
+- `tools/test-hicar-rust-backend.py`（扩展，删除恒真等待）：真实 10 s 计时 + 恢复后观察 ≥13 s
+  （x86_64 实测 `advertising_resume_scheduled`→resume 请求 10.0085 s、事件 10.0148 s；ARM QEMU
+  落在 9.7–11.5 s 断言内；恢复后 3 s 保持广播、每轮 pause/resume 各 1 次，观察至断开后 ≥13 s）；开关关闭；停播失败 3 次（1 s/2 s 间隔，首 0.9 s
+  仅 1 次）后 abandoned、会话保持；失败后重试成功；第 8 s 两次失败重连保留原截止时间、约 10 s
+  恢复；第 3 s 成功重投取消旧计时、第 6 s 再断 → ~16 s 恢复；回原车/锁屏(停帧)/临时断流/ACL
+  断开不误恢复、真结束才计时；意外释放（空闲 1 s 后恢复；投屏中等到结束）；IPC 超时后迟到成功
+  （late=true，取消重试，resume 请求仍 1 次）；退出取消耗时器且不再 scheduled；恢复失败 3 次
+  abandoned；**连续 50 轮**（pause/resume/scheduled 各 50，无 failed/abandoned，fd 不增、RSS 增幅
+  < 8 MiB）；阻塞暂停 1.2 s 对心跳影响实测（x86_64 暂停调用 1.205 s→最大心跳间隔 1.423 s；ARM 1.202 s→1.414 s，会话不丢）。
+  x86_64 源码编译与 ARMv7 包内二进制 QEMU 均 PASS。
+- 新增 `tools/test-hicar-rust-advertising.py`（真实 radio-worker + 私有 dbus-daemon 模拟 BlueZ，
+  需 dbus-next）：确认暂停/恢复、重复 pause/resume 不重复 D-Bus、注销拒绝回滚 On、注销超时
+  →pause_unknown→DoesNotExist 对账、超时+迟到 Release 确认（不再发注销）、BlueZ 意外 Release
+  →off 且 pause 无 I/O、注册拒绝回滚 Off、注册超时→resume_unknown→AlreadyExists 对账、
+  Resuming 中 Release 作废、close 全注销。x86_64 debug+release PASS（register 12 / unregister 10）。
+  ARM QEMU：qemu-user 8.2.2 下 `start_listeners` 的 AF_BLUETOOTH L2CAP PSM3 bind 失败
+  （`stage:services_ready:rfcomm_listen_failed`），未进入广播阶段，**跳过**（环境限制，非代码差异）。
+- 回归：radio contracts 18/18（x86_64 + ARM）、differential 1700（x86_64 + ARM）、identity-init、
+  dmsdp 182+15、hisight 145+10、live、hicar-consumer 18+10 全过。ARMv7 `cargo test --lib`：
+  105 passed / 2 failed——失败的两项 `hicar::live::unix::consumer_giving_up_*` 与
+  `microphone_recovery_backoff_*` 在未改动的 3da880d 上同样失败（92 passed / 2 failed），属既有
+  qemu-user 环境问题；新增 13 项在 ARM 下全过。
+
+**候选产物**：armv7 `hellocar` 1,395,972 B sha256 `e5332d33b06cd4d5739003fc86ce86370c57e81e53441510df8ece48486319dd`；
+x86_64 release `hellocar` 1,621,832 B sha256 `acdac5f88f66729f1a7123f9571ee647037670bee80eae3c05980703a1e02764`；
+`hicar-consumer` 不变（844,320 B sha256 `34f7315a0a3a2b05dc9f2626adfbc3ed272ddbcbf92f5aae1de015f43b851e3d`）。
+候选包 `hicar/er6-hellocar-m3-20261222v17.tar.gz`（13,333,906 B sha256 `a93161dca083e472c06a08c43f5ebab0329e155c22c0281b781913910d3d9136`，仅 `files/hellocar` 与 README 相对 v16 变化）；回退 = v16 包
+`hicar/er6-hellocar-m3-20261221v16.tar.gz`（13,327,356 B sha256
+`3864b37d3f6831bc118f9a170e0dda95d037098905a58e43637cf553fa5e49ee`，保留）。**未通知 DSH，未上车。**
+
+**未验证**：真实 bluetoothd 5.66 实车上的 D-Bus 时序/Release 行为（仅以 BlueZ 5.66 源码 + 模拟总线
+验证）；真实 BCM4349B1 的 raw-HCI 三命令 500 ms 超时边界与 0x0C 语义；真机锁屏/回原车/
+Wi-Fi 接管是否确不触发 `stop_projection()`；其他华为手机是否不再弹窗（需车主另行授权实车验证）。

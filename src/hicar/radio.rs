@@ -321,6 +321,129 @@ pub fn differential(v:&Value)->Result<Value>{
     Ok(json!({"beacon":super::hex(&beacon(&c.model,c.sequence)?),"allowed":out,"selected":selected.selected,"profile_channels":[c.channel,c.channel+1],"ssh_blocked":protected}))
 }
 
+/// How the HiCar discovery broadcast was started. Pause and resume always act on
+/// this path, so nothing registers twice or leaves an orphan raw-HCI broadcast.
+#[derive(Clone,Copy,PartialEq,Eq,Debug)]
+enum AdvMethod{None,Bluez,RawHci}
+impl AdvMethod{
+    fn name(self)->&'static str{match self{Self::None=>"none",Self::Bluez=>"bluez",Self::RawHci=>"raw_hci"}}
+}
+/// P1-2/P1-3: the radio worker's view of the discovery broadcast.
+///
+/// `Pausing`/`Resuming` mean the request is in flight; `PauseUnknown`/`ResumeUnknown`
+/// mean it timed out and its outcome is not known yet. Only a confirmed state may
+/// be reported as paused or resumed: a BlueZ rejection restores the previous
+/// state, a timeout stays unknown until a reconciling retry resolves it (BlueZ
+/// 5.66 answers DoesNotExist / AlreadyExists; it does not send Release for our own
+/// UnregisterAdvertisement, but a Release that does arrive in these phases confirms
+/// the pause) — never a fake success.
+#[derive(Clone,Copy,PartialEq,Eq,Debug)]
+enum AdvPhase{Off,On,Pausing,PauseUnknown,Paused,Resuming,ResumeUnknown}
+impl AdvPhase{
+    fn name(self)->&'static str{match self{Self::Off=>"off",Self::On=>"on",Self::Pausing=>"pausing",Self::PauseUnknown=>"pause_unknown",Self::Paused=>"paused",Self::Resuming=>"resuming",Self::ResumeUnknown=>"resume_unknown"}}
+    fn paused(self)->bool{self==Self::Paused}
+}
+/// The transport step the caller has to run for a pause/resume request.
+#[derive(Clone,Copy,PartialEq,Eq,Debug)]
+enum AdvAction{None,BluezUnregister,BluezRegister,RawStop,RawStart}
+/// Classified result of that transport step.
+#[derive(Clone,Copy,PartialEq,Eq,Debug)]
+enum AdvOutcome{
+    Ok,
+    /// Definite rejection: the request did not take effect.
+    Rejected,
+    /// Timed out: the request may still complete afterwards.
+    Timeout,
+    /// BlueZ answered DoesNotExist (already unregistered).
+    Absent,
+    /// BlueZ answered AlreadyExists (already registered).
+    Present,
+}
+/// What a BlueZ Release callback meant for the current phase.
+#[derive(Clone,Copy,PartialEq,Eq,Debug)]
+enum ReleaseEffect{Duplicate,PauseConfirmed,Unexpected}
+#[derive(Clone,Copy,Debug)]
+struct AdvMachine{method:AdvMethod,phase:AdvPhase}
+impl AdvMachine{
+    fn new()->Self{Self{method:AdvMethod::None,phase:AdvPhase::Off}}
+    /// Advertising was just started for the first time (activation).
+    fn started(&mut self,method:AdvMethod){self.method=method;self.phase=AdvPhase::On;}
+    fn action_for(&self,bluez:AdvAction,raw:AdvAction)->Option<AdvAction>{match self.method{AdvMethod::Bluez=>Some(bluez),AdvMethod::RawHci=>Some(raw),AdvMethod::None=>None}}
+    /// Decide what a pause request has to do. Never reports success for an
+    /// in-flight or unknown pause; `Off` with a known method (BlueZ released the
+    /// advertisement already) is already off and settles as Paused without I/O.
+    fn begin_pause(&mut self)->std::result::Result<AdvAction,&'static str>{
+        match (self.phase,self.method){
+            (AdvPhase::Paused,_)=>Ok(AdvAction::None),
+            (AdvPhase::Off,AdvMethod::None)=>Err("advertising_not_started"),
+            (AdvPhase::Pausing,_)|(AdvPhase::Resuming,_)=>Err("advertising_busy"),
+            (AdvPhase::Off,_)=>{
+                self.action_for(AdvAction::BluezUnregister,AdvAction::RawStop).ok_or("advertising_not_started")?;
+                self.phase=AdvPhase::Paused;Ok(AdvAction::None)
+            }
+            _=>{let action=self.action_for(AdvAction::BluezUnregister,AdvAction::RawStop).ok_or("advertising_not_started")?;self.phase=AdvPhase::Pausing;Ok(action)}
+        }
+    }
+    fn finish_pause(&mut self,outcome:AdvOutcome)->std::result::Result<&'static str,&'static str>{
+        match self.phase{
+            // Paused already: either no action was needed, or a Release callback
+            // confirmed the pause while the call was in flight.
+            AdvPhase::Paused=>Ok(self.method.name()),
+            AdvPhase::Pausing=>match outcome{
+                AdvOutcome::Ok|AdvOutcome::Absent=>{self.phase=AdvPhase::Paused;Ok(self.method.name())}
+                AdvOutcome::Timeout=>{self.phase=AdvPhase::PauseUnknown;Err("advertising_pause_timeout")}
+                _=>{self.phase=AdvPhase::On;Err("advertising_pause_rejected")}
+            },
+            _=>Err("advertising_state_invalid"),
+        }
+    }
+    /// Decide what a resume request has to do. `On` is a duplicate request: it
+    /// succeeds without a second registration. From `Paused`/`Off`/unknown the
+    /// caller registers/starts again; for BlueZ a first attempt that actually
+    /// landed answers AlreadyExists (Present), which settles the retry as On.
+    fn begin_resume(&mut self)->std::result::Result<AdvAction,&'static str>{
+        if self.method==AdvMethod::None{return Err("advertising_not_started");}
+        match self.phase{
+            AdvPhase::On=>Ok(AdvAction::None),
+            AdvPhase::Pausing|AdvPhase::Resuming=>Err("advertising_busy"),
+            _=>{let action=self.action_for(AdvAction::BluezRegister,AdvAction::RawStart).ok_or("advertising_not_started")?;self.phase=AdvPhase::Resuming;Ok(action)}
+        }
+    }
+    fn finish_resume(&mut self,outcome:AdvOutcome)->std::result::Result<&'static str,&'static str>{
+        match self.phase{
+            AdvPhase::On=>Ok(self.method.name()),
+            AdvPhase::Resuming=>match outcome{
+                AdvOutcome::Ok|AdvOutcome::Present=>{self.phase=AdvPhase::On;Ok(self.method.name())}
+                AdvOutcome::Timeout=>{self.phase=AdvPhase::ResumeUnknown;Err("advertising_resume_timeout")}
+                _=>{self.phase=AdvPhase::Off;Err("advertising_resume_rejected")}
+            },
+            // A BlueZ Release arrived while RegisterAdvertisement was in flight:
+            // the registration is gone, so this resume must not report success.
+            AdvPhase::Off=>Err("advertising_released"),
+            _=>Err("advertising_state_invalid"),
+        }
+    }
+    /// BlueZ called Release on our advertisement object: the registration is gone
+    /// whatever the reason. Classify it against what was last requested.
+    fn on_release(&mut self)->ReleaseEffect{
+        match self.phase{
+            AdvPhase::Pausing|AdvPhase::PauseUnknown=>{self.phase=AdvPhase::Paused;ReleaseEffect::PauseConfirmed}
+            AdvPhase::On|AdvPhase::Resuming|AdvPhase::ResumeUnknown=>{self.phase=AdvPhase::Off;ReleaseEffect::Unexpected}
+            AdvPhase::Off|AdvPhase::Paused=>ReleaseEffect::Duplicate,
+        }
+    }
+    /// Best-effort unregister/disable still needed when the worker shuts down.
+    fn shutdown(&mut self)->AdvAction{
+        let action=match (self.method,self.phase){
+            (AdvMethod::None,_)|(_,AdvPhase::Off)|(_,AdvPhase::Paused)=>AdvAction::None,
+            (AdvMethod::Bluez,_)=>AdvAction::BluezUnregister,
+            (AdvMethod::RawHci,_)=>AdvAction::RawStop,
+        };
+        self.phase=AdvPhase::Off;
+        action
+    }
+}
+
 #[cfg(unix)]mod linux{
 use super::*;
 use super::super::user_rfcomm::{Dial, Incoming, Listeners, SdpQuery as UserSdpQuery, dial, start_listeners};use super::super::le_adv;
@@ -341,7 +464,7 @@ struct Api{
     new_call:unsafe extern "C" fn(*const c_char,*const c_char,*const c_char,*const c_char)->Msg,
     new_return:unsafe extern "C" fn(Msg)->Msg,new_error:unsafe extern "C" fn(Msg,*const c_char,*const c_char)->Msg,
     unref:unsafe extern "C" fn(Msg),message_type:unsafe extern "C" fn(Msg)->c_int,
-    reply_serial:unsafe extern "C" fn(Msg)->u32,
+    reply_serial:unsafe extern "C" fn(Msg)->u32,error_name:unsafe extern "C" fn(Msg)->*const c_char,
     sender:unsafe extern "C" fn(Msg)->*const c_char,path:unsafe extern "C" fn(Msg)->*const c_char,
     interface:unsafe extern "C" fn(Msg)->*const c_char,member:unsafe extern "C" fn(Msg)->*const c_char,
     iter_init:unsafe extern "C" fn(Msg,*mut Iter)->c_int,iter_append:unsafe extern "C" fn(Msg,*mut Iter),
@@ -356,7 +479,7 @@ impl Api{
         let library=Library::new("libdbus-1.so.3").map_err(|_|"cannot load libdbus")?;
         macro_rules! sym{($s:literal)=>{*library.get(concat!($s,"\0").as_bytes()).map_err(|_|"missing libdbus API")?};}
         let init:unsafe extern "C" fn()->c_int=sym!("dbus_threads_init_default");if init()==0{return Err("cannot initialize D-Bus threads".into());}
-        Ok(Self{bus_get:sym!("dbus_bus_get_private"),connection_close:sym!("dbus_connection_close"),connection_unref:sym!("dbus_connection_unref"),exit_on_disconnect:sym!("dbus_connection_set_exit_on_disconnect"),read_write:sym!("dbus_connection_read_write"),pop:sym!("dbus_connection_pop_message"),send:sym!("dbus_connection_send"),flush:sym!("dbus_connection_flush"),get_fd:sym!("dbus_connection_get_unix_fd"),max_message:sym!("dbus_connection_set_max_message_size"),max_received:sym!("dbus_connection_set_max_received_size"),new_call:sym!("dbus_message_new_method_call"),new_return:sym!("dbus_message_new_method_return"),new_error:sym!("dbus_message_new_error"),unref:sym!("dbus_message_unref"),message_type:sym!("dbus_message_get_type"),reply_serial:sym!("dbus_message_get_reply_serial"),sender:sym!("dbus_message_get_sender"),path:sym!("dbus_message_get_path"),interface:sym!("dbus_message_get_interface"),member:sym!("dbus_message_get_member"),iter_init:sym!("dbus_message_iter_init"),iter_append:sym!("dbus_message_iter_init_append"),arg_type:sym!("dbus_message_iter_get_arg_type"),next:sym!("dbus_message_iter_next"),basic:sym!("dbus_message_iter_get_basic"),recurse:sym!("dbus_message_iter_recurse"),append_basic:sym!("dbus_message_iter_append_basic"),open:sym!("dbus_message_iter_open_container"),close:sym!("dbus_message_iter_close_container"),_library:library})
+        Ok(Self{bus_get:sym!("dbus_bus_get_private"),connection_close:sym!("dbus_connection_close"),connection_unref:sym!("dbus_connection_unref"),exit_on_disconnect:sym!("dbus_connection_set_exit_on_disconnect"),read_write:sym!("dbus_connection_read_write"),pop:sym!("dbus_connection_pop_message"),send:sym!("dbus_connection_send"),flush:sym!("dbus_connection_flush"),get_fd:sym!("dbus_connection_get_unix_fd"),max_message:sym!("dbus_connection_set_max_message_size"),max_received:sym!("dbus_connection_set_max_received_size"),new_call:sym!("dbus_message_new_method_call"),new_return:sym!("dbus_message_new_method_return"),new_error:sym!("dbus_message_new_error"),unref:sym!("dbus_message_unref"),message_type:sym!("dbus_message_get_type"),reply_serial:sym!("dbus_message_get_reply_serial"),error_name:sym!("dbus_message_get_error_name"),sender:sym!("dbus_message_get_sender"),path:sym!("dbus_message_get_path"),interface:sym!("dbus_message_get_interface"),member:sym!("dbus_message_get_member"),iter_init:sym!("dbus_message_iter_init"),iter_append:sym!("dbus_message_iter_init_append"),arg_type:sym!("dbus_message_iter_get_arg_type"),next:sym!("dbus_message_iter_next"),basic:sym!("dbus_message_iter_get_basic"),recurse:sym!("dbus_message_iter_recurse"),append_basic:sym!("dbus_message_iter_append_basic"),open:sym!("dbus_message_iter_open_container"),close:sym!("dbus_message_iter_close_container"),_library:library})
     }}
 }
 enum Arg{Text(String),Path(String),Bool(bool),Byte(u8),I16(i16),U16(u16),I32(i32),U32(u32),Fd(OwnedFd),Array(String,Vec<Arg>),Entry(Vec<Arg>),Variant(Box<Arg>)}
@@ -430,7 +553,12 @@ impl Bus{
                 let kind=unsafe{(self.api.message_type)(raw)};
                 if matches!(kind,2|3)&&unsafe{(self.api.reply_serial)(raw)}==serial{
                     let m=Message{api:&self.api,raw};let sender=unsafe{ctext((self.api.sender)(raw))};
-                    if sender!=expected{continue;}if kind==3{return Err("D-Bus method rejected".into());}return args(&self.api,m.raw);
+                    if sender!=expected{continue;}if kind==3{
+                        // Keep the D-Bus error name: the advertising state machine
+                        // needs DoesNotExist / AlreadyExists to reconcile retries.
+                        let name=unsafe{ctext((self.api.error_name)(m.raw))};
+                        return Err(format!("D-Bus error {name}"));
+                    }return args(&self.api,m.raw);
                 }
                 let handled=state.handle(self,ipc,raw);unsafe{(self.api.unref)(raw);}handled?;
             }
@@ -463,10 +591,10 @@ impl Ipc{
 }
 
 struct State{selection:Selection,payload:Vec<u8>,power:i16,instance:u8,stopped:bool,closing:bool,slots:BTreeSet<(String,String)>,origin:Instant,wake_peer:Option<String>,
-    /// Set while we unregister the advertisement ourselves. BlueZ calls Release on
-    /// our object for that too, and that must not stop the worker: a projection is
-    /// running and only the discovery broadcast was meant to pause.
-    adv_release_expected:bool}
+    /// P1-2/P1-3: worker-side state of the HiCar discovery broadcast. BlueZ's
+    /// Release callback and the pause/resume requests both go through this one
+    /// state machine, so the worker never reports a state it has not confirmed.
+    adv:AdvMachine}
 impl State{
     fn properties(&self)->Arg{dict(vec![("Type",text("peripheral")),("Discoverable",Arg::Bool(true)),("LocalName",text("HelloCar")),("TxPower",Arg::I16(self.power)),("Instance",Arg::Byte(self.instance)),("ServiceData",dict(vec![(FDEE,Arg::Array("y".into(),self.payload.iter().copied().map(Arg::Byte).collect()))]))])}
     fn handle(&mut self,bus:&mut Bus,ipc:&mut Ipc,m:Msg)->Result<()>{
@@ -509,18 +637,24 @@ impl State{
             return bus.reject(m,"org.bluez.Error.Rejected");
         }
         if interface=="org.bluez.LEAdvertisement1"&&member=="Release"{
-            // Four cases share this callback:
-            //  - we unregisters ourselves to pause discovery while a projection runs
-            //    (adv_release_expected): keep the worker and the session alive;
-            //  - we are shutting down (closing): normal, nothing to do;
-            //  - BlueZ released the advertisement on its own (adapter reset, a second
-            //    advertiser taking the slot): the broadcast is gone behind our back, so
-            //    report it and let the owner decide — stopping the whole worker would
-            //    tear down a working projection;
-            //  - a Release while we believe advertising is on and no pause was asked
-            //    for is that same unexpected case.
-            if self.adv_release_expected||self.closing{return bus.reply(m,vec![]);}
-            let _=ipc.send(&json!({"event":"advertising_released_unexpectedly"}),None);
+            // Every Release means the registration is gone; the phase machine classifies
+            // it against what was last requested:
+            //  - Pausing/PauseUnknown: confirmation of the pause we asked for (BlueZ
+            //    5.66 only sends Release for BlueZ-initiated removals, not for our own
+            //    UnregisterAdvertisement, so this is defensive) — never "unexpected";
+            //  - On/Resuming/ResumeUnknown: BlueZ dropped the advertisement on its own
+            //    (adapter reset, Remove Advertising, client timeout): the broadcast is
+            //    off. Tell the owner, which decides whether a running projection or an
+            //    idle recovery follows; the worker keeps serving the session;
+            //  - Off/Paused: duplicate or late callback after a settled transition;
+            //  - closing: normal shutdown teardown.
+            if !self.closing{
+                match self.adv.on_release(){
+                    ReleaseEffect::PauseConfirmed=>{let _=ipc.send(&json!({"event":"advertising_pause_confirmed","method":self.adv.method.name()}),None);}
+                    ReleaseEffect::Unexpected=>{let _=ipc.send(&json!({"event":"advertising_released_unexpectedly","method":self.adv.method.name()}),None);}
+                    ReleaseEffect::Duplicate=>{}
+                }
+            }
             return bus.reply(m,vec![]);
         }
         if interface=="org.bluez.Profile1"{
@@ -548,7 +682,29 @@ impl State{
 
 #[derive(Serialize)]struct Offer{ssid:String,bssid:String,password:String,owner_ip:String,client_ip:String,frequency:u32,port:u16}
 /* user-space RFCOMM/SDP bridge: see hicar::user_rfcomm (hicar-rfcomm crate) */
-struct Radio{bus:Bus,state:State,ipc:Ipc,c:Config,device:Option<String>,connection:Option<String>,previous:Option<String>,offer:Option<Offer>,agent:bool,profile:bool,business:bool,advertisement:bool,adv_paused:bool,adv_method:&'static str,restore_connectable:bool,restore_bondable:bool,activated:bool,le_adv:bool,startup_cancelled:bool,startup_close_id:Option<Value>,reconnect_at:Instant,reconnect_attempts:u8,projection_active:bool,reconnect_allowed:bool,listeners:Option<Listeners>,business_connect:Option<(Dial,Instant)>,sdp_query:Option<UserSdpQuery>,control_connect:Option<(Dial,String)>}
+struct Radio{bus:Bus,state:State,ipc:Ipc,c:Config,device:Option<String>,connection:Option<String>,previous:Option<String>,offer:Option<Offer>,agent:bool,profile:bool,business:bool,restore_connectable:bool,restore_bondable:bool,activated:bool,startup_cancelled:bool,startup_close_id:Option<Value>,reconnect_at:Instant,reconnect_attempts:u8,projection_active:bool,reconnect_allowed:bool,listeners:Option<Listeners>,business_connect:Option<(Dial,Instant)>,sdp_query:Option<UserSdpQuery>,control_connect:Option<(Dial,String)>}
+/// D-Bus wait for the advertising register/unregister calls. The owner waits up to
+/// 2 s for an advertising IPC reply; 800 ms keeps a healthy worker reply inside that
+/// wait (P1-4 timeout boundary).
+const ADV_DBUS_TIMEOUT:Duration=Duration::from_millis(800);
+/// Classify a BlueZ call result for the advertising state machine. Only a D-Bus
+/// error reply is a definite rejection; a timeout is an unknown outcome; the
+/// idempotent answers DoesNotExist/AlreadyExists reconcile a retried request.
+fn classify_bluez_outcome(result:&Result<Vec<Arg>>)->AdvOutcome{
+    match result{
+        Ok(_)=>AdvOutcome::Ok,
+        Err(e) if e=="D-Bus method timeout"=>AdvOutcome::Timeout,
+        Err(e) if e.contains("DoesNotExist")=>AdvOutcome::Absent,
+        Err(e) if e.contains("AlreadyExists")=>AdvOutcome::Present,
+        Err(_)=>AdvOutcome::Rejected,
+    }
+}
+fn bluez_failure_reason(error:&str)->&str{
+    if error=="D-Bus method timeout"{return "timeout";}
+    if error.contains("DoesNotExist"){return "bluez_absent";}
+    if error.contains("AlreadyExists"){return "bluez_present";}
+    "rejected"
+}
 impl Radio{
     fn call(&mut self,d:&str,p:&str,i:&str,m:&str,a:Vec<Arg>,timeout:Duration)->Result<Vec<Arg>>{self.bus.call(&mut self.state,&mut self.ipc,d,p,i,m,a,timeout)}
     fn bluez(&mut self,p:&str,i:&str,m:&str,a:Vec<Arg>)->Result<Vec<Arg>>{self.call("org.bluez",p,i,m,a,Duration::from_secs(5))}
@@ -692,12 +848,12 @@ impl Radio{
         // ---- stage advertising_ready: BlueZ LE advertising, else raw HCI; both failing is fatal ----
         let p=self.c.adapter.clone();let mut method="bluez";
         match self.bluez(&p,"org.bluez.LEAdvertisingManager1","RegisterAdvertisement",vec![path(&format!("{ROOT}/advertisement")),dict(vec![])]){
-            Ok(_)=>{self.advertisement=true;self.adv_method="bluez";}
+            Ok(_)=>{self.state.adv.started(AdvMethod::Bluez);}
             Err(e)=>{
                 logerrln!("[radio] LE advertising via BlueZ unavailable: {e}; trying raw HCI LE advertising");
                 let adv=le_adv::build_adv_data("HelloCar",&self.state.payload);
                 match le_adv::start_advertising(self.index()?,&adv){
-                    Ok(_)=>{self.le_adv=true;self.adv_method="raw_hci";method="raw_hci";logerrln!("[radio] raw HCI LE advertising enabled ({} bytes)",adv.len());}
+                    Ok(_)=>{self.state.adv.started(AdvMethod::RawHci);method="raw_hci";logerrln!("[radio] raw HCI LE advertising enabled ({} bytes)",adv.len());}
                     Err(e2)=>{logerrln!("[radio] raw HCI LE advertising failed: {e2}");return self.fail_stage("advertising_ready","advertising_failed");}
                 }
             }
@@ -778,56 +934,97 @@ impl Radio{
     fn index(&self)->Result<u16>{self.c.adapter.rsplit("hci").next().ok_or("invalid adapter")?.parse().map_err(|_|"invalid adapter index".into())}
     /// Stop only the HiCar discovery broadcast, whichever path started it.
     ///
+    /// P1-2: success is reported only once the stop is confirmed (BlueZ reply,
+    /// raw-HCI Command Complete, or a Release callback). A rejected unregister
+    /// restores On; a timed-out one becomes PauseUnknown and only a reconciling
+    /// retry (BlueZ DoesNotExist answers "already unregistered"; raw HCI Command
+    /// Disallowed answers "already disabled") or a Release callback can confirm it.
     /// Nothing else is touched: the adapter stays powered, BlueZ keeps running, the
     /// P2P-GO hotspot and the user-space RFCOMM/SDP listeners stay up, and the
-    /// authenticated session keeps streaming. Pausing is recorded in `adv_paused` so
-    /// the BlueZ Release callback can tell our own unregistration from BlueZ dropping
-    /// the advertisement on its own.
+    /// authenticated session keeps streaming.
     fn pause_advertising(&mut self)->Result<&'static str>{
-        if self.adv_paused{return Ok(self.adv_method);}
-        if !self.advertisement&&!self.le_adv{return Err("advertising was never started".into());}
-        let method=if self.advertisement{"bluez"}else{"raw_hci"};
-        if self.advertisement{
-            // Unregistering makes BlueZ call Release on our object. Mark it expected
-            // first, otherwise that callback is treated as BlueZ dropping the
-            // advertisement and would stop the worker mid-projection.
-            self.adv_paused=true;
-            self.state.adv_release_expected=true;
-            self.call("org.bluez",&self.c.adapter.clone(),"org.bluez.LEAdvertisingManager1","UnregisterAdvertisement",vec![path(&format!("{ROOT}/advertisement"))],Duration::from_millis(800))?;
-            self.advertisement=false;
-        }else{
-            let index=self.index()?;
-            le_adv::stop_advertising(index)?;
-            self.adv_paused=true;
-        }
-        self.adv_method=method;
-        Ok(method)
+        let action=match self.state.adv.begin_pause(){Ok(a)=>a,Err(e)=>return Err(e.into())};
+        let outcome=match action{
+            AdvAction::None=>AdvOutcome::Ok,
+            AdvAction::BluezUnregister=>{
+                let result=self.call("org.bluez",&self.c.adapter.clone(),"org.bluez.LEAdvertisingManager1","UnregisterAdvertisement",vec![path(&format!("{ROOT}/advertisement"))],ADV_DBUS_TIMEOUT);
+                if let Err(error)=&result{logerrln!("[radio] LE advertising unregister failed: {}",bluez_failure_reason(error));}
+                classify_bluez_outcome(&result)
+            }
+            AdvAction::RawStop=>match self.index(){
+                Err(_)=>AdvOutcome::Rejected,
+                Ok(index)=>match le_adv::stop_advertising_within(index,le_adv::ADV_COMMAND_TIMEOUT){
+                    Ok(())=>AdvOutcome::Ok,
+                    // Command Disallowed on Enable(0): the controller was not advertising.
+                    Err(error) if error.is_disallowed()=>AdvOutcome::Absent,
+                    Err(le_adv::HciFailure::Timeout{..})=>{logerrln!("[radio] raw HCI advertising stop timed out");AdvOutcome::Timeout}
+                    Err(error)=>{logerrln!("[radio] raw HCI advertising stop failed: {error}");AdvOutcome::Rejected}
+                },
+            },
+            _=>return Err("advertising_state_invalid".into()),
+        };
+        match self.state.adv.finish_pause(outcome){Ok(method)=>Ok(method),Err(e)=>Err(e.into())}
     }
-    /// Restart the discovery broadcast on the path that originally started it, so a
-    /// resume never registers twice or leaves an orphan raw-HCI advertisement behind.
+    /// Restart the discovery broadcast on the path that originally started it.
+    ///
+    /// P1-4: a duplicate resume while it is already On does nothing (no second
+    /// registration). After a timed-out pause/resume the retry reconciles: BlueZ
+    /// answers AlreadyExists when the first register did take effect, and the
+    /// raw-HCI path first disables advertising (a late command may have succeeded)
+    /// before the bounded three-command start sequence runs again.
     fn resume_advertising(&mut self)->Result<&'static str>{
-        if !self.adv_paused{return Ok(self.adv_method);}
-        match self.adv_method{
-            "bluez"=>{
-                self.call("org.bluez",&self.c.adapter.clone(),"org.bluez.LEAdvertisingManager1","RegisterAdvertisement",vec![path(&format!("{ROOT}/advertisement")),dict(vec![])],Duration::from_millis(800))?;
-                self.advertisement=true;
-                self.state.adv_release_expected=false;
+        let reconcile=matches!(self.state.adv.phase,AdvPhase::PauseUnknown|AdvPhase::ResumeUnknown);
+        let action=match self.state.adv.begin_resume(){Ok(a)=>a,Err(e)=>return Err(e.into())};
+        let outcome=match action{
+            AdvAction::None=>AdvOutcome::Ok,
+            AdvAction::BluezRegister=>{
+                let result=self.call("org.bluez",&self.c.adapter.clone(),"org.bluez.LEAdvertisingManager1","RegisterAdvertisement",vec![path(&format!("{ROOT}/advertisement")),dict(vec![])],ADV_DBUS_TIMEOUT);
+                if let Err(error)=&result{logerrln!("[radio] LE advertising register failed: {}",bluez_failure_reason(error));}
+                classify_bluez_outcome(&result)
             }
-            _=>{
-                let index=self.index()?;
-                let adv=le_adv::build_adv_data("HelloCar",&self.state.payload);
-                le_adv::start_advertising(index,&adv)?;
-                self.le_adv=true;
-            }
-        }
-        self.adv_paused=false;
-        self.state.adv_release_expected=false;
-        Ok(self.adv_method)
+            AdvAction::RawStart=>match self.index(){
+                Err(_)=>AdvOutcome::Rejected,
+                Ok(index)=>{
+                    // One overall budget covers the reconciling disable AND the start
+                    // sequence: 1500 ms in total stays inside the owner's 2 s IPC wait.
+                    let deadline=Instant::now()+le_adv::ADV_START_BUDGET;
+                    let mut failed=None;
+                    if reconcile{
+                        // Drive the controller to a known-off state first; Command
+                        // Disallowed means it was already disabled.
+                        match le_adv::stop_advertising_within(index,le_adv::ADV_COMMAND_TIMEOUT){
+                            Ok(())|Err(le_adv::HciFailure::Status{status:0x0c,..})=>{}
+                            Err(le_adv::HciFailure::Timeout{..})=>failed=Some(AdvOutcome::Timeout),
+                            Err(_)=>{}
+                        }
+                    }
+                    match failed{
+                        Some(outcome)=>outcome,
+                        None=>{
+                            let budget=deadline.saturating_duration_since(Instant::now());
+                            if budget.is_zero(){AdvOutcome::Timeout}
+                            else{
+                                let adv=le_adv::build_adv_data("HelloCar",&self.state.payload);
+                                match le_adv::start_advertising_within(index,&adv,le_adv::ADV_COMMAND_TIMEOUT,budget){
+                                    Ok(())=>{logerrln!("[radio] raw HCI LE advertising enabled ({} bytes)",adv.len());AdvOutcome::Ok}
+                                    Err(le_adv::HciFailure::Timeout{..})=>{logerrln!("[radio] raw HCI LE advertising start timed out");AdvOutcome::Timeout}
+                                    Err(error)=>{logerrln!("[radio] raw HCI LE advertising start failed: {error}");AdvOutcome::Rejected}
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            _=>return Err("advertising_state_invalid".into()),
+        };
+        match self.state.adv.finish_resume(outcome){Ok(method)=>Ok(method),Err(e)=>Err(e.into())}
     }
     fn setting(&self,opcode:u16,mask:u32,enabled:bool,timeout:Duration)->Result<()>{let result=mgmt(self.index()?,opcode,&[u8::from(enabled)],timeout)?;if result.len()<4||(u32::from_le_bytes(result[..4].try_into().unwrap())&mask!=0)!=enabled{return Err("controller setting not applied".into());}Ok(())}
-    fn cleanup(&mut self,handoff:bool){self.state.closing=true;self.business_connect=None;self.sdp_query=None;self.control_connect=None;if let Some(l)=self.listeners.take(){l.stop();}if self.le_adv{self.le_adv=false;if let Ok(i)=self.index(){let _=le_adv::stop_advertising(i);}}
-        let registrations=[(self.advertisement,self.c.adapter.clone(),"org.bluez.LEAdvertisingManager1","UnregisterAdvertisement",format!("{ROOT}/advertisement")),(self.profile,"/org/bluez".into(),"org.bluez.ProfileManager1","UnregisterProfile",format!("{ROOT}/profile")),(self.business,"/org/bluez".into(),"org.bluez.ProfileManager1","UnregisterProfile",format!("{ROOT}/business")),(self.agent,"/org/bluez".into(),"org.bluez.AgentManager1","UnregisterAgent",format!("{ROOT}/agent"))];
-        self.advertisement=false;self.profile=false;self.business=false;self.agent=false;self.activated=false;
+    fn cleanup(&mut self,handoff:bool){self.state.closing=true;self.business_connect=None;self.sdp_query=None;self.control_connect=None;if let Some(l)=self.listeners.take(){l.stop();}
+        let adv_action=self.state.adv.shutdown();
+        if matches!(adv_action,AdvAction::RawStop){if let Ok(i)=self.index(){let _=le_adv::stop_advertising_within(i,le_adv::ADV_COMMAND_TIMEOUT);}}
+        let registrations=[(matches!(adv_action,AdvAction::BluezUnregister),self.c.adapter.clone(),"org.bluez.LEAdvertisingManager1","UnregisterAdvertisement",format!("{ROOT}/advertisement")),(self.profile,"/org/bluez".into(),"org.bluez.ProfileManager1","UnregisterProfile",format!("{ROOT}/profile")),(self.business,"/org/bluez".into(),"org.bluez.ProfileManager1","UnregisterProfile",format!("{ROOT}/business")),(self.agent,"/org/bluez".into(),"org.bluez.AgentManager1","UnregisterAgent",format!("{ROOT}/agent"))];
+        self.profile=false;self.business=false;self.agent=false;self.activated=false;
         for (active,p,i,m,arg) in registrations{if active{let _=self.call("org.bluez",&p,i,m,vec![path(&arg)],Duration::from_millis(500));}}
         if self.restore_bondable{self.restore_bondable=false;let _=self.setting(9,16,false,Duration::from_millis(500));}if self.restore_connectable{self.restore_connectable=false;let _=self.setting(7,2,false,Duration::from_millis(500));}
         let previous=self.previous.take();let device=self.device.take();
@@ -857,8 +1054,8 @@ pub fn run(fd:i32)->Result<()>{
     let until=Instant::now()+Duration::from_secs(15);let config=loop{if let Some(v)=ipc.receive()?{break v;}if Instant::now()>until{return Err("missing private radio configuration".into());}std::thread::sleep(Duration::from_millis(10));};
     if config.get("probe")==Some(&Value::Bool(true)){let argv0=std::env::args().next().unwrap_or_default();ipc.send(&json!({"ok":true,"probe":true,"worker":"radio-worker","argv0":argv0}),None)?;return Ok(());}
     let c:Config=serde_json::from_value(config.clone()).map_err(|_|"invalid radio configuration")?;validate(&c)?;
-    let state=State{selection:Selection::new(&c)?,payload:beacon(&c.model,c.sequence)?,power:c.tx_power,instance:0,stopped:false,closing:false,adv_release_expected:false,slots:BTreeSet::new(),origin:Instant::now(),wake_peer:c.peer.as_ref().or(c.reconnect_peer.as_ref()).map(|p|format!("{}/dev_{}",c.adapter,p.to_ascii_uppercase().replace(':',"_")))};
-    let bus=Bus::open()?;let mut radio=Radio{bus,state,ipc,c,device:None,connection:None,previous:None,offer:None,agent:false,profile:false,business:false,advertisement:false,adv_paused:false,adv_method:"none",restore_connectable:false,restore_bondable:false,activated:false,le_adv:false,startup_cancelled:false,startup_close_id:None,reconnect_at:Instant::now(),reconnect_attempts:0,projection_active:false,reconnect_allowed:false,listeners:None,business_connect:None,sdp_query:None,control_connect:None};
+    let state=State{selection:Selection::new(&c)?,payload:beacon(&c.model,c.sequence)?,power:c.tx_power,instance:0,stopped:false,closing:false,adv:AdvMachine::new(),slots:BTreeSet::new(),origin:Instant::now(),wake_peer:c.peer.as_ref().or(c.reconnect_peer.as_ref()).map(|p|format!("{}/dev_{}",c.adapter,p.to_ascii_uppercase().replace(':',"_")))};
+    let bus=Bus::open()?;let mut radio=Radio{bus,state,ipc,c,device:None,connection:None,previous:None,offer:None,agent:false,profile:false,business:false,restore_connectable:false,restore_bondable:false,activated:false,startup_cancelled:false,startup_close_id:None,reconnect_at:Instant::now(),reconnect_attempts:0,projection_active:false,reconnect_allowed:false,listeners:None,business_connect:None,sdp_query:None,control_connect:None};
     let result=(||{
         let address=match radio.prepare(){
             Ok(address)=>address,
@@ -880,7 +1077,7 @@ pub fn run(fd:i32)->Result<()>{
                     "projection"=>{radio.projection_active=v["active"].as_bool().ok_or("projection active flag required")?;
                         radio.state.selection.ble_window(radio.projection_active);
                         if !radio.projection_active{radio.reconnect_at=Instant::now();radio.reconnect_attempts=0;}Ok(json!({}))},
-                    "status"=>Ok(json!({"active":radio.activated,"streams":radio.state.slots.len(),"advertising_paused":radio.adv_paused,"advertising_method":radio.adv_method})),
+                    "status"=>Ok(json!({"active":radio.activated,"streams":radio.state.slots.len(),"advertising_paused":radio.state.adv.phase.paused(),"advertising_method":radio.state.adv.method.name(),"advertising_state":radio.state.adv.phase.name()})),
                     // Pause/resume only the HiCar discovery broadcast. Neither touches the
                     // adapter power, BlueZ, the hotspot, the RFCOMM/SDP listeners or the
                     // authenticated session, so a projection keeps running throughout.
@@ -888,14 +1085,14 @@ pub fn run(fd:i32)->Result<()>{
                         let reason=v["reason"].as_str().unwrap_or("projection");
                         match radio.pause_advertising(){
                             Ok(method)=>Ok(json!({"event":"advertising_paused","method":method,"reason":reason})),
-                            Err(e)=>Ok(json!({"event":"advertising_pause_failed","reason":e,"advertising_paused":radio.adv_paused})),
+                            Err(e)=>Ok(json!({"event":"advertising_pause_failed","reason":e,"advertising_paused":radio.state.adv.phase.paused(),"advertising_state":radio.state.adv.phase.name()})),
                         }
                     }
                     "advertising-resume"=>{
                         let reason=v["reason"].as_str().unwrap_or("session_gone");
                         match radio.resume_advertising(){
                             Ok(method)=>Ok(json!({"event":"advertising_resumed","method":method,"reason":reason})),
-                            Err(e)=>Ok(json!({"event":"advertising_resume_failed","reason":e,"advertising_paused":radio.adv_paused})),
+                            Err(e)=>Ok(json!({"event":"advertising_resume_failed","reason":e,"advertising_paused":radio.state.adv.phase.paused(),"advertising_state":radio.state.adv.phase.name()})),
                         }
                     }
                     "close"=>{radio.cleanup(radio.c.managed_handoff&&v["handoff"]==true);let _=radio.ipc.send(&json!({"id":v.get("id"),"ok":true,"closed":true}),None);break;},
@@ -914,6 +1111,155 @@ pub fn run(fd:i32)->Result<()>{
         if let Some(id)=radio.startup_close_id.take(){let _=radio.ipc.send(&json!({"id":id,"ok":true,"closed":true}),None);}
         Ok(())
     }else{result}
+}
+
+#[cfg(test)]
+mod adv_tests{
+    use super::*;
+    fn bluez_on()->AdvMachine{let mut m=AdvMachine::new();m.started(AdvMethod::Bluez);m}
+    fn raw_on()->AdvMachine{let mut m=AdvMachine::new();m.started(AdvMethod::RawHci);m}
+
+    #[test]fn bluez_pause_rejection_keeps_the_broadcast_on_and_does_not_fake_success(){
+        let mut m=bluez_on();
+        assert_eq!(m.begin_pause(),Ok(AdvAction::BluezUnregister));
+        assert_eq!(m.phase,AdvPhase::Pausing);
+        assert_eq!(m.finish_pause(AdvOutcome::Rejected),Err("advertising_pause_rejected"));
+        assert_eq!(m.phase,AdvPhase::On,"a rejected unregister leaves the advertisement registered");
+        // The next call really asks BlueZ again instead of returning a fake success.
+        assert_eq!(m.begin_pause(),Ok(AdvAction::BluezUnregister));
+    }
+
+    #[test]fn bluez_pause_timeout_is_unknown_until_the_late_release_confirms(){
+        let mut m=bluez_on();
+        m.begin_pause().unwrap();
+        assert_eq!(m.finish_pause(AdvOutcome::Timeout),Err("advertising_pause_timeout"));
+        assert_eq!(m.phase,AdvPhase::PauseUnknown,"a timeout must not claim the broadcast is paused");
+        assert!(!m.phase.paused());
+        // A late Release (the D-Bus call finished after the timeout) confirms it.
+        assert_eq!(m.on_release(),ReleaseEffect::PauseConfirmed);
+        assert_eq!(m.phase,AdvPhase::Paused);
+        assert_eq!(m.on_release(),ReleaseEffect::Duplicate,"a duplicate late callback is harmless");
+        // A retry while unknown is allowed and reconciles with DoesNotExist ...
+        let mut absent=bluez_on();absent.begin_pause().unwrap();absent.finish_pause(AdvOutcome::Timeout).unwrap_err();
+        assert_eq!(absent.begin_pause(),Ok(AdvAction::BluezUnregister));
+        assert_eq!(absent.finish_pause(AdvOutcome::Absent),Ok("bluez"));
+        assert_eq!(absent.phase,AdvPhase::Paused);
+        // ... or with a normal reply when BlueZ had not processed the first call yet.
+        let mut ok=bluez_on();ok.begin_pause().unwrap();ok.finish_pause(AdvOutcome::Timeout).unwrap_err();
+        assert_eq!(ok.begin_pause(),Ok(AdvAction::BluezUnregister));
+        assert_eq!(ok.finish_pause(AdvOutcome::Ok),Ok("bluez"));
+    }
+
+    #[test]fn bluez_release_during_the_unregister_call_confirms_even_if_the_call_times_out(){
+        let mut m=bluez_on();
+        assert_eq!(m.begin_pause(),Ok(AdvAction::BluezUnregister));
+        // BlueZ calls Release while UnregisterAdvertisement is still in flight.
+        assert_eq!(m.on_release(),ReleaseEffect::PauseConfirmed);
+        // The D-Bus reply is lost/times out, but the Release is definitive.
+        assert_eq!(m.finish_pause(AdvOutcome::Timeout),Ok("bluez"));
+        assert_eq!(m.phase,AdvPhase::Paused);
+    }
+
+    #[test]fn bluez_unexpected_release_is_off_and_recoverable_not_paused(){
+        let mut m=bluez_on();
+        assert_eq!(m.on_release(),ReleaseEffect::Unexpected);
+        assert_eq!(m.phase,AdvPhase::Off);
+        assert_eq!(m.on_release(),ReleaseEffect::Duplicate);
+        // Resume after an unexpected release registers again, then is idempotent.
+        assert_eq!(m.begin_resume(),Ok(AdvAction::BluezRegister));
+        assert_eq!(m.finish_resume(AdvOutcome::Ok),Ok("bluez"));
+        assert_eq!(m.phase,AdvPhase::On);
+        assert_eq!(m.begin_resume(),Ok(AdvAction::None),"a duplicate resume must not register twice");
+        // Pause while Off (already released) is satisfied without I/O.
+        let mut released=bluez_on();released.on_release();
+        assert_eq!(released.begin_pause(),Ok(AdvAction::None));
+        assert_eq!(released.finish_pause(AdvOutcome::Ok),Ok("bluez"));
+        assert_eq!(released.phase,AdvPhase::Paused);
+    }
+
+    #[test]fn bluez_release_while_resuming_does_not_report_success(){
+        let mut m=bluez_on();m.begin_pause().unwrap();m.finish_pause(AdvOutcome::Ok).unwrap();
+        assert_eq!(m.begin_resume(),Ok(AdvAction::BluezRegister));
+        assert_eq!(m.on_release(),ReleaseEffect::Unexpected);
+        assert_eq!(m.finish_resume(AdvOutcome::Ok),Err("advertising_released"),"a Release in flight voids the register");
+        assert_eq!(m.phase,AdvPhase::Off);
+    }
+
+    #[test]fn bluez_resume_timeout_reconciles_with_already_exists_and_rejection_restores_off(){
+        let mut m=bluez_on();m.begin_pause().unwrap();m.finish_pause(AdvOutcome::Ok).unwrap();
+        assert_eq!(m.begin_resume(),Ok(AdvAction::BluezRegister));
+        assert_eq!(m.finish_resume(AdvOutcome::Timeout),Err("advertising_resume_timeout"));
+        assert_eq!(m.phase,AdvPhase::ResumeUnknown);
+        // Retry: the first register did land, BlueZ answers AlreadyExists -> On.
+        assert_eq!(m.begin_resume(),Ok(AdvAction::BluezRegister));
+        assert_eq!(m.finish_resume(AdvOutcome::Present),Ok("bluez"));
+        assert_eq!(m.phase,AdvPhase::On);
+        // A rejected register restores Off so a later retry is possible.
+        let mut rejected=bluez_on();rejected.begin_pause().unwrap();rejected.finish_pause(AdvOutcome::Ok).unwrap();rejected.begin_resume().unwrap();
+        assert_eq!(rejected.finish_resume(AdvOutcome::Rejected),Err("advertising_resume_rejected"));
+        assert_eq!(rejected.phase,AdvPhase::Off);
+        assert_eq!(rejected.begin_resume(),Ok(AdvAction::BluezRegister));
+    }
+
+    #[test]
+    fn raw_hci_path_timeout_unknown_duplicate_and_reconcile(){
+        let mut m=raw_on();
+        // pause -> stop; a timeout stays unknown and never claims paused.
+        assert_eq!(m.begin_pause(),Ok(AdvAction::RawStop));
+        assert_eq!(m.finish_pause(AdvOutcome::Timeout),Err("advertising_pause_timeout"));
+        assert_eq!(m.phase,AdvPhase::PauseUnknown);
+        assert!(!m.phase.paused());
+        // retry pause -> stop again; Command Disallowed = already disabled -> Paused.
+        assert_eq!(m.begin_pause(),Ok(AdvAction::RawStop));
+        assert_eq!(m.finish_pause(AdvOutcome::Absent),Ok("raw_hci"));
+        assert_eq!(m.phase,AdvPhase::Paused);
+        // duplicate pause is a no-op.
+        assert_eq!(m.begin_pause(),Ok(AdvAction::None));
+        assert_eq!(m.finish_pause(AdvOutcome::Ok),Ok("raw_hci"));
+        // resume -> start; a timeout stays unknown; a retry is allowed (the radio
+        // worker disables advertising first when the phase is unknown).
+        assert_eq!(m.begin_resume(),Ok(AdvAction::RawStart));
+        assert_eq!(m.finish_resume(AdvOutcome::Timeout),Err("advertising_resume_timeout"));
+        assert_eq!(m.phase,AdvPhase::ResumeUnknown);
+        assert_eq!(m.begin_resume(),Ok(AdvAction::RawStart));
+        assert_eq!(m.finish_resume(AdvOutcome::Ok),Ok("raw_hci"));
+        assert_eq!(m.phase,AdvPhase::On);
+        // Once On, a duplicate resume sends no HCI command at all.
+        assert_eq!(m.begin_resume(),Ok(AdvAction::None));
+        // A rejected start goes back to Off.
+        let mut rejected=raw_on();rejected.begin_pause().unwrap();rejected.finish_pause(AdvOutcome::Ok).unwrap();rejected.begin_resume().unwrap();
+        assert_eq!(rejected.finish_resume(AdvOutcome::Rejected),Err("advertising_resume_rejected"));
+        assert_eq!(rejected.phase,AdvPhase::Off);
+    }
+
+    #[test]
+    fn pause_before_activation_is_not_started_and_shutdown_unregisters_only_when_needed(){
+        let mut fresh=AdvMachine::new();
+        assert_eq!(fresh.begin_pause(),Err("advertising_not_started"));
+        assert_eq!(fresh.begin_resume(),Err("advertising_not_started"));
+        let mut on=bluez_on();
+        assert_eq!(on.shutdown(),AdvAction::BluezUnregister);
+        assert_eq!(on.phase,AdvPhase::Off);
+        // paused or already released: nothing left to unregister.
+        let mut paused=bluez_on();paused.begin_pause().unwrap();paused.finish_pause(AdvOutcome::Ok).unwrap();
+        assert_eq!(paused.shutdown(),AdvAction::None);
+        let mut released=bluez_on();released.on_release();
+        assert_eq!(released.shutdown(),AdvAction::None);
+        let mut raw=raw_on();
+        assert_eq!(raw.shutdown(),AdvAction::RawStop);
+        let mut raw_off=raw_on();raw_off.begin_pause().unwrap();raw_off.finish_pause(AdvOutcome::Ok).unwrap();
+        assert_eq!(raw_off.shutdown(),AdvAction::None);
+    }
+
+    #[test]
+    fn bluez_call_results_are_classified_for_the_state_machine(){
+        assert_eq!(classify_bluez_outcome(&Ok(vec![])),AdvOutcome::Ok);
+        assert_eq!(classify_bluez_outcome(&Err("D-Bus method timeout".into())),AdvOutcome::Timeout);
+        assert_eq!(classify_bluez_outcome(&Err("D-Bus error org.bluez.Error.DoesNotExist".into())),AdvOutcome::Absent);
+        assert_eq!(classify_bluez_outcome(&Err("D-Bus error org.bluez.Error.AlreadyExists".into())),AdvOutcome::Present);
+        assert_eq!(classify_bluez_outcome(&Err("D-Bus error org.bluez.Error.Failed".into())),AdvOutcome::Rejected);
+        assert_eq!(classify_bluez_outcome(&Err("system D-Bus disconnected".into())),AdvOutcome::Rejected);
+    }
 }
 }
 pub fn run(fd:i32)->Result<()>{#[cfg(unix)]{linux::run(fd)}#[cfg(not(unix))]{let _=fd;Err("radio worker requires Linux/Unix".into())}}
