@@ -513,9 +513,26 @@ else:
         cleanup=True,parent_eof_cleanup=True,startup_close_cleanup=True,startup_eof_cleanup=True)))
 
 
+def l2cap_unavailable():
+    """ER6 activation binds an AF_BLUETOOTH L2CAP PSM 3 listener (user-space
+    RFCOMM). Hosted CI runners have no Bluetooth module, so that step cannot
+    run there: report an explicit skip instead of a failure or a fake pass."""
+    try:
+        probe=socket.socket(getattr(socket,'AF_BLUETOOTH',31),socket.SOCK_SEQPACKET,getattr(socket,'BTPROTO_L2CAP',0))
+    except OSError as error:
+        return str(error)
+    probe.close()
+    return None
+
+
 if __name__=='__main__':
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument('binary');parser.add_argument('--contracts-only',action='store_true')
     options=parser.parse_args();binary=str(Path(options.binary).resolve())
     contracts(binary)
-    if not options.contracts_only:asyncio.run(mock_bus(binary))
+    if not options.contracts_only:
+        reason=l2cap_unavailable()
+        if reason is not None:
+            print(json.dumps(dict(rust_radio_mock_bus='skipped',reason='AF_BLUETOOTH L2CAP socket unavailable: '+reason,hardware_accessed=False)))
+        else:
+            asyncio.run(mock_bus(binary))
