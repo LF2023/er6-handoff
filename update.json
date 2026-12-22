@@ -1,11 +1,11 @@
 {
   "schema": 1,
-  "version": 21,
-  "tag": "v21",
-  "file": "er6-hellocar-m3-20261222v21.tar.gz",
-  "url": "https://gitee.com/lf5949/er6car/releases/download/v21/er6-hellocar-m3-20261222v21.tar.gz",
-  "size": 13352299,
-  "sha256": "6ab597972e6cfeb2c5a49075911c33df123377ff6a72dad927689e1cfdcf0db8",
+  "version": 22,
+  "tag": "v22",
+  "file": "er6-hellocar-m3-20261222v22.tar.gz",
+  "url": "https://gitee.com/lf5949/er6car/releases/download/v22/er6-hellocar-m3-20261222v22.tar.gz",
+  "size": 13357660,
+  "sha256": "578a8b05e85c09dac90341ce94d8870718321d245e07623f46ebf63502b84cfb",
   "released": "2026-12-22",
-  "notes": "hicar-consumer: read-only log HTTP page on the car LAN (default port 8090: / lists logs, /log?f=consumer.log shows last 48KB; HELLOCAR_LOG_PORT overrides, 0 disables)"
+  "notes": "log HTTP page: add /download (alias /logs.txt) bundled plain-text attachment er6-logs.txt with the 6 log tails (48KB each); index page link"
 }
