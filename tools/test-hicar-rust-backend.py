@@ -99,12 +99,21 @@ class Harness:
         self.events = []
         # (monotonic arrival time, event name, value) for real-time assertions.
         self.event_stamps = []
+        # (monotonic send time, IPC message) for exact private-radio ordering.
+        self.radio_sends = []
         self.errors = queue.Queue()
         self.stopping = threading.Event()
         self.radio_lock = threading.Lock()
         self.adv_paused = False
         self.adv_pause_fails = False
         self.adv_resume_fails = False
+        # Ambiguous pause: the radio is actually closed, but its IPC reply says
+        # pause_unknown / not paused, as can happen after a BlueZ timeout.
+        self.adv_pause_timeout_closed = False
+        self.end_projection_on_pause_timeout = False
+        # An unexpected Release is delivered before each failed resume reply.
+        self.adv_resume_release_then_fail = False
+        self.radio_replies = []
         # Radio-response shaping for timeout / late-success and main-loop stall tests.
         self.adv_pause_delay = 0.0
         self.adv_resume_delay = 0.0
@@ -207,6 +216,7 @@ class Harness:
 
     def send_radio(self, value, fd=None):
         with self.radio_lock:
+            self.radio_sends.append((time.monotonic(), dict(value)))
             ancillary = [] if fd is None else [(socket.SOL_SOCKET, socket.SCM_RIGHTS,
                                                array.array('i', [fd]))]
             self.radio.sendmsg([json.dumps(value).encode()], ancillary)
@@ -244,7 +254,16 @@ class Harness:
             elif operation == "advertising-pause":
                 if self.adv_pause_delay:
                     time.sleep(self.adv_pause_delay)
-                if self.adv_pause_fails:
+                if self.adv_pause_timeout_closed:
+                    self.adv_paused = True
+                    self.adv_state = 'closed'
+                    if self.end_projection_on_pause_timeout:
+                        # Mark the genuine stream end before replying so this test
+                        # cannot race the owner's 1 s pause retry.
+                        self.media_state.ended.set()
+                    result.update(event="advertising_pause_failed", reason="advertising_pause_timeout",
+                                  advertising_paused=False, advertising_state="pause_unknown")
+                elif self.adv_pause_fails:
                     result.update(event="advertising_pause_failed", reason="advertising_pause_rejected", advertising_paused=self.adv_paused)
                 else:
                     self.adv_paused = True
@@ -258,7 +277,17 @@ class Harness:
             elif operation == "advertising-resume":
                 if self.adv_resume_delay:
                     time.sleep(self.adv_resume_delay)
-                if self.adv_resume_fails:
+                if self.adv_resume_release_then_fail:
+                    self.adv_paused = False
+                    self.adv_state = 'off'
+                    # Preserve the real worker ordering: unsolicited Release first,
+                    # followed by this request's reply using its original id. The real
+                    # worker tags the Release with the resume request id it voids.
+                    self.send_radio({'event': 'advertising_released_unexpectedly', 'method': self.adv_method,
+                                     'resume_request_id': value['id']})
+                    result.update(event="advertising_resume_failed", reason="advertising_released",
+                                  advertising_paused=False, advertising_state="off")
+                elif self.adv_resume_fails:
                     result.update(event="advertising_resume_failed", reason="advertising_resume_rejected", advertising_paused=self.adv_paused)
                 else:
                     self.adv_paused = False
@@ -271,6 +300,7 @@ class Harness:
             elif operation == "status":
                 result.update(advertising_paused=self.adv_paused, advertising_method=self.adv_method, advertising_state=self.adv_state)
             if operation=='close':self.radio_handoff=value.get('handoff',False)
+            self.radio_replies.append((time.monotonic(), operation, value.get('id'), dict(result)))
             self.send_radio(result)
             if operation == 'close':
                 return
@@ -436,14 +466,17 @@ class Harness:
             if remote: remote.close()
             self.fail_auth = previous
 
-    def project(self):
+    def project(self, wait_active=True):
         endpoint = socket.create_connection(('127.0.0.1', self.base + 2), 2)
         endpoint.settimeout(2)
         self.sockets.append(endpoint)
         assert exact(endpoint, 4) == b'INIT'
         before = sum(1 for value in self.event('bridge_stats') if value.get('active'))
         endpoint.sendall(b'VALID')
-        self.wait(lambda: sum(1 for value in self.event('bridge_stats') if value.get('active')) > before)
+        if wait_active:
+            self.wait(lambda: sum(1 for value in self.event('bridge_stats') if value.get('active')) > before)
+        else:
+            self.wait(lambda: ('radio', 'advertising-pause') in self.trace)
         return endpoint
 
     def close(self):
@@ -486,6 +519,145 @@ def event_times(h, name):
 
 def wait_until(h, deadline, seconds=None):
     h.wait(lambda: time.monotonic() >= deadline, seconds=seconds or max(1.0, deadline - time.monotonic() + 1.0))
+
+
+def test_pause_timeout_closed_before_projection_end(binary):
+    # The worker has really closed advertising, even though its failed reply says
+    # pause_unknown / advertising_paused=false. Ending before the retry must still
+    # arm the full 10 s recovery timer and reopen once; never send Release.
+    os.environ['HELLOCAR_ADV_RESUME_DELAY_SECS'] = '10'
+    uncertain = Harness(binary)
+    uncertain.adv_pause_timeout_closed = True
+    uncertain.end_projection_on_pause_timeout = True
+    try:
+        uncertain.authenticate()
+        releases_before = uncertain.trace.count(('radio', 'release'))
+        uncertain.project(wait_active=False)
+        uncertain.wait(lambda: bool(uncertain.event('advertising_pause_failed')), seconds=5)
+        failed = uncertain.event('advertising_pause_failed')[-1]
+        assert failed.get('reason') == 'advertising_pause_timeout', failed
+        pause_replies = [reply for _, op, _, reply in uncertain.radio_replies if op == 'advertising-pause']
+        assert len(pause_replies) == 1, pause_replies
+        assert pause_replies[0].get('advertising_state') == 'pause_unknown', pause_replies[0]
+        assert pause_replies[0].get('advertising_paused') is False, pause_replies[0]
+        assert uncertain.adv_paused and uncertain.adv_state == 'closed', 'mock radio actually closed advertising'
+        uncertain.wait(lambda: bool(uncertain.event('hisight_closed')), seconds=5)
+        uncertain.wait(lambda: bool(uncertain.event('advertising_resume_scheduled')), seconds=5)
+        t_end = event_times(uncertain, 'hisight_closed')[-1]
+        t_sched = event_times(uncertain, 'advertising_resume_scheduled')[-1]
+        assert t_sched >= t_end
+        assert uncertain.event('advertising_resume_scheduled')[-1].get('delay') == 10
+        assert pause_requests(uncertain) == 1, f'ended before a retry: {pause_requests(uncertain)} pause requests'
+        assert uncertain.trace.count(('radio', 'release')) == releases_before, 'no Release after the ambiguous pause'
+        uncertain.wait(lambda: bool(uncertain.event('advertising_resumed')), seconds=12)
+        t_resume = event_times(uncertain, 'advertising_resumed')[-1]
+        assert 9.7 <= t_resume - t_sched <= 11.5, f'reopened {t_resume - t_sched:.3f} s after projection end'
+        wait_until(uncertain, t_sched + 13.25, 5)
+        assert time.monotonic() - t_sched >= 13.25
+        assert resume_requests(uncertain) == 1 and len(uncertain.event('advertising_resumed')) == 1
+        assert not uncertain.adv_paused and uncertain.adv_state == 'on'
+        assert pause_requests(uncertain) == 1 and uncertain.trace.count(('radio', 'release')) == releases_before
+        assert uncertain.process.poll() is None, 'recovery must keep the backend alive'
+    finally:
+        uncertain.close()
+        os.environ.pop('HELLOCAR_ADV_RESUME_DELAY_SECS', None)
+    uncertain.check()
+
+
+def test_resume_release_failure_is_bounded_and_resets_on_new_projection(binary):
+    # Every resume first loses advertising unexpectedly, then the same request id
+    # receives an advertising_released/off failure. One recovery cycle is bounded
+    # at three; a later real projection end gets a fresh three-attempt budget.
+    os.environ['HELLOCAR_ADV_RESUME_DELAY_SECS'] = '1'
+    retry = Harness(binary, media_count=2)
+    retry.adv_resume_release_then_fail = True
+    try:
+        retry.authenticate()
+        retry.project()
+        retry.wait(lambda: bool(retry.event('advertising_paused')), seconds=5)
+        retry.ended.set()
+        retry.wait(lambda: len(retry.event('advertising_resume_abandoned')) == 1, seconds=20)
+        assert retry.process.poll() is None and not retry.event('advertising_resumed')
+        assert resume_requests(retry) == 3, f'first cycle must stop at three requests, got {resume_requests(retry)}'
+        assert len(retry.event('advertising_resume_failed')) == 3
+        # The third Release arrives after the third failure has already been counted
+        # and abandoned; the owner reports it as already counted and does not re-arm.
+        retry.wait(lambda: len(retry.event('advertising_released_unexpectedly')) == 3, seconds=3)
+        first_replies = [(rid, reply) for _, op, rid, reply in retry.radio_replies if op == 'advertising-resume']
+        assert len(first_replies) == 3, first_replies
+        assert all(rid is not None and reply.get('event') == 'advertising_resume_failed'
+                   and reply.get('reason') == 'advertising_released'
+                   and reply.get('advertising_paused') is False
+                   and reply.get('advertising_state') == 'off' for rid, reply in first_replies), first_replies
+        release_times = event_times(retry, 'advertising_released_unexpectedly')
+        fail_times = event_times(retry, 'advertising_resume_failed')
+        assert len(release_times) == len(fail_times) == 3
+        ordered_sends = [(sent_at, value) for sent_at, value in retry.radio_sends
+                         if value.get('event') in ('advertising_released_unexpectedly',
+                                                   'advertising_resume_failed')]
+        assert len(ordered_sends) == 6, ordered_sends
+        for index, (release, failed) in enumerate(zip(ordered_sends[::2], ordered_sends[1::2])):
+            assert release[1].get('event') == 'advertising_released_unexpectedly'
+            assert failed[1].get('event') == 'advertising_resume_failed'
+            assert failed[1].get('id') == first_replies[index][0], (failed, first_replies[index])
+            assert release[0] < failed[0], f'worker sent response before Release: {release} / {failed}'
+        assert not retry.adv_paused and retry.adv_state == 'off', 'radio remains physically off after the failed resume'
+        first_abandoned = event_times(retry, 'advertising_resume_abandoned')[-1]
+        wait_until(retry, first_abandoned + 1.2, 3)
+        assert resume_requests(retry) == 3, 'no fourth request after first abandonment'
+
+        # An actual new projection (not another release) clears the per-cycle cap.
+        retry.authenticate()
+        retry.project()
+        retry.wait(lambda: retry.media_state is retry.media_states[1] and
+                   retry.event('bridge_stats')[-1].get('active') is True, seconds=5)
+        retry.ended.set()
+        retry.wait(lambda: len(retry.event('advertising_resume_abandoned')) == 2, seconds=20)
+        assert len(retry.event('advertising_resume_scheduled')) == 2
+        assert resume_requests(retry) == 6, f'new projection end must get three fresh attempts, got {resume_requests(retry)}'
+        assert len(retry.event('advertising_resume_failed')) == 6
+        retry.wait(lambda: len(retry.event('advertising_released_unexpectedly')) == 6, seconds=3)
+        assert retry.process.poll() is None and not retry.event('advertising_resumed')
+        second_abandoned = event_times(retry, 'advertising_resume_abandoned')[-1]
+        wait_until(retry, second_abandoned + 1.2, 3)
+        assert resume_requests(retry) == 6, 'no seventh request after the fresh cycle is abandoned'
+    finally:
+        retry.close()
+        os.environ.pop('HELLOCAR_ADV_RESUME_DELAY_SECS', None)
+    retry.check()
+
+
+def test_pause_switch_off_recovers_release_during_projection(binary):
+    # With pause disabled, a BlueZ Release while projecting still needs a 1 s
+    # reopen; the projection stays alive. The enabled-switch behavior remains
+    # covered by the existing proj_release test below.
+    os.environ['HELLOCAR_PAUSE_ADV_ON_PROJECTION'] = '0'
+    os.environ['HELLOCAR_ADV_RESUME_DELAY_SECS'] = '1'
+    off_active_release = Harness(binary)
+    try:
+        off_active_release.authenticate()
+        off_active_release.project()
+        off_active_release.wait(lambda: any(v.get('active') for v in off_active_release.event('bridge_stats')), seconds=5)
+        assert pause_requests(off_active_release) == 0 and not off_active_release.event('advertising_paused')
+        t_release = time.monotonic()
+        off_active_release.adv_paused = True
+        off_active_release.adv_state = 'off'
+        off_active_release.send_radio({'event': 'advertising_released_unexpectedly', 'method': 'bluez'})
+        off_active_release.wait(lambda: bool(off_active_release.event('advertising_released_unexpectedly')), seconds=3)
+        off_active_release.wait(lambda: bool(off_active_release.event('advertising_resumed')), seconds=5)
+        t_resume = event_times(off_active_release, 'advertising_resumed')[-1]
+        assert 0.8 <= t_resume - t_release <= 3.0, f'opened {t_resume - t_release:.3f} s after unexpected Release'
+        assert off_active_release.event('advertising_resume_scheduled')[-1].get('delay') == 1
+        assert resume_requests(off_active_release) == 1
+        assert not off_active_release.adv_paused and off_active_release.adv_state == 'on'
+        assert not off_active_release.event('hisight_closed')
+        assert off_active_release.event('bridge_stats')[-1].get('active') is True
+        assert off_active_release.process.poll() is None
+    finally:
+        off_active_release.close()
+        os.environ.pop('HELLOCAR_PAUSE_ADV_ON_PROJECTION', None)
+        os.environ.pop('HELLOCAR_ADV_RESUME_DELAY_SECS', None)
+    off_active_release.check()
 
 
 def run_advertising_tests(binary):
@@ -923,6 +1095,10 @@ def run_advertising_tests(binary):
     finally:
         stalled.close()
     stalled.check()
+
+    test_pause_timeout_closed_before_projection_end(binary)
+    test_resume_release_failure_is_bounded_and_resets_on_new_projection(binary)
+    test_pause_switch_off_recovers_release_during_projection(binary)
 
 
 def run(binary):

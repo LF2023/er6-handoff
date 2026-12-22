@@ -594,7 +594,12 @@ struct State{selection:Selection,payload:Vec<u8>,power:i16,instance:u8,stopped:b
     /// P1-2/P1-3: worker-side state of the HiCar discovery broadcast. BlueZ's
     /// Release callback and the pause/resume requests both go through this one
     /// state machine, so the worker never reports a state it has not confirmed.
-    adv:AdvMachine}
+    adv:AdvMachine,
+    /// Issue #2 B: the owner request id of the advertising-resume that is in flight
+    /// or whose outcome is unknown. A BlueZ Release that voids it carries this id so
+    /// the owner can match the event to the failure it already counted. The RPC id
+    /// itself is not reused: Radio::call would treat a matching id as the reply.
+    resume_request_id:Option<u64>}
 impl State{
     fn properties(&self)->Arg{dict(vec![("Type",text("peripheral")),("Discoverable",Arg::Bool(true)),("LocalName",text("HelloCar")),("TxPower",Arg::I16(self.power)),("Instance",Arg::Byte(self.instance)),("ServiceData",dict(vec![(FDEE,Arg::Array("y".into(),self.payload.iter().copied().map(Arg::Byte).collect()))]))])}
     fn handle(&mut self,bus:&mut Bus,ipc:&mut Ipc,m:Msg)->Result<()>{
@@ -651,7 +656,14 @@ impl State{
             if !self.closing{
                 match self.adv.on_release(){
                     ReleaseEffect::PauseConfirmed=>{let _=ipc.send(&json!({"event":"advertising_pause_confirmed","method":self.adv.method.name()}),None);}
-                    ReleaseEffect::Unexpected=>{let _=ipc.send(&json!({"event":"advertising_released_unexpectedly","method":self.adv.method.name()}),None);}
+                    // Issue #2 B: a Release that voids a resume carries that resume's
+                    // request id, so the owner counts it once with the failure reply.
+                    ReleaseEffect::Unexpected=>{
+                        // A Release from On (no resume in flight or pending) is a plain
+                        // unexpected loss: the owner starts a fresh recovery for it.
+                        let resume_request_id=self.resume_request_id.take();
+                        let _=ipc.send(&json!({"event":"advertising_released_unexpectedly","method":self.adv.method.name(),"resume_request_id":resume_request_id}),None);
+                    }
                     ReleaseEffect::Duplicate=>{}
                 }
             }
@@ -972,9 +984,13 @@ impl Radio{
     /// answers AlreadyExists when the first register did take effect, and the
     /// raw-HCI path first disables advertising (a late command may have succeeded)
     /// before the bounded three-command start sequence runs again.
-    fn resume_advertising(&mut self)->Result<&'static str>{
+    fn resume_advertising(&mut self,request_id:u64)->Result<&'static str>{
         let reconcile=matches!(self.state.adv.phase,AdvPhase::PauseUnknown|AdvPhase::ResumeUnknown);
         let action=match self.state.adv.begin_resume(){Ok(a)=>a,Err(e)=>return Err(e.into())};
+        // From here until the outcome is confirmed this request id identifies the
+        // attempt: a Release that voids it is reported with it (issue #2 B). An
+        // unknown (timed-out) outcome keeps the id so a late Release is matched too.
+        self.state.resume_request_id=Some(request_id);
         let outcome=match action{
             AdvAction::None=>AdvOutcome::Ok,
             AdvAction::BluezRegister=>{
@@ -1017,7 +1033,11 @@ impl Radio{
             },
             _=>return Err("advertising_state_invalid".into()),
         };
-        match self.state.adv.finish_resume(outcome){Ok(method)=>Ok(method),Err(e)=>Err(e.into())}
+        let result=self.state.adv.finish_resume(outcome);
+        // A settled outcome (confirmed on, rejected to off, or released) ends the
+        // association; only ResumeUnknown keeps it for a late Release.
+        if self.state.adv.phase!=AdvPhase::ResumeUnknown{self.state.resume_request_id=None;}
+        result.map_err(|e|e.into())
     }
     fn setting(&self,opcode:u16,mask:u32,enabled:bool,timeout:Duration)->Result<()>{let result=mgmt(self.index()?,opcode,&[u8::from(enabled)],timeout)?;if result.len()<4||(u32::from_le_bytes(result[..4].try_into().unwrap())&mask!=0)!=enabled{return Err("controller setting not applied".into());}Ok(())}
     fn cleanup(&mut self,handoff:bool){self.state.closing=true;self.business_connect=None;self.sdp_query=None;self.control_connect=None;if let Some(l)=self.listeners.take(){l.stop();}
@@ -1054,7 +1074,7 @@ pub fn run(fd:i32)->Result<()>{
     let until=Instant::now()+Duration::from_secs(15);let config=loop{if let Some(v)=ipc.receive()?{break v;}if Instant::now()>until{return Err("missing private radio configuration".into());}std::thread::sleep(Duration::from_millis(10));};
     if config.get("probe")==Some(&Value::Bool(true)){let argv0=std::env::args().next().unwrap_or_default();ipc.send(&json!({"ok":true,"probe":true,"worker":"radio-worker","argv0":argv0}),None)?;return Ok(());}
     let c:Config=serde_json::from_value(config.clone()).map_err(|_|"invalid radio configuration")?;validate(&c)?;
-    let state=State{selection:Selection::new(&c)?,payload:beacon(&c.model,c.sequence)?,power:c.tx_power,instance:0,stopped:false,closing:false,adv:AdvMachine::new(),slots:BTreeSet::new(),origin:Instant::now(),wake_peer:c.peer.as_ref().or(c.reconnect_peer.as_ref()).map(|p|format!("{}/dev_{}",c.adapter,p.to_ascii_uppercase().replace(':',"_")))};
+    let state=State{selection:Selection::new(&c)?,payload:beacon(&c.model,c.sequence)?,power:c.tx_power,instance:0,stopped:false,closing:false,adv:AdvMachine::new(),resume_request_id:None,slots:BTreeSet::new(),origin:Instant::now(),wake_peer:c.peer.as_ref().or(c.reconnect_peer.as_ref()).map(|p|format!("{}/dev_{}",c.adapter,p.to_ascii_uppercase().replace(':',"_")))};
     let bus=Bus::open()?;let mut radio=Radio{bus,state,ipc,c,device:None,connection:None,previous:None,offer:None,agent:false,profile:false,business:false,restore_connectable:false,restore_bondable:false,activated:false,startup_cancelled:false,startup_close_id:None,reconnect_at:Instant::now(),reconnect_attempts:0,projection_active:false,reconnect_allowed:false,listeners:None,business_connect:None,sdp_query:None,control_connect:None};
     let result=(||{
         let address=match radio.prepare(){
@@ -1090,7 +1110,7 @@ pub fn run(fd:i32)->Result<()>{
                     }
                     "advertising-resume"=>{
                         let reason=v["reason"].as_str().unwrap_or("session_gone");
-                        match radio.resume_advertising(){
+                        match radio.resume_advertising(v["id"].as_u64().unwrap_or(0)){
                             Ok(method)=>Ok(json!({"event":"advertising_resumed","method":method,"reason":reason})),
                             Err(e)=>Ok(json!({"event":"advertising_resume_failed","reason":e,"advertising_paused":radio.state.adv.phase.paused(),"advertising_state":radio.state.adv.phase.name()})),
                         }

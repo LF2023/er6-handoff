@@ -518,6 +518,18 @@ struct Owner{config:Config,radio:Radio,worker:Rpc,media:Option<Rpc>,channels:Vec
     adv_resume_at:Option<Instant>,
     /// Bounded retries after a failed resume (no fast infinite retry).
     adv_resume_failures:u32,
+    /// Issue #2 A: the last pause request ended without a confirmed outcome
+    /// (`advertising_pause_timeout`, worker phase `pause_unknown`). The broadcast may
+    /// already be off, so the idle recovery must still run at the deadline instead of
+    /// waiting for a confirmation that BlueZ 5.66 never sends for our own Unregister.
+    /// Never set by a definite rejection (the broadcast is then known to be on).
+    adv_pause_unknown:bool,
+    /// Issue #2 B: resume request ids whose failure this recovery cycle already
+    /// counted. A worker Release event that belongs to one of them is the same
+    /// failure seen twice (the event is queued while Radio::call waits, so it is
+    /// attached after the reply), and must not re-arm the countdown or reset the
+    /// three-attempt budget. Unrelated Release events still start a fresh recovery.
+    adv_counted_resume_ids:VecDeque<u64>,
     /// P0-1: live qualification of the *current* projection. Set by the same events
     /// that log session_established / media_received, cleared when the projection
     /// really ends (stop_projection / next_epoch); stage_bits is a log marker only.
@@ -564,7 +576,7 @@ impl Owner{
         let preauth=config.test&&config.test_preauth;let mock_media_expected=config.test&&(config.fds[2].is_some()||!config.extra_media_fds.is_empty());
         let mut mock_media=VecDeque::new();if config.test{if let Some(fd)=config.fds[2]{mock_media.push_back(fd);}mock_media.extend(config.extra_media_fds.iter().copied());}
         Ok(Self{mock_media,config,radio,worker,media:None,channels:vec![],listeners,offer,address,own,local,peer_ip,base,
-            auth:None,authenticated:preauth,key:if preauth{vec![3u8;16]}else{vec![]},epoch:0,audio_services:AudioServices::default(),return_projection:0,video_set:false,clock_set:false,last_stats:Instant::now(),last_poll:Instant::now(),closing:false,stage_bits:0,offered_peer_ip:peer_ip,peer_bound:false,mock_media_expected,mic_consumer_stage:String::new(),adv_paused:false,adv_resume_at:None,adv_resume_failures:0,session_live:false,media_live:false,adv_projection_handled:false,adv_pause_failures:0,adv_pause_retry_at:None,adv_shutdown:false})
+            auth:None,authenticated:preauth,key:if preauth{vec![3u8;16]}else{vec![]},epoch:0,audio_services:AudioServices::default(),return_projection:0,video_set:false,clock_set:false,last_stats:Instant::now(),last_poll:Instant::now(),closing:false,stage_bits:0,offered_peer_ip:peer_ip,peer_bound:false,mock_media_expected,mic_consumer_stage:String::new(),adv_paused:false,adv_resume_at:None,adv_resume_failures:0,adv_pause_unknown:false,adv_counted_resume_ids:VecDeque::new(),session_live:false,media_live:false,adv_projection_handled:false,adv_pause_failures:0,adv_pause_retry_at:None,adv_shutdown:false})
     }
     fn next_epoch(&mut self)->Result<()>{self.epoch=self.epoch.checked_add(1).ok_or("projection epoch exhausted")?;self.stage_bits=0;self.session_live=false;self.media_live=false;self.adv_projection_handled=false;self.adv_pause_failures=0;self.adv_pause_retry_at=None;Ok(())}
     /// Emit a staged readiness event at most once per projection epoch.
@@ -609,7 +621,7 @@ impl Owner{
             Some("advertising_started")=>{emit(json!({"event":"advertising_started","session_epoch":self.epoch,"method":v["method"]}));}
             // P1-2/P1-3: worker-side broadcast transitions reported outside a reply.
             Some("advertising_pause_confirmed")=>{self.advertising_paused_confirmed(v["method"].clone(),true);}
-            Some("advertising_released_unexpectedly")=>{self.advertising_released(v["method"].clone());}
+            Some("advertising_released_unexpectedly")=>{self.advertising_released(v["method"].clone(),v.get("resume_request_id").and_then(Value::as_u64));}
             // P1-4: late replies to advertising requests whose 2 s owner wait expired
             // while the worker finished afterwards. They still carry the request id.
             // Late failures are ignored: the timeout already counted as the failure.
@@ -617,7 +629,7 @@ impl Owner{
             Some("advertising_resumed") if v.get("id").is_some()=>{
                 if self.adv_shutdown{return Ok(());}
                 if self.adv_paused{
-                    self.adv_paused=false;self.adv_resume_failures=0;self.adv_resume_at=None;
+                    self.adv_paused=false;self.adv_pause_unknown=false;self.adv_resume_failures=0;self.adv_resume_at=None;self.adv_counted_resume_ids.clear();
                     emit(json!({"event":"advertising_resumed","session_epoch":self.epoch,"method":v["method"],"late":true}));
                     // A qualified projection that believed the broadcast was still
                     // paused must ask for the pause again now that it is back on.
@@ -784,7 +796,7 @@ impl Owner{
     /// (P1-2/P1-4). Idempotent: a second confirmation changes nothing.
     fn advertising_paused_confirmed(&mut self,method:Value,late:bool){
         if self.adv_shutdown||self.adv_paused{return;}
-        self.adv_paused=true;self.adv_pause_failures=0;self.adv_pause_retry_at=None;
+        self.adv_paused=true;self.adv_pause_unknown=false;self.adv_pause_failures=0;self.adv_pause_retry_at=None;
         self.adv_resume_failures=0;
         emit(json!({"event":"advertising_paused","session_epoch":self.epoch,"method":method,"late":late}));
         if projection_active(self.authenticated,self.session_live,self.media_live){
@@ -798,17 +810,30 @@ impl Owner{
     }
     /// BlueZ released the advertisement on its own (P1-3). The worker has already
     /// marked the broadcast off; unify the owner state and decide what follows.
-    fn advertising_released(&mut self,method:Value){
-        emit(json!({"event":"advertising_released_unexpectedly","session_epoch":self.epoch,"method":method}));
+    fn advertising_released(&mut self,method:Value,resume_request_id:Option<u64>){
+        let already_counted=resume_request_id.is_some_and(|id|self.adv_counted_resume_ids.contains(&id));
+        emit(json!({"event":"advertising_released_unexpectedly","session_epoch":self.epoch,"method":method,"resume_request_id":resume_request_id,"already_counted":already_counted}));
         if self.adv_shutdown{return;}
+        // The worker's view is authoritative: the broadcast is off whatever the
+        // owner believed (confirmed paused, or an unconfirmed pause whose outcome
+        // was unknown — issue #2 A). Definite knowledge now; clear the unknown flag.
         self.adv_paused=true;
+        self.adv_pause_unknown=false;
         self.adv_pause_failures=0;self.adv_pause_retry_at=None;
-        if projection_active(self.authenticated,self.session_live,self.media_live){
+        if already_counted{
+            // Issue #2 B: this Release belongs to a resume attempt whose failure the
+            // owner already counted (the event was queued behind the RPC reply). It
+            // must neither reset the budget nor re-arm the countdown: after the
+            // third failure that re-arm produced a fourth request.
+            return;
+        }
+        if self.config.pause_adv_on_projection&&projection_active(self.authenticated,self.session_live,self.media_live){
             // The broadcast is already off for this running projection: its pause
             // is settled; the countdown starts when the projection really ends.
             self.adv_projection_handled=true;
         }else{
-            // Idle: schedule the recovery so the discovery broadcast comes back.
+            // Idle, or the pause feature is off (issue #2 C): the discovery
+            // broadcast has to come back even while the projection keeps running.
             self.schedule_advertising_resume();
         }
     }
@@ -829,6 +854,7 @@ impl Owner{
             emit(json!({"event":"advertising_resume_cancelled","session_epoch":self.epoch,"reason":"new_projection"}));
         }
         self.adv_resume_failures=0;
+        self.adv_counted_resume_ids.clear();
         if self.adv_paused{
             // Already paused (the previous projection ended during its countdown, or
             // an unexpected Release turned the broadcast off): nothing to send.
@@ -840,18 +866,24 @@ impl Owner{
         emit(json!({"event":"advertising_pause_requested","session_epoch":self.epoch}));
         match self.advertising_call("advertising-pause","projection"){
             Ok(v) if v["event"]=="advertising_paused"=>{
-                self.adv_paused=true;self.adv_projection_handled=true;
+                self.adv_paused=true;self.adv_pause_unknown=false;self.adv_projection_handled=true;
                 self.adv_pause_failures=0;self.adv_pause_retry_at=None;self.adv_resume_failures=0;
                 emit(json!({"event":"advertising_paused","session_epoch":self.epoch,"method":v["method"]}));
             }
-            Ok(v)=>self.pause_attempt_failed(safe_failure(v["reason"].as_str().unwrap_or(""))),
-            Err(e)=>self.pause_attempt_failed(safe_failure(&e)),
+            Ok(v)=>self.pause_attempt_failed(safe_failure(v["reason"].as_str().unwrap_or("")),v["advertising_state"].as_str()==Some("pause_unknown")),
+            // The owner's own 2 s wait expired: the worker may still be finishing, so
+            // the outcome is unknown too (raw-HCI can run several commands serially).
+            Err(e)=>self.pause_attempt_failed(safe_failure(&e),true),
         }
     }
     /// One failed pause attempt: bounded retry with backoff, then give up for this
     /// projection only (the session and the broadcast are left as they are).
-    fn pause_attempt_failed(&mut self,reason:&'static str){
+    fn pause_attempt_failed(&mut self,reason:&'static str,unknown:bool){
         self.adv_pause_failures=self.adv_pause_failures.saturating_add(1);
+        // A definite rejection leaves the broadcast known to be on; a timeout may
+        // already have taken effect (issue #2 A). Remember the unknown outcome so the
+        // recovery still runs when the projection ends before a retry confirms it.
+        if unknown{self.adv_pause_unknown=true;}
         emit(json!({"event":"advertising_pause_failed","session_epoch":self.epoch,"failures":self.adv_pause_failures,"reason":reason}));
         if self.adv_pause_failures<ADV_PAUSE_MAX_ATTEMPTS{
             let backoff=adv_pause_backoff_secs(self.adv_pause_failures);
@@ -869,9 +901,13 @@ impl Owner{
     fn schedule_advertising_resume(&mut self){
         // Not gated on pause_adv_on_projection: with the switch off nothing is ever
         // paused, but a broadcast BlueZ released unexpectedly still has to come back.
-        if self.adv_shutdown||!self.adv_paused{return;}
+        // An unconfirmed pause (issue #2 A) may already have stopped the broadcast:
+        // it needs the same bounded recovery, and the resume reconciles the worker
+        // state (BlueZ AlreadyExists / raw-HCI disable-then-start) if it is still on.
+        if self.adv_shutdown||!(self.adv_paused||self.adv_pause_unknown){return;}
         if self.adv_resume_at.is_some(){return;}
         self.adv_resume_failures=0;
+        self.adv_counted_resume_ids.clear();
         self.adv_resume_at=Some(Instant::now()+Duration::from_secs(self.config.adv_resume_delay_secs));
         emit(json!({"event":"advertising_resume_scheduled","session_epoch":self.epoch,"delay":self.config.adv_resume_delay_secs}));
     }
@@ -882,24 +918,35 @@ impl Owner{
         let Some(at)=self.adv_resume_at else {return};
         if Instant::now()<at{return;}
         // A qualified live projection owns the pause and has cancelled the timer in
-        // maybe_pause_advertising(); never resume under it.
-        if projection_active(self.authenticated,self.session_live,self.media_live){return;}
+        // maybe_pause_advertising(); never resume under it — unless the pause feature
+        // is off (issue #2 C): then the broadcast must come back even while projecting.
+        if self.config.pause_adv_on_projection&&projection_active(self.authenticated,self.session_live,self.media_live){return;}
         self.adv_resume_at=None;
+        // Radio::call increments its id counter when the request is sent, so the id
+        // this attempt will carry is next + 1 (the call reports it back afterwards).
+        let attempt_id=self.radio.next+1;
         let outcome=self.advertising_call("advertising-resume","session_gone");
         match outcome{
             Ok(v) if v["event"]=="advertising_resumed"=>{
-                self.adv_paused=false;self.adv_resume_failures=0;
+                self.adv_paused=false;self.adv_pause_unknown=false;self.adv_resume_failures=0;self.adv_counted_resume_ids.clear();
                 emit(json!({"event":"advertising_resumed","session_epoch":self.epoch,"method":v["method"]}));
             }
-            other=>self.resume_attempt_failed(match &other{
+            // Both a worker failure reply and the owner's own IPC timeout are counted
+            // once here; the request id is recorded so the Release event that the
+            // worker sent first (queued behind the reply) cannot count again (issue #2 B).
+            other=>self.resume_attempt_failed(attempt_id,match &other{
                 Ok(v)=>safe_failure(v["reason"].as_str().unwrap_or("")),
                 Err(e)=>safe_failure(e),
             }),
         }
     }
     /// One failed resume attempt: bounded retry with backoff, then abandon.
-    fn resume_attempt_failed(&mut self,reason:&'static str){
+    fn resume_attempt_failed(&mut self,request_id:u64,reason:&'static str){
         self.adv_resume_failures=self.adv_resume_failures.saturating_add(1);
+        self.adv_counted_resume_ids.push_back(request_id);
+        // Bounded memory: at most the three attempts of this cycle, plus a little
+        // slack for a late duplicate, are ever relevant.
+        while self.adv_counted_resume_ids.len()>4{self.adv_counted_resume_ids.pop_front();}
         emit(json!({"event":"advertising_resume_failed","session_epoch":self.epoch,"failures":self.adv_resume_failures,"reason":reason}));
         if self.adv_resume_failures<3{
             let backoff=adv_resume_backoff_secs(self.config.adv_resume_delay_secs,self.adv_resume_failures);
@@ -949,10 +996,14 @@ impl Owner{
         self.video_set=false;self.clock_set=false;self.audio_services=AudioServices::default();self.closing=false;self.mic_consumer_stage.clear();
         self.peer_ip=self.offered_peer_ip;self.peer_bound=false;
         self.session_live=false;self.media_live=false;
-        self.adv_projection_handled=false;self.adv_pause_failures=0;self.adv_pause_retry_at=None;
+        self.adv_projection_handled=false;self.adv_pause_retry_at=None;
         // Only a real projection end starts the resume countdown (never teardown,
-        // never a broadcast that was not paused).
-        if projection_ended{self.schedule_advertising_resume();}
+        // never a broadcast that is known to be on). An unconfirmed pause whose
+        // outcome stayed unknown also needs it (issue #2 A): the broadcast may
+        // already be off, and nothing else will ever confirm or recover it. The
+        // pause retry counter is per projection and is not carried across ends.
+        let unknown=self.adv_pause_unknown;self.adv_pause_failures=0;
+        if projection_ended{if unknown&&!self.adv_paused{self.adv_paused=true;}self.schedule_advertising_resume();}
     }
     fn run(&mut self)->Result<()>{let started=Instant::now();loop{
         if STOP.load(Ordering::Relaxed)||self.config.duration!=0&&started.elapsed()>=Duration::from_secs(self.config.duration){return Ok(());}
@@ -970,6 +1021,7 @@ impl Owner{
         self.adv_shutdown=true;
         let armed=self.adv_resume_at.take().is_some();
         self.adv_pause_retry_at=None;
+        self.adv_counted_resume_ids.clear();
         if armed{emit(json!({"event":"advertising_resume_cancelled","session_epoch":self.epoch,"reason":"shutdown"}));}
         self.stop_projection();self.channels.clear();self.auth_close();self.worker.close();self.radio.close_for_handoff(self.config.managed_handoff&&HANDOFF.load(Ordering::Relaxed));event("stopped",self.epoch);}
 }
