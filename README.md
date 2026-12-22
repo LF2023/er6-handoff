@@ -85,6 +85,14 @@
 | `hicar/er6-hellocar-m3-20261221v16.tar.gz` | **当前候选**（v16，13.3 MB，sha256 `3864b37d3f6831bc118f9a170e0dda95d037098905a58e43637cf553fa5e49ee`）：投屏成功后暂停 HiCar BLE 发现广播（认证 + session_established + 首个有效视频帧），真实投影结束后 `HELLOCAR_ADV_RESUME_DELAY_SECS`（默认 10 秒）恢复；只动广播，不动适配器/BlueZ/热点/RFCOMM/SDP/会话；BlueZ Release 回调区分主动暂停与意外释放；`HELLOCAR_PAUSE_ADV_ON_PROJECTION=0` 恢复旧行为。hellocar 1,383,684 B `1d33f090…c025bb8`、hicar-consumer 844,320 B `34f7315a…b851e3d`；回滚包 i–t 与 h 均保留。**未实车验证；待 Codex 独立审查。** |
 | `hicar/hellocar-validation.json`、`hellocar-SHA256SUMS.txt`、`debian12-debs.txt` | 校验与依赖清单 |
 
+## 开源许可
+
+本项目的原创代码和脚本采用 [GNU 通用公共许可证](LICENSE)。你可以选择第 3 版，或自由软件基金会发布的任何后续版本（`GPL-3.0-or-later`）。
+
+允许商用、修改和再分发。分发受 GPL 覆盖的二进制文件时，请按许可证第 6 条提供对应源码，并保留适用的版权和许可声明。软件按现状提供，不附带担保。
+
+HelloCar、LinuxPlay、Debian 软件包及其他第三方内容保留各自的许可。组件来源、版权原文和源码入口见[第三方许可声明](THIRD_PARTY_NOTICES.md)。上述 GPL 授权不涵盖车辆固件、商标、照片、视频或其他未明确授权的素材。
+
 ## 相关仓库
 
 - `https://gitee.com/lf5949/er6car` — 本仓库的 Gitee 地址
