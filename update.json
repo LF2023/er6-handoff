@@ -1,11 +1,11 @@
 {
   "schema": 1,
-  "version": 20,
-  "tag": "v20",
-  "file": "er6-hellocar-m3-20261222v20.tar.gz",
-  "url": "https://gitee.com/lf5949/er6car/releases/download/v20/er6-hellocar-m3-20261222v20.tar.gz",
-  "size": 13334301,
-  "sha256": "f1aa9c86034201cceb878822cf1c72a6597573329ef37a92fd5513ce24becf0c",
+  "version": 21,
+  "tag": "v21",
+  "file": "er6-hellocar-m3-20261222v21.tar.gz",
+  "url": "https://gitee.com/lf5949/er6car/releases/download/v21/er6-hellocar-m3-20261222v21.tar.gz",
+  "size": 13352299,
+  "sha256": "6ab597972e6cfeb2c5a49075911c33df123377ff6a72dad927689e1cfdcf0db8",
   "released": "2026-12-22",
-  "notes": "Rename Bluetooth advertised/display name HelloCar -> ER6Car (radio LocalName/Alias, raw-HCI adv name, DMSDP deviceName/btName, auth devicename, session alias); same as v19 otherwise"
+  "notes": "hicar-consumer: read-only log HTTP page on the car LAN (default port 8090: / lists logs, /log?f=consumer.log shows last 48KB; HELLOCAR_LOG_PORT overrides, 0 disables)"
 }
