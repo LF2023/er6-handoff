@@ -1,11 +1,11 @@
 {
   "schema": 1,
-  "version": 17,
-  "tag": "v17",
-  "file": "er6-hellocar-m3-20261222v17.tar.gz",
-  "url": "https://gitee.com/lf5949/er6car/releases/download/v17/er6-hellocar-m3-20261222v17.tar.gz",
-  "size": 13333906,
-  "sha256": "a93161dca083e472c06a08c43f5ebab0329e155c22c0281b781913910d3d9136",
+  "version": 19,
+  "tag": "v19",
+  "file": "er6-hellocar-m3-20261222v19.tar.gz",
+  "url": "https://gitee.com/lf5949/er6car/releases/download/v19/er6-hellocar-m3-20261222v19.tar.gz",
+  "size": 13333970,
+  "sha256": "da172ece651080c460dfab1facce20f5b3edda8fe6eba27fd54a90a19f9a7087",
   "released": "2026-12-22",
-  "notes": "HiCar discovery broadcast pause/resume fixes (issue #2): recover after an unconfirmed pause, bound Release retries, resume with the pause switch off"
+  "notes": "Steering-wheel keys during projection: EVIOCGRAB event0 (factory no longer also gets the keys) with uinput volume/mute passthrough; phone key -> call (answer/hang up); voice/SRC key mapping via HELLOCAR_KEY_VOICE / HELLOCAR_KEY_SRC; audiokeep have() fix for BusyBox ash"
 }
