@@ -15,3 +15,6 @@ CONFIG_TINYUSB_CDC_ENABLED=y
 # Custom partition table: 4 MB factory app (firmware + embedded voice prompts).
 CONFIG_PARTITION_TABLE_CUSTOM=y
 CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitions.csv"
+# The same partitions.csv adds the 24 KiB data partition "er6log" (subtype 0x40 @0x410000)
+# for the portable Flash run log core (main/er6_log.c, main/er6_log_esp.c); no extra Kconfig.
+# esp_partition is an explicit main REQUIRES dependency (main/CMakeLists.txt).

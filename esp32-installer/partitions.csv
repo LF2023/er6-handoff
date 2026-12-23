@@ -4,3 +4,6 @@
 nvs,      data, nvs,     0x9000,   0x6000,
 phy_init, data, phy,     0xf000,   0x1000,
 factory,  app,  factory, 0x10000,  0x400000,
+# Flash run log: 6 x 4 KiB independent sectors (24 KiB). After 4 MB factory @0x10000..0x410000;
+# nvs/phy_init offsets unchanged. Read by main/er6_log_esp.c (data subtype 0x40, label er6log).
+er6log,   data, 0x40,    0x410000, 0x6000,

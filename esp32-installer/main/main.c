@@ -16,6 +16,7 @@
 // Log goes to UART0 (the board's CH343 USB-serial port) at 115200.
 
 #include <stdio.h>
+#include <stdarg.h>
 #include <string.h>
 #include <stdlib.h>
 #include <errno.h>
@@ -38,6 +39,7 @@
 #include "esp_http_server.h"
 #include "nvs_flash.h"
 #include "nvs.h"
+#include "er6_log_esp.h"
 
 #include "tinyusb.h"
 #include "tinyusb_default_config.h"
@@ -68,6 +70,10 @@ static const char *TAG = "er6-installer";
 #ifndef STA_PASS_DEFAULT
 #define STA_PASS_DEFAULT "YOUR_HOTSPOT_PASSWORD"
 #endif
+// SoftAP always-on provisioning hotspot for the car and (if needed) the phone.
+// Password is a fixed installer default, not a personal credential.
+#define AP_SSID_DEFAULT "ER6-Setup"
+#define AP_PASS_DEFAULT "er6car2026"
 #define CAR_IP_HINT_DEFAULT "192.168.43.10"  // fixed head-unit IP; empty hint falls back to /24 scan
 #define CAR_IP_PROBE_TIMEOUT_MS 2000           // per-attempt TCP connect timeout in fixed-IP mode
 #define AUTOUPDATE_WANT 8   // embedded er6-autoupdate v8 (A/B trusted HTTPS, install.sh BusyBox-patched)
@@ -129,6 +135,8 @@ uint16_t const *__wrap_tud_descriptor_string_cb(uint8_t index, uint16_t langid) 
 // ---------------------------------------------------------------------------
 static SemaphoreHandle_t s_shell_mu = NULL;   // serialises use of the car's 4445 shell
 static esp_netif_t *s_sta_netif = NULL;
+static esp_netif_t *s_ap_netif = NULL;
+static volatile bool s_ap_started = false;
 static char s_car_ip[16] = "";
 static volatile uint32_t s_probe_ms = 0;
 static char s_probe_ip[16] = "";
@@ -141,6 +149,42 @@ static esp_timer_handle_t s_sta_retry_timer = NULL;
 // Every shared string/IP above, plus s_car_ip/s_probe_ip/s_car_ip_hint, is written and
 // copied under this tiny spinlock; network/shell operations never run inside it.
 static portMUX_TYPE s_state_mux = portMUX_INITIALIZER_UNLOCKED;
+
+// ---- On-board diagnostic log (last 16 KB of ESP_LOG output) ---------------------------
+// The car's shell may be one-shot (4444), so once an install attempt fails the webpage may
+// no longer reach any log on the car. This ring is RAM-only on the ESP32 itself and is
+// served by GET /api/devlog; it survives Wi-Fi changes and a consumed 4444 shell, but not
+// a power cycle. No credentials are logged here: only the regular ESP_LOG stream.
+#define DEVLOG_CAP 16384
+static char s_devlog[DEVLOG_CAP];
+static size_t s_devlog_len = 0;
+static portMUX_TYPE s_devlog_mux = portMUX_INITIALIZER_UNLOCKED;
+static volatile int s_last_shell_port = 0;
+
+static int devlog_vprintf(const char *fmt, va_list args) {
+    va_list copy;
+    va_copy(copy, args);
+    char tmp[256];
+    int n = vsnprintf(tmp, sizeof(tmp), fmt, copy);
+    va_end(copy);
+    if (n > 0) {
+        size_t m = (size_t)n;
+        if (m >= sizeof(tmp)) m = sizeof(tmp) - 1;
+        if (m > DEVLOG_CAP - 2) m = DEVLOG_CAP - 2;
+        taskENTER_CRITICAL(&s_devlog_mux);
+        if (s_devlog_len + m > DEVLOG_CAP - 1) {
+            size_t drop = s_devlog_len + m - (DEVLOG_CAP - 1);
+            if (drop >= s_devlog_len) s_devlog_len = 0;
+            else { memmove(s_devlog, s_devlog + drop, s_devlog_len - drop); s_devlog_len -= drop; }
+        }
+        memcpy(s_devlog + s_devlog_len, tmp, m);
+        s_devlog_len += m;
+        s_devlog[s_devlog_len] = 0;
+        taskEXIT_CRITICAL(&s_devlog_mux);
+    }
+    return vprintf(fmt, args);   // still print to the UART as before
+}
+
 // LED state: green blinking = working, red blinking = fault, off = done.
 enum { LED_WORK = 0, LED_FAULT, LED_DONE };
 static volatile int s_led_state = LED_WORK;
@@ -347,6 +391,12 @@ static void wifi_event_handler(void *arg, esp_event_base_t base, int32_t id, voi
         s_sta_ip[0] = 0;
         taskEXIT_CRITICAL(&s_state_mux);
         ESP_LOGW(TAG, "STA lost IP");
+    } else if (base == WIFI_EVENT && id == WIFI_EVENT_AP_START) {
+        s_ap_started = true;
+        ESP_LOGI(TAG, "SoftAP started: SSID %s, open http://192.168.4.1/", AP_SSID_DEFAULT);
+    } else if (base == WIFI_EVENT && id == WIFI_EVENT_AP_STOP) {
+        s_ap_started = false;
+        ESP_LOGW(TAG, "SoftAP stopped");
     }
 }
 
@@ -357,6 +407,7 @@ static void wifi_init(void) {
     ESP_ERROR_CHECK(esp_event_loop_create_default());
     s_sta_netif = esp_netif_create_default_wifi_sta();
     if (s_sta_netif) esp_netif_set_hostname(s_sta_netif, "er6-installer");
+    s_ap_netif = esp_netif_create_default_wifi_ap();   // 192.168.4.1/24 + DHCP server (always on)
 
     wifi_init_config_t cfg = WIFI_INIT_CONFIG_DEFAULT();
     ESP_ERROR_CHECK(esp_wifi_init(&cfg));
@@ -375,16 +426,27 @@ static void wifi_init(void) {
         strncpy(s_sta_ssid, STA_SSID_DEFAULT, sizeof(s_sta_ssid) - 1);
         strncpy(s_sta_pass, STA_PASS_DEFAULT, sizeof(s_sta_pass) - 1);
     }
-    ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA));
+    // AP+STA at once: the ESP32 is always a provisioning hotspot for the car (no phone
+    // relay needed) while still optionally joining Faraz for a second LAN/web path.
+    ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_APSTA));
     wifi_config_t sc;
     memset(&sc, 0, sizeof(sc));
     strncpy((char *)sc.sta.ssid, s_sta_ssid, sizeof(sc.sta.ssid));
     strncpy((char *)sc.sta.password, s_sta_pass, sizeof(sc.sta.password));
+    wifi_config_t apcfg;
+    memset(&apcfg, 0, sizeof(apcfg));
+    strncpy((char *)apcfg.ap.ssid, AP_SSID_DEFAULT, sizeof(apcfg.ap.ssid));
+    apcfg.ap.ssid_len = (uint8_t)strlen(AP_SSID_DEFAULT);
+    strncpy((char *)apcfg.ap.password, AP_PASS_DEFAULT, sizeof(apcfg.ap.password));
+    apcfg.ap.channel = 6;
+    apcfg.ap.authmode = WIFI_AUTH_WPA2_PSK;
+    apcfg.ap.max_connection = 4;
+    ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_AP, &apcfg));
     ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA, &sc));
     ESP_ERROR_CHECK(esp_wifi_start());
     esp_err_t ps = esp_wifi_set_ps(WIFI_PS_NONE);
     ESP_LOGI(TAG, "Wi-Fi power save disabled (%s)", esp_err_to_name(ps));
-    ESP_LOGI(TAG, "STA mode (SoftAP disabled), connecting to %s", s_sta_ssid);
+    ESP_LOGI(TAG, "SoftAP %s enabled; STA connecting to %s", AP_SSID_DEFAULT, s_sta_ssid);
 }
 
 // Configure the optional upstream STA Wi-Fi at runtime (from the page).
@@ -402,7 +464,7 @@ static esp_err_t sta_set(const char *ssid, const char *pass) {
     memset(&sc, 0, sizeof(sc));
     strncpy((char *)sc.sta.ssid, ssid, sizeof(sc.sta.ssid));
     strncpy((char *)sc.sta.password, pass, sizeof(sc.sta.password));
-    esp_err_t e = esp_wifi_set_mode(WIFI_MODE_STA);
+    esp_err_t e = esp_wifi_set_mode(WIFI_MODE_APSTA);
     if (e == ESP_OK) e = esp_wifi_set_config(WIFI_IF_STA, &sc);
     if (e != ESP_OK) return e;
     e = nvs_save_sta(ssid, pass);
@@ -546,7 +608,8 @@ static int install_autoupdate(int s) {
     // the counted base64 characters equal what the per-line echo upload actually sends.
     int blen = (int)strlen(b64);
     while (blen > 0 && (b64[blen - 1] == '\n' || b64[blen - 1] == '\r')) blen--;
-    if (blen <= 0 || (blen % 4) != 0) { ESP_LOGE(TAG, "bad embedded base64 length %d", blen); return 0; }
+    if (blen <= 0 || (blen % 4) != 0) { ESP_LOGE(TAG, "bad embedded base64 length %d", blen); er6_log_esp_note("install: invalid embedded base64 length %d", blen); return 0; }
+    er6_log_esp_note("install: uploading embedded er6-autoupdate (%d b64 chars)", blen);
     char md5[64] = {0};
     int mlen = (int)(autoupdate_md5_txt_end - autoupdate_md5_txt_start);
     if (mlen > 63) mlen = 63;
@@ -582,7 +645,8 @@ static int install_autoupdate(int s) {
         ESP_LOGE(TAG, "step 2 timeout");
         return 0;
     }
-    if (!strstr(resp, md5)) { ESP_LOGE(TAG, "md5 mismatch: %s", resp); return 0; }
+    if (!strstr(resp, md5)) { ESP_LOGE(TAG, "md5 mismatch: %s", resp); er6_log_esp_note("install: uploaded package md5 mismatch"); return 0; }
+    er6_log_esp_note("install: upload size + md5 OK");
     // Embedded package = v7 -> v8 rescue transition (transaction protected: guard unit
     // + snapshot + boot-time recovery). Its idle() needs: no /tmp/hellocar-run, daily
     // and er6-autoupdate.service inactive, bt.service active. Stop hellocar-daily
@@ -605,8 +669,10 @@ static int install_autoupdate(int s) {
     ESP_LOGI(TAG, "install.sh output: %.300s", resp);
     if (!strstr(resp, "AU_RC=0")) {
         ESP_LOGE(TAG, "install.sh failed (no AU_RC=0 in output); not reporting success");
+        er6_log_esp_note("install: install.sh failed (no AU_RC=0)");
         return 0;
     }
+    er6_log_esp_note("install: install.sh reported AU_RC=0");
     if (!cmd_wait(s, resp, sizeof(resp),
                   "cat /data/hellocar/AUTOUPDATE_VERSION; systemctl is-enabled er6-autoupdate.timer",
                   "__AU4__", 30000)) {
@@ -618,7 +684,8 @@ static int install_autoupdate(int s) {
         ESP_LOGE(TAG, "verify failed: AUTOUPDATE_VERSION=%d want %d", atoi(resp), AUTOUPDATE_WANT);
         return 0;
     }
-    if (!strstr(resp, "enabled")) { ESP_LOGE(TAG, "timer not enabled!"); return 0; }
+    if (!strstr(resp, "enabled")) { ESP_LOGE(TAG, "timer not enabled!"); er6_log_esp_note("install: verify failed - timer not enabled"); return 0; }
+    er6_log_esp_note("install: verified AUTOUPDATE_VERSION=%d and timer enabled", AUTOUPDATE_WANT);
     return 1;
 }
 
@@ -635,11 +702,13 @@ static void remember_car_ip(const char *ip) {
 // Consume an already-connected shell socket. 4445 is reconnectable; 4444 is a one-shot
 // listener, so once we connect to 4444 we must use THAT socket (never probe-and-close it).
 static int install_on_socket(int s, const char *ip, int port) {
+    s_last_shell_port = port;
     ESP_LOGI(TAG, "connected to %s:%d", ip, port);
     if (!s_announced_installing) { s_announced_installing = true; prompt_post(PROMPT_INSTALLING); }
     vTaskDelay(pdMS_TO_TICKS(3000)); // warmup: let the shell pipe settle
     int ok = install_autoupdate(s);
     close(s);
+    er6_log_esp_note("install_on_socket: port=%d result=%s", port, ok ? "OK" : "FAILED");
     return ok ? 1 : -1;   // 1 = installed, -1 = reached a shell but install failed
 }
 
@@ -717,43 +786,130 @@ static int sta_probe_4445(char *out_ip, size_t cap) {
     return 0;
 }
 
+static void fmt_ipv4(uint32_t a, char *buf, size_t cap) {
+    snprintf(buf, cap, "%u.%u.%u.%u", (unsigned)(a >> 24) & 255u, (unsigned)(a >> 16) & 255u,
+             (unsigned)(a >> 8) & 255u, (unsigned)a & 255u);
+}
+
+#define AP_MAX_IPS 8
+
+// Get the exact IPs of stations associated to our SoftAP from the DHCP server's lease table
+// (matching the MAC list from Wi-Fi). We only probe real clients, never a /24 blind sweep,
+// so a phone alone on the AP does not hold s_shell_mu for seconds at a time.
+static int ap_get_client_ips(char ips[][16], int max) {
+    if (!s_ap_started || !s_ap_netif || max <= 0) return 0;
+    wifi_sta_list_t list;
+    memset(&list, 0, sizeof(list));
+    if (esp_wifi_ap_get_sta_list(&list) != ESP_OK || list.num <= 0) return 0;
+    int n = list.num;
+    if (n > ESP_WIFI_MAX_CONN_NUM) n = ESP_WIFI_MAX_CONN_NUM;
+    esp_netif_pair_mac_ip_t pairs[ESP_WIFI_MAX_CONN_NUM];
+    memset(pairs, 0, sizeof(pairs));
+    for (int i = 0; i < n; i++) memcpy(pairs[i].mac, list.sta[i].mac, 6);
+    if (esp_netif_dhcps_get_clients_by_mac(s_ap_netif, n, pairs) != ESP_OK) return 0;
+    int out = 0;
+    for (int i = 0; i < n && out < max; i++) {
+        if (pairs[i].ip.addr == 0) continue;   // associated but no DHCP lease yet
+        fmt_ipv4(ntohl(pairs[i].ip.addr), ips[out], 16);
+        out++;
+    }
+    return out;
+}
+
+static int ap_probe_4445(char *out_ip, size_t cap) {
+    char ips[AP_MAX_IPS][16];
+    int n = ap_get_client_ips(ips, AP_MAX_IPS);
+    if (n == 0) return 0;
+    int64_t t0 = esp_timer_get_time();
+    for (int i = 0; i < n; i++) {
+        int s = connect_port(ips[i], 4445, 300);
+        if (s >= 0) {
+            close(s);
+            uint32_t ms = (uint32_t)((esp_timer_get_time() - t0) / 1000);
+            taskENTER_CRITICAL(&s_state_mux);
+            s_probe_ms = ms;
+            strncpy(s_probe_ip, ips[i], sizeof(s_probe_ip) - 1);
+            s_probe_ip[sizeof(s_probe_ip) - 1] = 0;
+            taskEXIT_CRITICAL(&s_state_mux);
+            ESP_LOGI(TAG, "AP client 4445 shell %s", ips[i]);
+            if (out_ip && cap) { strncpy(out_ip, ips[i], cap - 1); out_ip[cap - 1] = 0; }
+            return 1;
+        }
+    }
+    return 0;
+}
+
+// Try to install on real ESP32 SoftAP clients. 4445 is probed first; 4444 is a one-shot
+// listener so the successful connect itself becomes the install socket (no probe-close).
+// No phone relay is involved: the car talks directly to the ESP32.
+static int ap_try_install(void) {
+    char ips[AP_MAX_IPS][16];
+    int n = ap_get_client_ips(ips, AP_MAX_IPS);
+    if (n == 0) return 0;
+    for (int i = 0; i < n; i++) {
+        int s = connect_port(ips[i], 4445, 300);
+        if (s >= 0) {
+            ESP_LOGI(TAG, "AP client 4445 shell %s", ips[i]);
+            int r = install_on_socket(s, ips[i], 4445);
+            if (r == 1) { remember_car_ip(ips[i]); return 1; }
+            return -1;
+        }
+    }
+    for (int i = 0; i < n; i++) {
+        int s = connect_port(ips[i], 4444, 500);
+        if (s >= 0) {
+            ESP_LOGI(TAG, "AP client 4444 one-shot shell %s", ips[i]);
+            int r = install_on_socket(s, ips[i], 4444);
+            if (r == 1) { remember_car_ip(ips[i]); return 1; }
+            return -1;
+        }
+    }
+    return 0;
+}
+
 // Look for the head unit's shell. Caller holds s_shell_mu.
 // Returns 1 installed, -1 reached a shell but install failed, 0 nothing found.
+// First tries the old phone-hotspot (STA) path when Faraz is connected; then the direct
+// SoftAP path (car is a client of the ESP32's own ER6-Setup hotspot).
 static int find_and_install(void) {
     bool sta_up;
     taskENTER_CRITICAL(&s_state_mux);
     sta_up = s_sta_connected;
     taskEXIT_CRITICAL(&s_state_mux);
-    if (!sta_up) return 0;   // do not count boot/offline connect failures against the fixed IP
-    char sip[16] = "";
-    int probe_hit = sta_probe_4445(sip, sizeof(sip));
-    if (probe_hit) {
-        ESP_LOGI(TAG, "STA 4445 shell %s", sip);
-        int s = connect_port(sip, 4445, 2000);
-        if (s >= 0) {
-            int r = install_on_socket(s, sip, 4445);
-            if (r == 1) { remember_car_ip(sip); (void)nvs_save_car_ip(sip); return 1; }
-            return -1;
+    if (sta_up) {
+        char sip[16] = "";
+        int probe_hit = sta_probe_4445(sip, sizeof(sip));
+        if (probe_hit) {
+            ESP_LOGI(TAG, "STA 4445 shell %s", sip);
+            int s = connect_port(sip, 4445, 2000);
+            if (s >= 0) {
+                int r = install_on_socket(s, sip, 4445);
+                if (r == 1) { remember_car_ip(sip); (void)nvs_save_car_ip(sip); return 1; }
+                return -1;
+            }
+            // 4445 vanished between probe and connect; fall through to the direct 4444 try.
         }
-        // 4445 vanished between probe and connect; fall through to the direct 4444 try.
-    }
-    char hint[16];
-    taskENTER_CRITICAL(&s_state_mux);
-    memcpy(hint, s_car_ip_hint, sizeof(hint));
-    taskEXIT_CRITICAL(&s_state_mux);
-    // 4444 is a one-shot listener opened by the USB iSerial payload on a fresh car.
-    // Try it directly only on the configured/learned hint; connecting to it CONSUMES it,
-    // so this must be the real install connection, never a throwaway probe.
-    if (hint[0] && (!probe_hit || strcmp(hint, sip) == 0)) {
-        int s = connect_port(hint, 4444, CAR_IP_PROBE_TIMEOUT_MS);
-        if (s >= 0) {
-            int r = install_on_socket(s, hint, 4444);
-            if (r == 1) { remember_car_ip(hint); (void)nvs_save_car_ip(hint); return 1; }
-            return -1;
+        char hint[16];
+        taskENTER_CRITICAL(&s_state_mux);
+        memcpy(hint, s_car_ip_hint, sizeof(hint));
+        taskEXIT_CRITICAL(&s_state_mux);
+        // 4444 is a one-shot listener opened by the USB iSerial payload on a fresh car.
+        // Try it directly only on the configured/learned hint; connecting to it CONSUMES it,
+        // so this must be the real install connection, never a throwaway probe.
+        if (hint[0] && (!probe_hit || strcmp(hint, sip) == 0)) {
+            int s = connect_port(hint, 4444, CAR_IP_PROBE_TIMEOUT_MS);
+            if (s >= 0) {
+                int r = install_on_socket(s, hint, 4444);
+                if (r == 1) { remember_car_ip(hint); (void)nvs_save_car_ip(hint); return 1; }
+                return -1;
+            }
+            // Keep the fixed hint: a fresh car's 4444 listener may appear late. Do not turn
+            // a 4444 timeout into "switch to 4445-only scan" (that would never find 4444).
         }
-        // Keep the fixed hint: a fresh car's 4444 listener may appear late. Do not turn
-        // a 4444 timeout into "switch to 4445-only scan" (that would never find 4444).
     }
+    // Direct ESP32 SoftAP path: works without any phone relay and even if Faraz is absent.
+    int ar = ap_try_install();
+    if (ar != 0) return ar;
     return 0;
 }
 
@@ -793,6 +949,10 @@ static int car_exec(const char *cmd, char *out, int outcap, int timeout_ms) {
         }
     }
     if (!connected && sta_probe_4445(sip, sizeof(sip))) {
+        s = connect_port(sip, 4445, 1500);
+        if (s >= 0) connected = 1;
+    }
+    if (!connected && ap_probe_4445(sip, sizeof(sip))) {
         s = connect_port(sip, 4445, 1500);
         if (s >= 0) connected = 1;
     }
@@ -855,6 +1015,7 @@ static esp_err_t h_status(httpd_req_t *req) {
     char sta_ssid[33], sta_ip[16], car_ip[16], probe_ip[16], hint[16];
     bool sta_connected;
     uint32_t probe_ms;
+    int last_port;
     taskENTER_CRITICAL(&s_state_mux);
     memcpy(sta_ssid, s_sta_ssid, sizeof(sta_ssid));
     memcpy(sta_ip, s_sta_ip, sizeof(sta_ip));
@@ -863,6 +1024,7 @@ static esp_err_t h_status(httpd_req_t *req) {
     memcpy(probe_ip, s_probe_ip, sizeof(probe_ip));
     memcpy(hint, s_car_ip_hint, sizeof(hint));
     probe_ms = s_probe_ms;
+    last_port = s_last_shell_port;
     taskEXIT_CRITICAL(&s_state_mux);
     char sta[220];
     if (!sta_ssid[0]) snprintf(sta, sizeof(sta), "未配置");
@@ -878,6 +1040,7 @@ static esp_err_t h_status(httpd_req_t *req) {
         "车机 Hellocar 版本: %s\n"
         "自动更新器版本: %s\n"
         "更新器 timer: %s\n"
+        "最近连接 shell 端口: %s\n"
         "上次 4445 探测: %s (%u ms)\n"
         "ESP32 上网 Wi-Fi（STA）: %s",
         car_ip[0] ? car_ip : "（未找到）",
@@ -887,6 +1050,7 @@ static esp_err_t h_status(httpd_req_t *req) {
         rc == 0 && v[0] ? v : "?",
         rc == 0 ? (a[0] ? a : "未安装") : "未知（未能读取）",
         rc == 0 && t[0] ? t : "?",
+        last_port == 4445 ? "4445（常驻）" : (last_port == 4444 ? "4444（一次性）" : "尚未连接"),
         probe_ip[0] ? probe_ip : "未命中", (unsigned)probe_ms,
         sta);
     if (n >= (int)sizeof(resp)) n = sizeof(resp) - 1;
@@ -1023,6 +1187,9 @@ static esp_err_t h_sta(httpd_req_t *req) {
         send_plain_status(req, "500 Internal Server Error", msg);
         return ESP_OK;
     }
+    er6_log_esp_add_known_secret(ssid);
+    er6_log_esp_add_known_secret(pass);
+    er6_log_esp_note("web: Wi-Fi credentials updated");
     char resp[260];
     int n = snprintf(resp, sizeof(resp), "已保存 SSID=%s，正在连接…（几秒后刷新状态看是否连上）", ssid);
     if (n < 0) n = 0;
@@ -1115,6 +1282,23 @@ static esp_err_t h_log(httpd_req_t *req) {
     return ESP_OK;
 }
 
+// Last 16 KB of the ESP32's own log, held in RAM. Useful when the car's one-shot 4444
+// shell was already consumed (or 4445 is gone) and /api/log cannot reach any car log.
+static esp_err_t h_devlog(httpd_req_t *req) {
+    static char snapshot[DEVLOG_CAP];
+    size_t n;
+    taskENTER_CRITICAL(&s_devlog_mux);
+    n = s_devlog_len;
+    if (n >= DEVLOG_CAP) n = DEVLOG_CAP - 1;
+    memcpy(snapshot, s_devlog, n);
+    taskEXIT_CRITICAL(&s_devlog_mux);
+    snapshot[n] = 0;
+    httpd_resp_set_type(req, "text/plain; charset=utf-8");
+    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+    httpd_resp_send(req, snapshot, n);
+    return ESP_OK;
+}
+
 static void web_start(void) {
     httpd_config_t cfg = HTTPD_DEFAULT_CONFIG();
     cfg.stack_size = 10240;
@@ -1132,6 +1316,7 @@ static void web_start(void) {
         { .uri = "/api/sta",      .method = HTTP_POST, .handler = h_sta },
         { .uri = "/api/carip",    .method = HTTP_POST, .handler = h_carip },
         { .uri = "/api/log",      .method = HTTP_GET, .handler = h_log },
+        { .uri = "/api/devlog",   .method = HTTP_GET, .handler = h_devlog },
     };
     for (int i = 0; i < (int)(sizeof(uris) / sizeof(uris[0])); i++) httpd_register_uri_handler(srv, &uris[i]);
     ESP_LOGI(TAG, "HTTP server started (open http://<ESP32 STA IP>/ on the hotspot LAN)");
@@ -1142,6 +1327,7 @@ static void web_start(void) {
 // ---------------------------------------------------------------------------
 static void installer_task(void *arg) {
     ESP_LOGI(TAG, "installer task: waiting for the head unit on the hotspot LAN ...");
+    er6_log_esp_note("installer task: waiting for head unit");
     int fails = 0;
     for (;;) {
         char out[64];
@@ -1150,25 +1336,30 @@ static void installer_task(void *arg) {
                           out, sizeof(out), 8000);
         if (rc == 0 && strstr(out, "RORESTORE_FAILED")) {
             ESP_LOGE(TAG, "ro-restore-failed marker present; not reporting success (updates held)");
+            er6_log_esp_note("ro-restore-failed marker present; updates held");
+            er6_log_esp_fail("安装器停止：车机存在 .ro-restore-failed 标记，更新被暂停");
             s_led_state = LED_FAULT;
             break;
         }
         int have = (rc == 0) ? atoi(out) : 0;
         if (rc == 0 && have >= AUTOUPDATE_WANT) {
             ESP_LOGI(TAG, "er6-autoupdate already installed (version %d, want %d)", have, AUTOUPDATE_WANT);
+            er6_log_esp_note("er6-autoupdate already installed (version %d, want %d)", have, AUTOUPDATE_WANT);
+            er6_log_esp_finish_normal();
             s_led_state = LED_DONE;
             prompt_post(PROMPT_ALREADY);
             break;
         }
-        if (rc == 0 && have > 0) ESP_LOGI(TAG, "upgrading er6-autoupdate: have %d, want %d", have, AUTOUPDATE_WANT);
+        if (rc == 0 && have > 0) { ESP_LOGI(TAG, "upgrading er6-autoupdate: have %d, want %d", have, AUTOUPDATE_WANT); er6_log_esp_note("upgrading er6-autoupdate: have %d, want %d", have, AUTOUPDATE_WANT); }
         if (xSemaphoreTake(s_shell_mu, portMAX_DELAY) == pdTRUE) {
             int r = find_and_install();
             xSemaphoreGive(s_shell_mu);
-            if (r == 1) { ESP_LOGI(TAG, "DONE: er6-autoupdate installed"); s_led_state = LED_DONE; prompt_post(PROMPT_DONE); break; }
+            if (r == 1) { ESP_LOGI(TAG, "DONE: er6-autoupdate installed"); er6_log_esp_note("DONE: er6-autoupdate installed"); er6_log_esp_finish_normal(); s_led_state = LED_DONE; prompt_post(PROMPT_DONE); break; }
             if (r < 0) {
                 s_led_state = LED_FAULT;
+                er6_log_esp_note("install attempt failed (fails=%d)", fails + 1);
                 // The embedded package is ~1.1 MB (1.5 MB base64): don't re-upload it forever.
-                if (++fails >= 3) { ESP_LOGE(TAG, "install failed %d times; giving up (power-cycle the ESP32 to retry)", fails); break; }
+                if (++fails >= 3) { ESP_LOGE(TAG, "install failed %d times; giving up (power-cycle the ESP32 to retry)", fails); er6_log_esp_fail("安装失败：连续 3 次尝试失败；已放弃（需重新上电）"); break; }
             } else {
                 s_led_state = LED_WORK;
             }
@@ -1199,6 +1390,7 @@ static void usb_init(void) {
 }
 
 void app_main(void) {
+    esp_log_set_vprintf(devlog_vprintf);   // keep the last 16 KB of log in RAM for /api/devlog
     esp_err_t err = nvs_flash_init();
     if (err == ESP_ERR_NVS_NO_FREE_PAGES || err == ESP_ERR_NVS_NEW_VERSION_FOUND) {
         ESP_ERROR_CHECK(nvs_flash_erase());
@@ -1208,6 +1400,15 @@ void app_main(void) {
     // Visible in the UART boot log: the real embedded text length (no trailing NUL) is 1,514,188.
     ESP_LOGI(TAG, "embedded autoupdate base64: %u chars", (unsigned)strlen(autoupdate_b64_txt_start));
 
+    // Flash run log (v1.2 port, 24 KiB er6log partition): start the boot/installer run record.
+    // Failure-tolerant: no partition / no slot just leaves this disabled; the installer continues.
+    er6_log_esp_init();
+    er6_log_esp_add_known_secret(STA_SSID_DEFAULT);
+    er6_log_esp_add_known_secret(STA_PASS_DEFAULT);
+    er6_log_esp_start_run();
+    er6_log_esp_note("BOOT: app_main start (embedded autoupdate b64 %u chars)", (unsigned)strlen(autoupdate_b64_txt_start));
+    er6_log_esp_start_console();  // early: owns UART0 RX via uart_driver_install (keeps ESP_LOG TX path)
+
     s_shell_mu = xSemaphoreCreateMutex();
     led_init();
     xTaskCreate(led_task, "led", 3072, NULL, 3, NULL);
@@ -1215,7 +1416,12 @@ void app_main(void) {
     if (s_prompt_q) xTaskCreate(audio_task, "audio", 4096, NULL, 4, NULL);
     usb_init();
     wifi_init();
+    er6_log_esp_add_known_secret(s_sta_ssid);
+    er6_log_esp_add_known_secret(s_sta_pass);
+    er6_log_esp_note("wifi_init done: APSTA started");
     web_start();
+    er6_log_esp_note("web server started");
     xTaskCreate(installer_task, "installer", 8192, NULL, 5, NULL);
+    er6_log_esp_note("installer task created");
     prompt_post(PROMPT_BOOT);
 }

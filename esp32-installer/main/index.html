@@ -28,6 +28,7 @@
     <button id="bdown" onclick="act('download')">下载</button>
     <button id="binst" onclick="act('install')">安装</button>
     <button class="gray" onclick="showlog()">查看日志</button>
+    <button class="gray" onclick="showdevlog()">本机日志</button>
     <button class="gray" onclick="copylog()">复制日志</button>
     <button class="gray" onclick="refresh()">刷新</button>
   </div>
@@ -85,6 +86,17 @@ async function showlog(){
   out.textContent='正在读取日志…';
   try{
     const r=await fetch('/api/log',{cache:'no-store'});
+    out.textContent=await r.text();
+  }catch(e){ out.textContent='失败: '+e; }
+  busy=false;
+  refresh();
+}
+async function showdevlog(){
+  if(busy) return; busy=true;
+  const out=document.getElementById('out');
+  out.textContent='正在读取安装器本机日志…';
+  try{
+    const r=await fetch('/api/devlog',{cache:'no-store'});
     out.textContent=await r.text();
   }catch(e){ out.textContent='失败: '+e; }
   busy=false;

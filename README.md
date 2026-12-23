@@ -88,7 +88,7 @@
 | `hicar/er6-hellocar-m3-20261222v20.tar.gz` | 上一版（v20），下载地址、长度与 SHA-256 见 [update.json](update.json)；蓝牙广播/显示名 HelloCar → **ER6Car**（其余同 v19） |
 | `hicar/er6-hellocar-m3-20261222v19.tar.gz` | 上一版（v19），下载地址、长度与 SHA-256 见 [update.json](update.json)；投屏时方向盘按键 EVIOCGRAB（原厂不再同时响应）+ uinput 回灌音量/静音键、电话键→接听/挂断、语音/SRC 键映射（HELLOCAR_KEY_VOICE / HELLOCAR_KEY_SRC）、audiokeep `have()` 修复 |
 | `hicar/hellocar-validation.json`、`hellocar-SHA256SUMS.txt`、`debian12-debs.txt` | 校验与依赖清单 |
-| `esp32-installer/` | **ESP32-S3 安装器修复版源码**（2026-12-23；仅电脑编译/主机测试，**未实车验证**）：`/api/sta` 修复、4445→4444 直连回退、固定/自动车机 IP、POST+同源校验、流式 marker 与发送超时等；**公开仓库只含脱敏源码，不含预编译镜像**；构建前按该目录 README 创建本地 `wifi_secret.local.h` |
+| `esp32-installer/` | **ESP32-S3 安装器（APSTA + Flash 持久日志 v1.2）源码**（2026-12-23）：ER6-Setup 直连热点、网页/C SRF防护、固定/自动 IP、串口持久日志（er6log 24KiB，UART0 115200：LIST/LATEST/GET/EXPORT/CLEAR/HELP等，JSON/敏感信息脱敏）；主机 C 1190 checks 通过，固件0warning0error，已 COM7 实机验证串口与跨复位日志；**未实车安装验证；公开库仅脱敏源码，不含预编译镜像/真实热点凭据**，构建前按 `esp32-installer/README.md` 创建本地 `wifi_secret.local.h` |
 
 ## 版本追溯与打包
 
