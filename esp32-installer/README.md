@@ -1,6 +1,6 @@
 # er6-installer — ESP32-S3 安装器（APSTA：ER6-Setup 直连 + 可选 STA）
 
-2026-12-23 晚更新：ESP32 **常驻自己的 WPA2 热点，车机可直接连它，不再需要手机热点中转**。同时保留原 STA（连 Faraz 手机热点）路径作备选。当前固件还带**本机 RAM 日志**（网页 /api/devlog），并已集成**独立的 Flash 持久运行日志 v1.2 C 模块**（er6log 分区，COM7 实机验证）。
+2026-12-23 晚更新：ESP32 **常驻自己的 WPA2 热点，车机可直接连它，不再需要手机热点中转**。同时保留原 STA（连 Faraz 手机热点）路径作备选。当前固件还带**本机 RAM 日志**（网页 /api/devlog），并已集成**独立的 Flash 持久运行日志 v1.2 C 模块**（er6log 分区，COM7 实机验证，仅通过 UART 串口读取，不提供网页入口）。
 
 - 常驻热点（AP）：SSID **ER6-Setup**，密码 **er6car2026**（固定安装器默认值，非个人凭据）；ESP32 地址 **http://192.168.4.1/**，DHCP 给客户端分配 192.168.4.x。此热点**不能上外网**。
 - 本机最终构建（含 Flash 日志，用私有 `wifi_secret.local.h` 编译；含真实凭据的二进制不进公开库）：app **3,776,848 B** SHA-256 `a00f202eb7e85ce6f8bcfa364b2e9eacbfdd16911f01a883657f36f1b5aeeef6`；merged **3,842,384 B** SHA-256 `487635a6b4d0ebc78452b0302d2a95aa2b0434ee4955e6cbc4e94092a4c56f40`；ELF SHA-256 `aa0b814c3952ced98426105b7ae49006e416d1fe00b9a796b4ea1a65414f89d8`；bootloader `c950002c…`；partition-table `73a18b28…`（含 er6log）。
@@ -55,10 +55,10 @@
 - 布局/编解码/保留/流式边界语义与 `C:/WebDAV/ER6-AliOS/esp32s3-flash-log` v1.2 Python 参考一致；主要差异见 `work/flashlog-integration-progress.md`（JSON 数字词法原样保留而非浮点重排、重复键保留、解析深度 24、部分 Unicode 空白边界近似、pending 上限按字节计）。
 - 生命周期：`app_main` 启动即 `er6_log_esp_init()` + `er6_log_esp_start_run()`；关键步骤写入一行一条；安装成功/已是目标版本 → `finish NORMAL`；`.ro-restore-failed` 或连续 3 次失败放弃 → `fail(ERROR 摘要)`。运行中为 RUNNING（UART 可读），重启后未封存字节自动落为 POWER_LOSS。任何分区/槽/IO 异常只禁用日志，不影响安装器。
 - 读取（UART0 115200，原 CH343 日志口，与 ESP_LOG 共存）：一行一条、不区分大小写，可加 `ER6LOG` 前缀（也接受裸命令）：`LIST`、`LATEST`、`GET <seq>`、`EXPORT`、`CLEAR`、`HELP`、`PING`、`VERSION`。读取命令不写 Flash；`CLEAR` 是唯一破坏性命令，运行中返回 `ERR BUSY`。输出为已脱敏文本（非 Python 的 BEGIN/END 帧协议）。
-- 保留：`GET /api/devlog` 的 RAM 16KB 日志仍在；Web/APSTA 安装逻辑未改。网页阶段已新增只读 GET /api/flashlog 与页面入口，详见下节。
-- 无 RTC/SNTP：`start_ms` 在时钟未校准时取开机毫秒（显示为 1970-01-01 UTC + uptime）；顺序以 seq 为准。UART0 交互、真实 esp_partition 跨复位持久化和 HTTP 只读接口已实机验证；真实掉电撕裂、看门狗/并发、实车安装流程尚未验证。
+- 保留：`GET /api/devlog` 的 RAM 16KB 日志仍在；Web/APSTA 安装逻辑未改。Flash 日志仅通过 UART0 串口读取；网页只保留原有安装器页面与 RAM 日志 `/api/devlog`，不提供持久日志网页入口或 HTTP 接口。
+- 无 RTC/SNTP：`start_ms` 在时钟未校准时取开机毫秒（显示为 1970-01-01 UTC + uptime）；顺序以 seq 为准。UART0 交互与真实 esp_partition 跨复位持久化已实机验证；后加过的网页日志入口已按车主 2026-12-23 晚要求移除；真实掉电撕裂、看门狗/并发、实车安装流程尚未验证。
 - 回滚：完整原始备份在 `C:/Users/xiagu/er6-prep/work/er6-installer-pre-flashlog-integration-20261223-184210`；把其中 main/CMakeLists.txt、main.c、partitions.csv、sdkconfig.defaults、README.md 等拷回并删除六个新模块文件后重编即可（不要动 `main/wifi_secret.local.h`）。
-- 最终集成版本（2026-12-23 19:30 构建，含网页只读 Flash 日志）：app 3,776,848 B SHA-256 `a00f202eb7e85ce6f8bcfa364b2e9eacbfdd16911f01a883657f36f1b5aeeef6`；merged 3,842,384 B SHA-256 `487635a6b4d0ebc78452b0302d2a95aa2b0434ee4955e6cbc4e94092a4c56f40`；ELF 13,322,448 B SHA-256 `aa0b814c3952ced98426105b7ae49006e416d1fe00b9a796b4ea1a65414f89d8`；bootloader `c950002c…`；partition-table `73a18b28…`（含 er6log）。**已写本地 dist、烧 COM7 Hash verified；实机启动 ELF aa0b814c…，UART0 的 ER6LOG VERSION/PING/HELP/LIST/LATEST/GET/EXPORT 与 CLEAR BUSY 实测正常；复位后旧 RUNNING 变 POWER_LOSS 且已提交正文可读。** 未实车验证车机安装流程。
+- 最终串口版（20:49 在移除网页入口后重建，COM7 实机验证）：app 3,773,600 B SHA-256 `ea39c7bf63c9fa8b4dbb221eee395d3b0aba05d7d12d9d3e11eda4752b8782e5`；merged 3,839,136 B SHA-256 `7e3e73f5e831329a5d52698a40413ae61b7fe3d177683a2465688e581c43bb17`；ELF 13,311,196 B SHA-256 `809e7c66c8cd1b51a0eddd899e2b947f3e631b669ac25aeeda4073468f5699d8`；bootloader `c950002c…`；partition-table `73a18b28…`。已写本地 dist、COM7 Hash verified，启动与 `ER6LOG VERSION/PING/LIST/LATEST/GET/EXPORT` 正常。
 - 主机测试（本地 C 核心）：1190 checks 0失败、ASan/UBSan RC=0、隐私差分117例安全失败0、随机JSON fuzz400/400、5个golden快照逐字节一致；详细维护记录不随源码公开。
 
 - 19:10 实机 UART0 RX 修复：console 读改为 `uart_driver_install(UART_NUM_0, 2048, 0, 0, NULL, 0)` + `uart_read_bytes()`（RX-only driver，不调用 uart_vfs_dev_use_driver，保留 console VFS 的 ESP_LOG TX 路径）；`er6_log_esp_start_console()` 提前到 app_main 早期；CMake REQUIRES 加 `esp_driver_uart`。boot 日志应为 `UART0 line console ready ... rx=uart_driver`。
@@ -69,8 +69,7 @@
 
 - 19:19 实机确认 UART 全通后：`er6_log_esp_note` 在 `append_n` 成功后立即 `er6_log_session_flush(s_session)`（flush 失败仅 ESP_LOGW），保证每条启动/安装进度 note 及失败前关键行及时成为 CRC 帧落盘，意外断电 POWER_LOSS 可恢复正文。
 
-## 网页只读 Flash 日志（19:30）
+## 网页入口（19:30曾加入只读 Flash 日志，20:50 已移除）
 
-- 新增只读 GET `/api/flashlog`：无参=`op=list`；`?op=list` / `?op=latest` / `?op=export` / `?op=get&seq=N`（N 为正整数）。响应为与串口 LIST/LATEST/GET/EXPORT 相同的已脱敏 UTF-8 文本，`text/plain; charset=utf-8`、`Cache-Control: no-store`。错误：400 参数/op 错，404 get/latest 未找到，503 日志分区不可用，500 NOMEM/IO。**只注册 GET，无任何 HTTP 清除/写入口**（CLEAR 仍只串口 UART0）；GET 只读不写 Flash，与串口共用同一 mutex。
-- 网页新增“持久 Flash 运行日志（只读）”卡片：Flash日志列表 / 最近Flash日志 / 导出Flash日志按钮、序号输入 + 按序号读取；输出走现有 `#out.textContent`（防 XSS），沿用 busy 防重入与 5s 状态刷新；原 RAM 本机日志保留。
-- 19:30 构建（home-ai IDF 5.5.7，warnings=0 error:=0，仅 `idf.py build`+`merge-bin`）：app 3,776,848 B SHA-256 `a00f202eb7e85ce6f8bcfa364b2e9eacbfdd16911f01a883657f36f1b5aeeef6`；merged 3,842,384 B SHA-256 `487635a6b4d0ebc78452b0302d2a95aa2b0434ee4955e6cbc4e94092a4c56f40`；ELF 13,322,448 B SHA-256 `aa0b814c3952ced98426105b7ae49006e416d1fe00b9a796b4ea1a65414f89d8`。**已在 COM7 实机验证 HTTP：** GET / HTTP200 页面含新按钮；/api/flashlog?op=list 200（755B，含持久历史+当前RUNNING）、latest 200（536B）、get&seq=15 200、export 200（3172B，6条）、重复list字节一致；op=clear/缺seq/非数字400、get99 404、POST405。读取不写Flash，CLEAR仍仅串口。
+- 按车主 2026-12-23 晚要求，移除 `/api/flashlog` 路由与 `index.html` 的持久日志按钮/读取函数，同时移除 `er6_log_esp_read_render`；持久日志只通过 UART0 115200 的 `ER6LOG` 命令读取。
+- 实机复测：`GET /` HTTP200，原安装器页面与 `/api/status`、`/api/devlog`（RAM 16KB 本机日志）保留；页面不含 Flash日志列表/导出Flash日志按钮；`GET /api/flashlog?op=list` HTTP404。原 COM7 串口命令 `ER6LOG VERSION/PING/LIST/LATEST/GET/EXPORT` 仍正常，历史日志仍保留。

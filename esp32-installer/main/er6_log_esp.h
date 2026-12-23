@@ -4,9 +4,6 @@
 #define ER6_LOG_ESP_H
 
 #include <stdbool.h>
-#include <stddef.h>
-#include <stdint.h>
-#include "er6_log.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -35,12 +32,6 @@ void er6_log_esp_fail(const char *fmt, ...) __attribute__((format(printf, 1, 2))
 void er6_log_esp_start_console(void);
 
 bool er6_log_esp_ready(void);
-
-// Read-only render for the HTTP endpoint: op = "list" | "latest" | "export" | "get" (uses seq).
-// Thread-safe (same s_mutex as the UART console); NEVER writes/erases flash. On ER6_LOG_OK,
-// *out is a malloc'ed NUL-terminated UTF-8 text (caller free()) and *out_len its byte length.
-// Errors: NOT_FOUND (get/latest), NOMEM, IO, INVALID (bad op / log not ready).
-er6_log_err_t er6_log_esp_read_render(const char *op, uint32_t seq, char **out, size_t *out_len);
 
 #ifdef __cplusplus
 }
