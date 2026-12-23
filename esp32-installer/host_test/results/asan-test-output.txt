@@ -161,4 +161,20 @@ ok   T10 status during busy made zero network calls
 ok   T10 background refresh helper takes gate, runs, releases
 ok   T10 refresh helper with no netif made no external network call
 
-CHECKS=140 FAILS=0
+[T11] installed fast-path + step4 verify require timer enabled, reject update-hold, accept self-OTA newer version
+ok   T11 fake shell on 127.0.0.1:4445
+ok   T11 step4 verify accepts v8/timer enabled/no hold
+ok   T11 step4 verify accepts newer v9 from self-OTA race
+ok   T11 step4 verify rejects .update-hold
+ok   T11 step4 verify rejects timer disabled
+ok   T11 step4 verify rejects older version 7
+ok   T11 step4 verify rejects missing hold result
+ok   T11 A=8 + timer enabled + no hold => DONE (legitimate already-installed path)
+ok   T11 clean installed state not marked failure
+ok   T11 A=8 but timer disabled => STOP/FAULT and no success log
+ok   T11 disabled-timer failure reason logged
+ok   T11 A=8 + .update-hold => STOP/FAULT and no success log
+ok   T11 update-hold failure reason logged
+ok   T11 gate free after probe cases
+
+CHECKS=154 FAILS=0

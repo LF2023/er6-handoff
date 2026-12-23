@@ -706,6 +706,7 @@ static atomic_int g_srv_mode = SRV_OFF;
 static atomic_int g_srv_accepts = 0;
 static atomic_int g_srv_version_replies = 0;
 static atomic_int g_srv_verify_held = 0;
+static char g_srv_probe_response[2048];
 
 static void *fake_srv_loop(void *arg) {
     (void)arg;
@@ -738,7 +739,7 @@ static void *fake_srv_loop(void *arg) {
         }
         if (mode == SRV_SHELL_FAIL) {
             if (strstr(buf, "AUTOUPDATE_VERSION") && strstr(buf, "__ER6_END__")) {
-                const char *resp = "0\n__ER6_END__\n";
+                const char *resp = g_srv_probe_response[0] ? g_srv_probe_response : "0\n__ER6_END__\n";
                 ssize_t _ign = send(c, resp, strlen(resp), 0); (void)_ign;
                 atomic_fetch_add(&g_srv_version_replies, 1);
             }
@@ -784,6 +785,7 @@ static int fake_srv_start(srv_mode_t mode) {
     atomic_store(&g_srv_accepts, 0);
     atomic_store(&g_srv_version_replies, 0);
     atomic_store(&g_srv_verify_held, 0);
+    g_srv_probe_response[0] = 0;
     if (pthread_create(&g_srv_thread, NULL, fake_srv_loop, NULL) != 0) { close(fd); g_srv_fd = -1; return -1; }
     g_srv_running = 1;
     return 0;
@@ -1436,6 +1438,59 @@ static void test_10_status_cache_only(void) {
     CHECK(atomic_load(&f_netif_get_ip_info_calls) == 0, "T10 refresh helper with no netif made no external network call");
 }
 
+static int run_probe_attempt(const char *response, int *fails_out) {
+    snprintf(g_srv_probe_response, sizeof(g_srv_probe_response), "%s", response);
+    int busy = OP_NONE;
+    if (!op_try_begin(OP_INSTALL, &busy)) return -999;
+    int fails = 0;
+    int r = installer_attempt(&fails);
+    op_end();
+    if (fails_out) *fails_out = fails;
+    return r;
+}
+
+static void test_11_installer_state_verification(void) {
+    printf("\n[T11] installed fast-path + step4 verify require timer enabled, reject update-hold, accept self-OTA newer version\n");
+    fake_env_reset(); reset_runtime_state(); installer_control_reset();
+    CHECK(fake_srv_start(SRV_SHELL_FAIL) == 0, "T11 fake shell on 127.0.0.1:4445");
+    strcpy(s_car_ip, "127.0.0.1");
+    s_car_ip_hint[0] = 0;
+    s_sta_netif = NULL;
+    s_sta_connected = false;
+    CHECK(install_verify_ok("8\nenabled\nER6_NO_UPDATE_HOLD\n"), "T11 step4 verify accepts v8/timer enabled/no hold");
+    CHECK(install_verify_ok("9\nenabled\nER6_NO_UPDATE_HOLD\n"), "T11 step4 verify accepts newer v9 from self-OTA race");
+    CHECK(!install_verify_ok("8\nenabled\nER6_UPDATE_HOLD\n"), "T11 step4 verify rejects .update-hold");
+    CHECK(!install_verify_ok("8\ndisabled\nER6_NO_UPDATE_HOLD\n"), "T11 step4 verify rejects timer disabled");
+    CHECK(!install_verify_ok("7\nenabled\nER6_NO_UPDATE_HOLD\n"), "T11 step4 verify rejects older version 7");
+    CHECK(!install_verify_ok("8\nenabled\n"), "T11 step4 verify rejects missing hold result");
+
+    const char *good = "V=23 A=8 T=enabled\nL4444=0\nL4445=1\n8\nER6_NO_UPDATE_HOLD\n__ER6_END__\n";
+    const char *timer_off = "V=23 A=8 T=disabled\nL4444=0\nL4445=1\n8\nER6_NO_UPDATE_HOLD\n__ER6_END__\n";
+    const char *held = "V=23 A=8 T=enabled\nL4444=0\nL4445=1\n8\nER6_UPDATE_HOLD\n__ER6_END__\n";
+
+    atomic_store(&f_finish_normal_calls, 0); s_led_state = LED_WORK; log_clear();
+    int fails = 0;
+    int r = run_probe_attempt(good, &fails);
+    CHECK(r == INSTALL_ATTEMPT_DONE && fails == 0 && s_led_state == LED_DONE && atomic_load(&f_finish_normal_calls) == 1,
+          "T11 A=8 + timer enabled + no hold => DONE (legitimate already-installed path)");
+    CHECK(!log_contains("not reporting success"), "T11 clean installed state not marked failure");
+
+    atomic_store(&f_finish_normal_calls, 0); s_led_state = LED_WORK; log_clear();
+    r = run_probe_attempt(timer_off, &fails);
+    CHECK(r == INSTALL_ATTEMPT_STOP && fails == 0 && s_led_state == LED_FAULT && atomic_load(&f_finish_normal_calls) == 0,
+          "T11 A=8 but timer disabled => STOP/FAULT and no success log");
+    CHECK(log_contains("timer_enabled=0 update_hold=0 no_hold=1; not reporting success"), "T11 disabled-timer failure reason logged");
+
+    atomic_store(&f_finish_normal_calls, 0); s_led_state = LED_WORK; log_clear();
+    r = run_probe_attempt(held, &fails);
+    CHECK(r == INSTALL_ATTEMPT_STOP && fails == 0 && s_led_state == LED_FAULT && atomic_load(&f_finish_normal_calls) == 0,
+          "T11 A=8 + .update-hold => STOP/FAULT and no success log");
+    CHECK(log_contains("timer_enabled=1 update_hold=1 no_hold=0; not reporting success"), "T11 update-hold failure reason logged");
+
+    fake_srv_stop();
+    CHECK(get_op_kind() == OP_NONE && is_gate_free(), "T11 gate free after probe cases");
+}
+
 int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
     g_installer_owns_gate_fn = test_installer_owns_gate;
@@ -1459,6 +1514,7 @@ int main(void) {
     test_08_carip_and_web_action_conflicts();
     test_09_reconnect_claim_no_lost_wakeup();
     test_10_status_cache_only();
+    test_11_installer_state_verification();
     printf("\nCHECKS=%d FAILS=%d\n", g_checks, g_fails);
     return g_fails ? 1 : 0;
 }

@@ -728,6 +728,17 @@ static int cmd_wait(int s, char *resp, int cap, const char *cmd, const char *mar
     return wait_marker(s, resp, cap, marker, timeout_ms);
 }
 
+// Step-4 acceptance: the requested updater version or newer (the v8 engine may self-OTA
+// to v9 before this check), timer enabled, and no application-update hold left behind by
+// the v7->v8 transition. A present version alone is not proof of a usable installation.
+static bool install_verify_ok(const char *resp) {
+    if (!resp) return false;
+    return atoi(resp) >= AUTOUPDATE_WANT &&
+           strstr(resp, "enabled") != NULL &&
+           strstr(resp, "ER6_NO_UPDATE_HOLD") != NULL &&
+           strstr(resp, "ER6_UPDATE_HOLD") == NULL;
+}
+
 // ---------------------------------------------------------------------------
 // Installation over the car's shell (4445 preferred, else 4444)
 // ---------------------------------------------------------------------------
@@ -804,17 +815,20 @@ static int install_autoupdate(int s) {
     }
     er6_log_esp_note("install: install.sh reported AU_RC=0");
     if (!cmd_wait(s, resp, sizeof(resp),
-                  "cat /data/hellocar/AUTOUPDATE_VERSION; systemctl is-enabled er6-autoupdate.timer",
+                  "cat /data/hellocar/AUTOUPDATE_VERSION; systemctl is-enabled er6-autoupdate.timer; "
+                  "[ -e /data/hellocar/.update-hold ] && echo ER6_UPDATE_HOLD || echo ER6_NO_UPDATE_HOLD",
                   "__AU4__", 30000)) {
         ESP_LOGE(TAG, "step 4 timeout");
         return 0;
     }
     ESP_LOGI(TAG, "verify: %s", resp);
-    if (atoi(resp) != AUTOUPDATE_WANT) {
-        ESP_LOGE(TAG, "verify failed: AUTOUPDATE_VERSION=%d want %d", atoi(resp), AUTOUPDATE_WANT);
+    if (!install_verify_ok(resp)) {
+        ESP_LOGE(TAG, "verify failed: AUTOUPDATE_VERSION=%d want>=%d timer_enabled=%d update_hold=%d",
+                 atoi(resp), AUTOUPDATE_WANT, strstr(resp, "enabled") != NULL, strstr(resp, "ER6_UPDATE_HOLD") != NULL);
+        er6_log_esp_note("install: verify failed (version=%d want>=%d timer_enabled=%d update_hold=%d)",
+                         atoi(resp), AUTOUPDATE_WANT, strstr(resp, "enabled") != NULL, strstr(resp, "ER6_UPDATE_HOLD") != NULL);
         return 0;
     }
-    if (!strstr(resp, "enabled")) { ESP_LOGE(TAG, "timer not enabled!"); er6_log_esp_note("install: verify failed - timer not enabled"); return 0; }
     er6_log_esp_note("install: verified AUTOUPDATE_VERSION=%d and timer enabled", AUTOUPDATE_WANT);
     return 1;
 }
@@ -1138,6 +1152,7 @@ static const char INSTALLER_PROBE_CMD[] =
         "T=$(systemctl is-enabled er6-autoupdate.timer 2>/dev/null)\"; "
         "echo \"L4444=$(netstat -ltn 2>/dev/null | grep -c ':4444 ')\"; "
         "echo \"L4445=$(netstat -ltn 2>/dev/null | grep -c ':4445 ')\"; "
+        "[ -e /data/hellocar/.update-hold ] && echo ER6_UPDATE_HOLD || echo ER6_NO_UPDATE_HOLD; "
         "cat /data/hellocar/AUTOUPDATE_VERSION 2>/dev/null; "
         "[ -e /data/hellocar/.ro-restore-failed ] && echo RORESTORE_FAILED";
 
@@ -1734,9 +1749,21 @@ static int installer_attempt(int *fails) {
         return INSTALL_ATTEMPT_STOP;
     }
     char av[32] = "";
+    char tv[32] = "";
     if (rc == 0) kv_get(out, "A=", av, sizeof(av));
+    if (rc == 0) kv_get(out, "T=", tv, sizeof(tv));
     int have = (rc == 0) ? atoi(av) : 0;
     if (rc == 0 && have >= AUTOUPDATE_WANT) {
+        bool timer_enabled = (strcmp(tv, "enabled") == 0);
+        bool update_hold = (strstr(out, "ER6_UPDATE_HOLD") != NULL);
+        bool no_hold = (strstr(out, "ER6_NO_UPDATE_HOLD") != NULL);
+        if (!timer_enabled || update_hold || !no_hold) {
+            ESP_LOGE(TAG, "installed version %d but timer_enabled=%d update_hold=%d no_hold=%d; not reporting success", have, timer_enabled, update_hold, no_hold);
+            er6_log_esp_note("installed version %d but timer_enabled=%d update_hold=%d no_hold=%d; not reporting success", have, timer_enabled, update_hold, no_hold);
+            er6_log_esp_fail("安装器停止：车机已有 AUTOUPDATE_VERSION=%d，但 timer_enabled=%d update_hold=%d no_hold=%d，不报告安装成功", have, timer_enabled, update_hold, no_hold);
+            s_led_state = LED_FAULT;
+            return INSTALL_ATTEMPT_STOP;
+        }
         ESP_LOGI(TAG, "er6-autoupdate already installed (version %d, want %d)", have, AUTOUPDATE_WANT);
         er6_log_esp_note("er6-autoupdate already installed (version %d, want %d)", have, AUTOUPDATE_WANT);
         er6_log_esp_finish_normal();
