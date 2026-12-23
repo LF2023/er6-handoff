@@ -79,6 +79,147 @@ void er6_log_esp_init(void) {
 
 bool er6_log_esp_ready(void) { return s_ready; }
 
+// ---------------------------------------------------------------------------
+// Install-outcome persistence (same er6log partition, append-only text marker).
+// No new partition, no erase, no NVS access: only append to the active run.
+// ---------------------------------------------------------------------------
+static bool install_state_name_valid(const char *state) {
+    return state != NULL && (strcmp(state, "NOT_EXECUTED") == 0 ||
+                             strcmp(state, "FAILED") == 0 ||
+                             strcmp(state, "SUCCESS") == 0 ||
+                             strcmp(state, "UNKNOWN") == 0);
+}
+
+static er6_prev_install_state_t prev_state_from_name(const char *name) {
+    if (name == NULL || name[0] == 0) return ER6_PREV_INSTALL_NONE;
+    if (strcmp(name, "NOT_EXECUTED") == 0) return ER6_PREV_INSTALL_NOT_EXECUTED;
+    if (strcmp(name, "FAILED") == 0) return ER6_PREV_INSTALL_FAILED;
+    if (strcmp(name, "SUCCESS") == 0) return ER6_PREV_INSTALL_SUCCESS;
+    if (strcmp(name, "UNKNOWN") == 0) return ER6_PREV_INSTALL_UNKNOWN;
+    return ER6_PREV_INSTALL_UNKNOWN;   // malformed marker: fail closed
+}
+
+// Find the last complete line-prefixed marker in a sanitized text/summary buffer.
+static bool last_install_state_marker(const char *text, char *out, size_t cap) {
+    if (out == NULL || cap == 0) return false;
+    out[0] = 0;
+    if (text == NULL) return false;
+    static const char needle[] = "ER6_INSTALL_STATE=";
+    const size_t nl = sizeof(needle) - 1;
+    bool found = false;
+    const char *p = text;
+    while ((p = strstr(p, needle)) != NULL) {
+        if (p != text && p[-1] != '\n' && p[-1] != '\r') { p += nl; continue; }
+        const char *q = p + nl;
+        size_t n = 0;
+        while (q[n] && q[n] != '\n' && q[n] != '\r' && q[n] != ' ' && q[n] != '\t' && q[n] != '=' && n < 31) n++;
+        if (n > 0 && n < cap) { memcpy(out, q, n); out[n] = 0; found = true; }
+        p = q + n;
+    }
+    return found;
+}
+
+bool er6_log_esp_mark_install_state(const char *state, const char *detail) {
+    if (!s_ready || !install_state_name_valid(state)) return false;
+    char buf[384];
+    int n = snprintf(buf, sizeof(buf), "ER6_INSTALL_STATE=%s", state);
+    if (n < 0 || n >= (int)sizeof(buf)) return false;
+    if (detail != NULL && detail[0] != 0) {
+        int m = snprintf(buf + n, sizeof(buf) - (size_t)n, " %s", detail);
+        if (m < 0 || n + m >= (int)sizeof(buf) - 1) return false;
+        n += m;
+    }
+    if (n > (int)sizeof(buf) - 2) return false;
+    buf[n++] = '\n';
+    buf[n] = 0;
+    bool ok = false;
+    log_lock();
+    if (s_ready && s_session != NULL) {
+        er6_log_err_t e = er6_log_session_append_n(s_session, buf, (size_t)n);
+        if (e == ER6_LOG_OK) e = er6_log_session_flush(s_session);
+        ok = (e == ER6_LOG_OK && !s_session->truncated);   // a dropped marker is not durable
+    }
+    log_unlock();
+    return ok;
+}
+
+static er6_prev_install_state_t classify_record_view(const er6_log_view_t *v,
+                                                        const char *body, const char *summary) {
+    if (v == NULL) return ER6_PREV_INSTALL_UNKNOWN;
+    if (v->state == ER6_LOG_ST_CORRUPT) return ER6_PREV_INSTALL_UNKNOWN;
+    char name[32] = "";
+    char summary_name[32] = "";
+    (void)last_install_state_marker(body, name, sizeof(name));
+    if (last_install_state_marker(summary, summary_name, sizeof(summary_name)))
+        snprintf(name, sizeof(name), "%s", summary_name);   // summary is written later
+    er6_prev_install_state_t p = prev_state_from_name(name);
+    if (p == ER6_PREV_INSTALL_NONE) return ER6_PREV_INSTALL_NONE;
+    if (v->state == ER6_LOG_ST_NORMAL)
+        return p == ER6_PREV_INSTALL_SUCCESS ? ER6_PREV_INSTALL_SUCCESS : ER6_PREV_INSTALL_UNKNOWN;
+    if (v->state == ER6_LOG_ST_ERROR)
+        return p == ER6_PREV_INSTALL_SUCCESS ? ER6_PREV_INSTALL_UNKNOWN : p;
+    if (v->state == ER6_LOG_ST_RUNNING || v->state == ER6_LOG_ST_POWER_LOSS) {
+        if (p == ER6_PREV_INSTALL_NOT_EXECUTED) return ER6_PREV_INSTALL_NOT_EXECUTED;
+        return ER6_PREV_INSTALL_UNKNOWN;
+    }
+    return ER6_PREV_INSTALL_UNKNOWN;
+}
+
+// Read a rooted record and classify it. Must be called with log_lock held.
+static er6_prev_install_state_t classify_seq_locked(uint32_t seq) {
+    er6_log_view_t v;
+    char *body = NULL;
+    char *summary = NULL;
+    er6_log_err_t e = er6_log_store_read_seq(&s_store, seq, &v, &body, &summary);
+    if (e != ER6_LOG_OK) { free(body); free(summary); return ER6_PREV_INSTALL_UNKNOWN; }
+    er6_prev_install_state_t p = classify_record_view(&v, body, summary);
+    free(body); free(summary);
+    return p;
+}
+
+er6_prev_install_state_t er6_log_esp_previous_install_state(void) {
+    if (!s_ready) return ER6_PREV_INSTALL_UNKNOWN;   // no durable store => fail closed, never allow write
+    er6_log_view_t views[ER6_LOG_SLOT_COUNT];
+    bool is_rec[ER6_LOG_SLOT_COUNT];
+    int top = -1;
+    log_lock();
+    for (int i = 0; i < (int)ER6_LOG_SLOT_COUNT; i++) {
+        is_rec[i] = false;
+        er6_log_err_t e = er6_log_inspect(&s_store, i, &views[i]);
+        if (e != ER6_LOG_OK) { log_unlock(); return ER6_PREV_INSTALL_UNKNOWN; }
+        // A bad header leaves no trustworthy seq; fail closed instead of silently
+        // falling back to an older valid record. Same for a latest corrupt payload.
+        if (views[i].kind == ER6_LOG_KIND_INVALID || views[i].state == ER6_LOG_ST_CORRUPT) {
+            log_unlock(); return ER6_PREV_INSTALL_UNKNOWN;
+        }
+        if (views[i].kind == ER6_LOG_KIND_RECORD) {
+            is_rec[i] = true;
+            if (top < 0 || views[i].seq > views[top].seq) top = i;
+        }
+    }
+    if (top < 0) { log_unlock(); return ER6_PREV_INSTALL_NONE; }
+    er6_prev_install_state_t p = classify_seq_locked(views[top].seq);
+    if (p == ER6_PREV_INSTALL_NONE &&
+        (views[top].state == ER6_LOG_ST_RUNNING || views[top].state == ER6_LOG_ST_POWER_LOSS)) {
+        // A reset after start_run() but before the carry-forward UNKNOWN marker was
+        // written leaves an unmarked unsealed top record. Look at the next-highest
+        // retained records; if the last actual marker was UNKNOWN, keep the latch.
+        uint32_t limit = views[top].seq;
+        for (;;) {
+            int cand = -1;
+            for (int i = 0; i < (int)ER6_LOG_SLOT_COUNT; i++) {
+                if (!is_rec[i] || views[i].seq >= limit) continue;
+                if (cand < 0 || views[i].seq > views[cand].seq) cand = i;
+            }
+            if (cand < 0) break;
+            er6_prev_install_state_t cp = classify_seq_locked(views[cand].seq);
+            if (cp != ER6_PREV_INSTALL_NONE) { log_unlock(); return cp; }
+            limit = views[cand].seq;
+        }
+    }
+    log_unlock();
+    return p;
+}
 void er6_log_esp_add_known_secret(const char *secret) {
     if (!s_ready || secret == NULL || secret[0] == '\0') return;
     log_lock();
@@ -124,16 +265,19 @@ void er6_log_esp_note(const char *fmt, ...) {
     log_unlock();
 }
 
-void er6_log_esp_finish_normal(void) {
-    if (!s_ready) return;
+bool er6_log_esp_finish_normal(void) {
+    if (!s_ready) return false;
+    bool ok = false;
     log_lock();
     if (s_session != NULL) {
         er6_log_session_t *s = s_session; s_session = NULL;
         er6_log_err_t e = er6_log_session_finish(s);
+        ok = (e == ER6_LOG_OK);
         if (e != ER6_LOG_OK) ESP_LOGW(ER6_LOG_ESP_TAG, "finish failed (%d)", (int)e);
         er6_log_session_free(s);
     }
     log_unlock();
+    return ok;
 }
 
 void er6_log_esp_fail(const char *fmt, ...) {
@@ -207,7 +351,7 @@ static const char ER6_LOG_HELP_TEXT[] =
     "  ER6LOG LATEST            读取保留集中序号最大的记录\n"
     "  ER6LOG GET <seq>         按序号读取指定记录\n"
     "  ER6LOG EXPORT            导出全部可见历史（含 RUNNING）\n"
-    "  ER6LOG CLEAR             清除全部历史（会擦除；运行中返回 ERR BUSY）\n"
+    "  ER6LOG CLEAR             清除历史（UNKNOWN 未决时拒绝；运行中返回 ERR BUSY）\n"
     "  ER6LOG HELP / PING / VERSION\n"
     "读取命令不写 Flash；LIST/LATEST/GET/EXPORT 输出已脱敏文本。\n";
 
@@ -280,6 +424,11 @@ static void er6_log_console_handle_line(char *line) {
 
     if (strcmp(cmd, "CLEAR") == 0) {
         if (*rest != '\0') { con_str("ERR BAD_ARG usage: CLEAR (no arguments)\n"); return; }
+        // Never let log housekeeping erase the only durable UNKNOWN latch.
+        if (er6_log_esp_previous_install_state() == ER6_PREV_INSTALL_UNKNOWN) {
+            con_str("ERR LOCKED UNKNOWN install state; CLEAR refused\n");
+            return;
+        }
         uint32_t removed = 0;
         log_lock(); er6_log_err_t e = er6_log_store_clear(&s_store, &removed); log_unlock();
         if (e == ER6_LOG_OK) { char m[64]; snprintf(m, sizeof(m), "OK CLEARED %u records\n", (unsigned)removed); con_str(m); }
@@ -360,4 +509,3 @@ void er6_log_esp_start_console(void) {
     ESP_LOGI(ER6_LOG_ESP_TAG, "UART0 line console ready: type ER6LOG HELP (115200, rx=%s)",
              s_uart_driver_installed ? "uart_driver" : "stdin-vfs");
 }
-

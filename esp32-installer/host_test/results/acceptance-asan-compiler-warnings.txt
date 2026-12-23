@@ -1,0 +1,3 @@
+host_test/test_installer.c:199:19: warning: array ‘_binary_autoupdate_md5_txt_end’ assumed to have one element
+  199 | extern const char _binary_autoupdate_md5_txt_end[] __attribute__((alias("_binary_autoupdate_md5_txt_start")));
+      |                   ^~~~~~~~~~~~~~~~~~~~~~~~~~~~~~

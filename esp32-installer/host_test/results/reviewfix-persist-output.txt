@@ -1,0 +1,25 @@
+ERR LOCKED UNKNOWN install state; CLEAR refused
+ok   fresh Flash: previous state NONE
+ok   active run marker NOT_EXECUTED persisted
+ok   Flash contains ER6_SIGNAL UNKNOWN led/manual line
+ok   reading active record returns NOT_EXECUTED
+ok   pre-write UNKNOWN marker persisted
+ok   reading active record returns UNKNOWN
+ok   UNKNOWN without target/transaction binding cannot be cleared
+ok   UNKNOWN binding persisted and read back exactly
+ok   sealed UNKNOWN still detected
+ok   CLEAR refused while UNKNOWN is sealed (Flash unchanged)
+ok   after reboot actual Flash scan returns UNKNOWN
+ok   after reboot the original UNKNOWN target/transaction binding is still readable
+ok   carry window: unmarked unsealed new record still inherits old UNKNOWN
+ok   SUCCESS marker persisted after strict success
+ok   finish_normal returns true on NORMAL seal
+ok   after sealed SUCCESS previous state is SUCCESS
+ok   after reboot actual Flash scan returns SUCCESS
+ok   Flash contains ER6_SIGNAL SUCCESS led/manual line
+ok   SUCCESS candidate marker persisted before seal
+ok   unsealed SUCCESS after power loss -> previous state UNKNOWN
+ok   found top record for corruption test
+ok   corrupted latest record header fails closed to UNKNOWN
+PERSIST_CHECKS=22 FAILS=0
+persist_exit=0

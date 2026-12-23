@@ -29,6 +29,7 @@
 
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "freertos/semphr.h"
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "esp_err.h"
@@ -158,19 +159,37 @@ static void op_end(void) {
     op_release();
 }
 
-// LED state: green blinking = working, red blinking = fault, off = done.
-enum { LED_WORK = 0, LED_FAULT, LED_DONE };
+// LED state semantics (single authoritative mapping):
+//   LED_WORK     = green blinking : waiting for the head unit / installing
+//   LED_DONE     = green solid    : strict acceptance passed (new install or healthy existing)
+//   LED_FAULT    = red blinking   : definite failure (explicit negative result)
+//   LED_ISOLATED = red solid      : UNKNOWN or safety hold (manual intervention required)
+// LED off is never a success signal. LED init/driver failure is a boot fault and is not success.
+enum { LED_WORK = 0, LED_FAULT, LED_DONE, LED_ISOLATED };
 static volatile int s_led_state = LED_WORK;
+
+static const char *led_signal_name(int st) {
+    switch (st) {
+        case LED_WORK: return "GREEN_BLINK";
+        case LED_DONE: return "GREEN_SOLID";
+        case LED_FAULT: return "RED_BLINK";
+        case LED_ISOLATED: return "RED_SOLID";
+        default: return "UNKNOWN_SIGNAL";
+    }
+}
 
 // ---------------------------------------------------------------------------
 // Status LED: onboard WS2812 RGB on GPIO48 (小丫板 / DevKitC-1 v1.0).
 //   green blinking = working (searching for the head unit / installing)
-//   red blinking   = fault (reached the head unit but installation failed; still retrying)
-//   LED off        = done (er6-autoupdate installed — safe to unplug the ESP32)
-//   No light before a verified start is not success; consult the UART log on boot failure.
+//   green solid    = strict acceptance success (including an already healthy install)
+//   red blinking   = definite failure (manifest rejection, AU_RC!=0, strict verify FAIL)
+//   red solid      = UNKNOWN / safety isolation (manual intervention required)
+//   LED off        = never success; consult the UART log on boot failure.
+// The driver is verified with a real frame before any install task starts.
 // ---------------------------------------------------------------------------
 #define LED_GPIO GPIO_NUM_48
 static led_strip_handle_t s_led = NULL;
+static SemaphoreHandle_t s_led_lock = NULL;  // serializes LED driver access (mutex, never a critical section)
 
 static esp_err_t led_set(uint8_t r, uint8_t g, uint8_t b) {
     if (!s_led) return ESP_FAIL;
@@ -181,6 +200,8 @@ static esp_err_t led_set(uint8_t r, uint8_t g, uint8_t b) {
 }
 
 static esp_err_t led_init(void) {
+    if (s_led_lock == NULL) s_led_lock = xSemaphoreCreateMutex();
+    if (s_led_lock == NULL) { ESP_LOGE(TAG, "LED lock init failed"); return ESP_FAIL; }
     led_strip_config_t strip_cfg = {
         .strip_gpio_num = LED_GPIO,
         .max_leds = 1,
@@ -203,24 +224,45 @@ static esp_err_t led_init(void) {
     return led_strip_clear(s_led);
 }
 
+// Publish a LED state and immediately present its first frame. Returns the driver
+// result so a success transition can refuse to report success when the solid-green
+// frame cannot be written. LED output is serialized with led_task by a mutex
+// (never inside a critical section: led_strip_refresh may block).
+static esp_err_t led_publish(int st) {
+    esp_err_t e;
+    if (s_led_lock) xSemaphoreTake(s_led_lock, portMAX_DELAY);
+    if (st != LED_WORK && st != LED_FAULT && st != LED_DONE && st != LED_ISOLATED) st = LED_ISOLATED;
+    s_led_state = st;
+    if (st == LED_DONE) e = led_set(0, 128, 0);
+    else if (st == LED_ISOLATED || st == LED_FAULT) e = led_set(128, 0, 0);
+    else e = led_set(0, 128, 0);
+    if (s_led_lock) xSemaphoreGive(s_led_lock);
+    return e;
+}
+
 static void led_task(void *arg) {
     bool on = false;
-    bool done_cleared = false;
     for (;;) {
-        if (s_led_state == LED_DONE) {
-            if (!done_cleared) { led_set(0, 0, 0); done_cleared = true; }
-            vTaskDelay(pdMS_TO_TICKS(1000));
+        TickType_t delay = pdMS_TO_TICKS(500);
+        if (s_led_lock) xSemaphoreTake(s_led_lock, portMAX_DELAY);
+        int st = s_led_state;
+        if (st == LED_DONE) {
+            led_set(0, 128, 0);          // green solid = acceptance success
+            delay = pdMS_TO_TICKS(1000);
+        } else if (st == LED_ISOLATED) {
+            led_set(128, 0, 0);          // red solid = UNKNOWN / safety isolation
+            delay = pdMS_TO_TICKS(1000);
         } else {
-            done_cleared = false;
             on = !on;
             if (on) {
-                if (s_led_state == LED_FAULT) led_set(128, 0, 0);
+                if (st == LED_FAULT) led_set(128, 0, 0);
                 else led_set(0, 128, 0);
             } else {
                 led_set(0, 0, 0);
             }
-            vTaskDelay(pdMS_TO_TICKS(500));
         }
+        if (s_led_lock) xSemaphoreGive(s_led_lock);
+        vTaskDelay(delay);
     }
 }
 
@@ -372,15 +414,654 @@ static int cmd_wait(int s, char *resp, int cap, const char *cmd, const char *mar
     return wait_marker(s, resp, cap, marker, timeout_ms);
 }
 
-// Step-4 acceptance: the requested updater version or newer (the v8 engine may self-OTA
-// to v9 before this check), timer enabled, and no application-update hold left behind by
-// the v7->v8 transition. A present version alone is not proof of a usable installation.
-static bool install_verify_ok(const char *resp) {
-    if (!resp) return false;
-    return atoi(resp) >= AUTOUPDATE_WANT &&
-           strstr(resp, "enabled") != NULL &&
-           strstr(resp, "ER6_NO_UPDATE_HOLD") != NULL &&
-           strstr(resp, "ER6_UPDATE_HOLD") == NULL;
+// ---------------------------------------------------------------------------
+// Strict install outcome + read-only compatibility / acceptance checks
+// NOT_EXECUTED = no persistent-write command was sent
+// FAILED       = an explicit device answer proved the required state false
+// SUCCESS      = every postcondition below passed
+// UNKNOWN      = a write may have begun but its result is unconfirmed
+// ---------------------------------------------------------------------------
+enum {
+    INSTALL_STATE_NOT_EXECUTED = 0,
+    INSTALL_STATE_FAILED,
+    INSTALL_STATE_SUCCESS,
+    INSTALL_STATE_UNKNOWN,
+    INSTALL_STATE_NO_TARGET = -1
+};
+static volatile int s_install_state = INSTALL_STATE_NOT_EXECUTED;
+static volatile bool s_unknown_hold = false; // persistent UNKNOWN latch: read-only recovery only
+static int s_step3_timeout_ms = 300000;      // host tests shorten; production 5 min
+static bool s_unknown_mismatch_emitted = false;
+
+#define COMPAT_EXPECT_UID "0"
+#define COMPAT_EXPECT_HOST "dra7xx-evm"
+#define COMPAT_EXPECT_ARCH "armv7l"
+#define COMPAT_EXPECT_KREL "4.4.84-00466-g29fd8b0-dirty"
+#define COMPAT_EXPECT_KVER "#1_SMP_PREEMPT_Wed_Sep_30_17:16:30_CST_2020"
+#define COMPAT_MIN_DATA_KB 65536u   // room for the v8 payload and v7 snapshot
+#define COMPAT_MIN_ROOT_KB 16384u   // room for systemd unit mirror / recovery files
+#define EMPTY_SHA256 "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+static const char *const COMPAT_V7_SHA256[5] = {
+    "1b82753eec446828ceee4dbcd85c93ac2fd8c274b67dd2a4031cef3990d60c72",
+    "39be117023478d3692d5140899ce6b8c6b5e26bca0f17f1aa1df8cb36e56d88b",
+    "40a0cf0a316a81e05264c2bb9da36f993e8a81e39c782d68c44ae341149d6bfd",
+    "7c93d014af71aa145dd3f7347d44300a849ad1eadfe9c728818c59adc180398f",
+    "a784be71fc94c1334d97b5650804dcf264b7079fb07263e1311fc1cf3a833d17"
+};
+
+// Read-only shell queries only (cat/id/uname/systemctl is-*/df/awk/sha256sum).
+#define STATE_PROBE_CMD "p(){ printf '%s=%s\\n' \"$1\" \"$2\"; }; p UID \"$(id -u 2>/dev/null)\"; p HOST \"$(uname -n 2>/dev/null)\"; p ARCH \"$(uname -m 2>/dev/null)\"; p KREL \"$(uname -r 2>/dev/null)\"; p KVER \"$(uname -v 2>/dev/null | tr ' ' '_')\"; p AUTOVER \"$(cat /data/hellocar/AUTOUPDATE_VERSION 2>/dev/null)\"; p TIMER_ENABLED \"$(systemctl is-enabled er6-autoupdate.timer 2>/dev/null)\"; p TIMER_ACTIVE \"$(systemctl is-active er6-autoupdate.timer 2>/dev/null)\"; p RECOVERY_ACTIVE \"$(systemctl is-active er6-update-recover.service 2>/dev/null)\"; p BT_ACTIVE \"$(systemctl is-active bt.service 2>/dev/null)\"; p HOLD \"$([ -e /data/hellocar/.update-hold ] && echo 1 || echo 0)\"; p ROFAIL \"$([ -e /data/hellocar/.ro-restore-failed ] && echo 1 || echo 0)\"; p TX_PENDING \"$([ -e /data/hellocar/.update-pending ] && echo 1 || echo 0)\"; p TX_LOCK \"$([ -e /data/hellocar/.update-lock ] && echo 1 || echo 0)\"; p RESCUE_STATE \"$(cat /data/hellocar/.updater-rescue/state 2>/dev/null)\"; p ABLINE \"$(awk 'NF { print $1, $2, $3, $4, $5, NF; exit }' /data/hellocar/updater-ab/state 2>/dev/null)\"; p ROOT_OPTS \"$(awk '$2==\"/\"{print $4; exit}' /proc/mounts 2>/dev/null)\"; p DATA_AVAIL_KB \"$(df -Pk /data 2>/dev/null | awk 'NR==2 {print $4}')\"; p ROOT_AVAIL_KB \"$(df -Pk / 2>/dev/null | awk 'NR==2 {print $4}')\"; p SYSUNIT \"$([ -d /etc/systemd/system ] && echo 1 || echo 0)\"; p B1 \"$(sha256sum /data/hellocar/systemd/er6-autoupdate.service 2>/dev/null | awk '{print $1}')\"; p B2 \"$(sha256sum /data/hellocar/scripts/er6-autoupdate.sh 2>/dev/null | awk '{print $1}')\"; p B3 \"$(sha256sum /data/hellocar/media/screen_updating.h264 2>/dev/null | awk '{print $1}')\"; p B4 \"$(sha256sum /data/hellocar/systemd/er6-autoupdate.timer 2>/dev/null | awk '{print $1}')\"; p B5 \"$(sha256sum /data/hellocar/media/screen_updated.h264 2>/dev/null | awk '{print $1}')\";"
+#define CAPS_PROBE_CMD "p(){ printf '%s=%s\\n' \"$1\" \"$2\"; }; p MISSING \"$(for x in openssl sha256sum cmp timeout flock sed awk tr wc curl gunzip tar base64 md5sum df; do command -v \"$x\" >/dev/null 2>&1 || printf '%s,' \"$x\"; done)\"; p TIMEOUT_K \"$(timeout -k 1 5 true >/dev/null 2>&1; echo $?)\"; p SHA_EMPTY \"$(sha256sum </dev/null 2>/dev/null | awk '{print $1}')\"; p OPENSSL_EMPTY \"$(openssl dgst -sha256 </dev/null 2>/dev/null | awk '{print $NF}')\"; cmp -s /dev/null /dev/null; p CMP_RC \"$?\"; ( exec 9>/dev/null; flock -n 9 >/dev/null 2>&1 ); p FLOCK_N_RC \"$?\";"
+#define STATE_PROBE_MARKER "__ER6_STATE__"
+#define CAPS_PROBE_MARKER "__ER6_CAPS__"
+#define EXTRA_PROBE_CMD "p TRUSTC \"$(if [ -e /data/hellocar/ota-trust ] || [ -L /data/hellocar/ota-trust ] || { [ -f /data/hellocar/hellocar.env ] && grep -q HELLOCAR_AB_TRUST /data/hellocar/hellocar.env; }; then echo 1; else echo 0; fi)\"; p COMPAT22 \"$([ -e /data/hellocar/compat-v22 ] && echo 1 || echo 0)\"; p ABCONFLICT \"$(if [ -e /data/hellocar/scripts/er6-engine-v8.sh ] || [ -e /data/hellocar/updater-ab ]; then echo 1; else echo 0; fi)\"; p UNITSMATCH \"$(if cmp -s /etc/systemd/system/er6-autoupdate.timer /data/hellocar/systemd/er6-autoupdate.timer && cmp -s /etc/systemd/system/er6-autoupdate.service /data/hellocar/systemd/er6-autoupdate.service; then echo 1; else echo 0; fi)\";"
+#define EXTRA_PROBE_MARKER "__ER6_EXTRA__"
+#define EXTRA2_PROBE_CMD "p RECONFLICT \"$(if [ -e /data/hellocar/systemd/er6-update-recover.service ] || [ -e /etc/systemd/system/er6-update-recover.service ] || [ -e /data/hellocar/systemd/er6-autoupdate.service.d/10-recovery.conf ] || [ -e /data/hellocar/systemd/hellocar-daily.service.d/10-recovery.conf ] || [ -e /etc/systemd/system/er6-autoupdate.service.d/10-recovery.conf ] || [ -e /etc/systemd/system/hellocar-daily.service.d/10-recovery.conf ]; then echo 1; else echo 0; fi)\"; p GUARDCONFLICT \"$(if [ -e /etc/systemd/system/er6-updater-rescue.service ] || [ -L /etc/systemd/system/er6-updater-rescue.service ] || [ -e /etc/systemd/system/er6-autoupdate.service.d/05-updater-rescue.conf ] || [ -L /etc/systemd/system/er6-autoupdate.service.d/05-updater-rescue.conf ] || [ -e /etc/systemd/system/hellocar-daily.service.d/05-updater-rescue.conf ] || [ -L /etc/systemd/system/hellocar-daily.service.d/05-updater-rescue.conf ] || [ -e /etc/systemd/system/er6-update-recover.service.d/05-updater-rescue.conf ] || [ -L /etc/systemd/system/er6-update-recover.service.d/05-updater-rescue.conf ] || [ -e /etc/systemd/system/multi-user.target.wants/er6-updater-rescue.service ] || [ -L /etc/systemd/system/multi-user.target.wants/er6-updater-rescue.service ]; then echo 1; else echo 0; fi)\"; p SYSRO \"$(mp=$(awk -v p=/etc/systemd/system 'BEGIN{l=0} {m=$2; if(m==\"/\" || index(p,m)==1) { n=length(m); if(n>l) {l=n;mp=m} } } END { if(l>0) print mp }' /proc/mounts); [ -n \"$mp\" ] || mp=/; o=$(awk -v m=\"$mp\" '$2==m {print $4; exit}' /proc/mounts); case \",$o,\" in *,ro,*) echo 1;; *) echo 0;; esac)\"; p SYSAVAIL \"$(df -Pk /etc/systemd/system 2>/dev/null | awk 'NR==2 {print $4}')\"; p DAILYSTATE \"$(systemctl is-active hellocar-daily.service 2>/dev/null)\"; p UPDATESTATE \"$(systemctl is-active er6-autoupdate.service 2>/dev/null)\";"
+#define EXTRA2_PROBE_MARKER "__ER6_EXTRA2__"
+#define ENTRY_PROBE_CMD "p(){ printf '%s=%s\\n' \"$1\" \"$2\"; }; p AVFILE \"$([ -e /data/hellocar/AUTOUPDATE_VERSION ] && echo 1 || echo 0)\"; p ARTIFACTS \"$(n=0; for f in /data/hellocar/scripts/er6-autoupdate.sh /data/hellocar/systemd/er6-autoupdate.service /data/hellocar/systemd/er6-autoupdate.timer /etc/systemd/system/er6-autoupdate.service /etc/systemd/system/er6-autoupdate.timer; do [ -e \"$f\" ] && n=$((n+1)); done; echo $n)\"; p RESCUEDIR \"$([ -e /data/hellocar/.updater-rescue ] && echo 1 || echo 0)\"; p ABFILE \"$([ -e /data/hellocar/updater-ab/state ] && echo 1 || echo 0)\";"
+#define ENTRY_PROBE_MARKER "__ER6_ENTRY__"
+_Static_assert(sizeof(STATE_PROBE_CMD) + sizeof(STATE_PROBE_MARKER) + 16 < 2048, "STATE_PROBE_CMD exceeds cmd_wait line buffer");
+_Static_assert(sizeof(CAPS_PROBE_CMD) + sizeof(CAPS_PROBE_MARKER) + 16 < 2048, "CAPS_PROBE_CMD exceeds cmd_wait line buffer");
+_Static_assert(sizeof(EXTRA_PROBE_CMD) + sizeof(EXTRA_PROBE_MARKER) + 16 < 2048, "EXTRA_PROBE_CMD exceeds cmd_wait line buffer");
+_Static_assert(sizeof(EXTRA2_PROBE_CMD) + sizeof(EXTRA2_PROBE_MARKER) + 16 < 2048, "EXTRA2_PROBE_CMD exceeds cmd_wait line buffer");
+_Static_assert(sizeof(ENTRY_PROBE_CMD) + sizeof(ENTRY_PROBE_MARKER) + 16 < 2048, "ENTRY_PROBE_CMD exceeds cmd_wait line buffer");
+
+static const char *install_state_name(int st) {
+    switch (st) {
+        case INSTALL_STATE_NOT_EXECUTED: return "NOT_EXECUTED";
+        case INSTALL_STATE_FAILED: return "FAILED";
+        case INSTALL_STATE_SUCCESS: return "SUCCESS";
+        case INSTALL_STATE_UNKNOWN: return "UNKNOWN";
+        default: return "UNKNOWN";
+    }
+}
+
+static void install_state_detail(char *out, int cap, const char *phase, const char *detail) {
+    snprintf(out, (size_t)cap, "phase=%s%s%s", phase ? phase : "?",
+             (detail && detail[0]) ? " " : "", (detail && detail[0]) ? detail : "");
+}
+
+// Append + flush an explicit state marker; true only when it reached Flash.
+static bool install_state_mark(int st, const char *phase, const char *detail) {
+    char d[320] = "";
+    install_state_detail(d, sizeof(d), phase, detail);
+    s_install_state = st;
+    if (st == INSTALL_STATE_SUCCESS || st == INSTALL_STATE_NOT_EXECUTED)
+        ESP_LOGI(TAG, "ER6_INSTALL_STATE=%s %s", install_state_name(st), d);
+    else
+        ESP_LOGE(TAG, "ER6_INSTALL_STATE=%s %s", install_state_name(st), d);
+    bool ok = er6_log_esp_mark_install_state(install_state_name(st), d);
+    if (!ok) ESP_LOGW(TAG, "INSTALL_STATE persistence failed: %s", install_state_name(st));
+    return ok;
+}
+
+// One structured line in BOTH UART and Flash for every terminal outcome: exact state,
+// LED signal and whether a human must intervene. The preceding state marker carries
+// the phase/reason detail (also written to both logs).
+static void install_state_signal_log(int st, int led, const char *phase) {
+    const char *manual = (st == INSTALL_STATE_SUCCESS) ? "none" : "required";
+    if (st == INSTALL_STATE_SUCCESS)
+        ESP_LOGI(TAG, "ER6_SIGNAL state=%s led=%s manual=%s phase=%s",
+                 install_state_name(st), led_signal_name(led), manual, phase ? phase : "?");
+    else
+        ESP_LOGE(TAG, "ER6_SIGNAL state=%s led=%s manual=%s phase=%s",
+                 install_state_name(st), led_signal_name(led), manual, phase ? phase : "?");
+    er6_log_esp_note("ER6_SIGNAL state=%s led=%s manual=%s phase=%s",
+                     install_state_name(st), led_signal_name(led), manual, phase ? phase : "?");
+}
+
+static void install_state_fail_ex(int st, int led, const char *phase, const char *detail) {
+    char d[320] = "";
+    install_state_detail(d, sizeof(d), phase, detail);
+    (void)install_state_mark(st, phase, detail);
+    (void)led_publish(led);
+    install_state_signal_log(st, led, phase);
+    er6_log_esp_fail("ER6_INSTALL_STATE=%s %s", install_state_name(st), d);
+}
+
+// FAILED and pre-write upload/validation failures are definite failures -> red blinking.
+// UNKNOWN is isolated (red solid), never treated as success or auto-retried.
+static void install_state_fail(int st, const char *phase, const char *detail) {
+    install_state_fail_ex(st, st == INSTALL_STATE_UNKNOWN ? LED_ISOLATED : LED_FAULT, phase, detail);
+}
+
+// Safety hold (blocked entry state, unknown evidence, no authorised package): stop with
+// existing data intact. Not an explicit install failure -> red solid isolation.
+static void install_state_hold(const char *phase, const char *detail) {
+    install_state_fail_ex(INSTALL_STATE_NOT_EXECUTED, LED_ISOLATED, phase, detail);
+}
+
+static bool install_state_success(const char *phase, const char *detail) {
+    char d[320] = "";
+    install_state_detail(d, sizeof(d), phase, detail);
+
+    // Fail closed before any success is recorded or displayed. GREEN_BLINK is the
+    // normal working indication; it only checks the driver at this point.
+    if (led_publish(LED_WORK) != ESP_OK) {
+        install_state_fail(INSTALL_STATE_UNKNOWN, "led-preflight",
+                           "acceptance passed but LED preflight (GREEN_BLINK) failed; success not reported");
+        return false;
+    }
+
+    // Phase 1: persist a success candidate and seal NORMAL. No UART success line and
+    // no green-solid LED are emitted before this durable seal succeeds. A power loss
+    // after the marker but before seal leaves an unsealed SUCCESS -> previous state
+    // UNKNOWN on the next boot (fail closed).
+    bool marked = er6_log_esp_mark_install_state("SUCCESS", d);
+    if (marked) {
+        er6_log_esp_note("ER6_SIGNAL state=SUCCESS led=GREEN_SOLID manual=none phase=%s", phase ? phase : "?");
+    }
+    bool sealed = marked && er6_log_esp_finish_normal();
+    if (!marked || !sealed) {
+        // finish_normal frees the session even on failure: open a fresh append-only
+        // record so an explicit UNKNOWN supersedes the failed success candidate.
+        er6_log_esp_start_run();
+        install_state_fail(INSTALL_STATE_UNKNOWN, "success-persist",
+                           "strict success could not be durably marked and sealed NORMAL; not reporting SUCCESS");
+        return false;
+    }
+
+    // Phase 2: the durable success record is sealed. Only now publish success: the
+    // LED must accept the GREEN_SOLID frame. If it does not, append a new UNKNOWN
+    // record to revoke the candidate; never report success on a driver failure.
+    if (led_publish(LED_DONE) != ESP_OK) {
+        er6_log_esp_start_run();
+        install_state_fail(INSTALL_STATE_UNKNOWN, "led-success",
+                           "sealed success candidate could not publish GREEN_SOLID; success revoked; manual intervention required");
+        return false;
+    }
+    s_install_state = INSTALL_STATE_SUCCESS;
+    ESP_LOGI(TAG, "ER6_INSTALL_STATE=SUCCESS %s", d);
+    ESP_LOGI(TAG, "ER6_SIGNAL state=SUCCESS led=GREEN_SOLID manual=none phase=%s", phase ? phase : "?");
+    return true;
+}
+
+static bool line_kv_get(const char *text, const char *key, char *dst, int cap) {
+    if (!text || !key || !dst || cap <= 0) return false;
+    dst[0] = 0;
+    size_t kl = strlen(key);
+    const char *p = text;
+    bool found = false;
+    while (*p) {
+        const char *e = strchr(p, '\n');
+        size_t len = e ? (size_t)(e - p) : strlen(p);
+        if (len > kl && strncmp(p, key, kl) == 0 && p[kl] == '=') {
+            size_t n = len - kl - 1;
+            if (n > 0 && p[len - 1] == '\r') n--;
+            if (found || n >= (size_t)cap) { dst[0] = 0; return false; } // duplicate/truncated field: malformed
+            memcpy(dst, p + kl + 1, n);
+            dst[n] = 0;
+            found = true;
+        }
+        if (!e) break;
+        p = e + 1;
+    }
+    return found;
+}
+
+static bool parse_uint32_text(const char *s, unsigned long *out) {
+    if (!s || !s[0] || !out) return false;
+    if (s[0] == '0' && s[1] != 0) return false;   // reject non-canonical leading zeros
+    unsigned long v = 0;
+    for (const char *p = s; *p; p++) {
+        if (*p < '0' || *p > '9') return false;
+        if (v > 100000000ul) return false;
+        v = v * 10ul + (unsigned long)(*p - '0');
+    }
+    *out = v;
+    return true;
+}
+
+static bool mount_opts_have_ro(const char *opts) {
+    if (!opts) return false;
+    const char *p = opts;
+    while (*p) {
+        while (*p == ',') p++;
+        const char *s = p;
+        while (*p && *p != ',') p++;
+        if ((p - s) == 2 && s[0] == 'r' && s[1] == 'o') return true;
+    }
+    return false;
+}
+
+static bool kv_must_equal(const char *text, const char *key, const char *want, char *why, int whycap) {
+    char v[256];
+    if (!line_kv_get(text, key, v, sizeof(v))) { snprintf(why, (size_t)whycap, "%s missing", key); return false; }
+    if (strcmp(v, want) != 0) { snprintf(why, (size_t)whycap, "%s=%s (want %s)", key, v, want); return false; }
+    return true;
+}
+
+// Pre-install compatibility over the already-open read-only shell. Any missing,
+// malformed or different field stops before a persistent write is sent.
+static bool compat_probe_eval(const char *r, char *why, int whycap) {
+    char v[256]; unsigned long n = 0;
+    if (!kv_must_equal(r, "UID", COMPAT_EXPECT_UID, why, whycap)) return false;
+    if (!kv_must_equal(r, "HOST", COMPAT_EXPECT_HOST, why, whycap)) return false;
+    if (!kv_must_equal(r, "ARCH", COMPAT_EXPECT_ARCH, why, whycap)) return false;
+    if (!kv_must_equal(r, "KREL", COMPAT_EXPECT_KREL, why, whycap)) return false;
+    if (!kv_must_equal(r, "KVER", COMPAT_EXPECT_KVER, why, whycap)) return false;
+    if (!kv_must_equal(r, "AUTOVER", "7", why, whycap)) return false;
+    if (!kv_must_equal(r, "TIMER_ENABLED", "enabled", why, whycap)) return false;
+    if (!kv_must_equal(r, "BT_ACTIVE", "active", why, whycap)) return false;
+    if (!kv_must_equal(r, "HOLD", "0", why, whycap)) return false;
+    if (!kv_must_equal(r, "ROFAIL", "0", why, whycap)) return false;
+    if (!kv_must_equal(r, "TX_PENDING", "0", why, whycap)) return false;
+    if (!kv_must_equal(r, "TX_LOCK", "0", why, whycap)) return false;
+    if (!line_kv_get(r, "RESCUE_STATE", v, sizeof(v))) { snprintf(why, (size_t)whycap, "RESCUE_STATE missing"); return false; }
+    if (v[0] != 0 && strcmp(v, "v7") != 0) { snprintf(why, (size_t)whycap, "RESCUE_STATE=%s (want empty or v7)", v); return false; }
+    if (!line_kv_get(r, "ROOT_OPTS", v, sizeof(v)) || !mount_opts_have_ro(v)) { snprintf(why, (size_t)whycap, "root is not read-only"); return false; }
+    if (!line_kv_get(r, "DATA_AVAIL_KB", v, sizeof(v)) || !parse_uint32_text(v, &n)) { snprintf(why, (size_t)whycap, "DATA_AVAIL_KB missing/invalid"); return false; }
+    if (n < COMPAT_MIN_DATA_KB) { snprintf(why, (size_t)whycap, "DATA_AVAIL_KB=%lu want>=%u", n, (unsigned)COMPAT_MIN_DATA_KB); return false; }
+    if (!line_kv_get(r, "ROOT_AVAIL_KB", v, sizeof(v)) || !parse_uint32_text(v, &n)) { snprintf(why, (size_t)whycap, "ROOT_AVAIL_KB missing/invalid"); return false; }
+    if (n < COMPAT_MIN_ROOT_KB) { snprintf(why, (size_t)whycap, "ROOT_AVAIL_KB=%lu want>=%u", n, (unsigned)COMPAT_MIN_ROOT_KB); return false; }
+    if (!kv_must_equal(r, "SYSUNIT", "1", why, whycap)) return false;
+    for (int i = 0; i < 5; i++) {
+        char key[16]; snprintf(key, sizeof(key), "B%d", i + 1);
+        if (!line_kv_get(r, key, v, sizeof(v)) || strcmp(v, COMPAT_V7_SHA256[i]) != 0) {
+            snprintf(why, (size_t)whycap, "v7 baseline %s missing/mismatch", key); return false;
+        }
+    }
+    return true;
+}
+
+static bool compat_caps_eval(const char *r, char *why, int whycap) {
+    char v[256];
+    if (!line_kv_get(r, "MISSING", v, sizeof(v))) { snprintf(why, (size_t)whycap, "MISSING field absent"); return false; }
+    if (v[0] != 0) { snprintf(why, (size_t)whycap, "missing commands: %s", v); return false; }
+    if (!kv_must_equal(r, "TIMEOUT_K", "0", why, whycap)) return false;
+    if (!kv_must_equal(r, "SHA_EMPTY", EMPTY_SHA256, why, whycap)) return false;
+    if (!kv_must_equal(r, "OPENSSL_EMPTY", EMPTY_SHA256, why, whycap)) return false;
+    if (!kv_must_equal(r, "CMP_RC", "0", why, whycap)) return false;
+    if (!kv_must_equal(r, "FLOCK_N_RC", "0", why, whycap)) return false;
+    return true;
+}
+
+
+static bool identity_eval(const char *r, char *why, int whycap) {
+    if (!kv_must_equal(r, "UID", COMPAT_EXPECT_UID, why, whycap)) return false;
+    if (!kv_must_equal(r, "HOST", COMPAT_EXPECT_HOST, why, whycap)) return false;
+    if (!kv_must_equal(r, "ARCH", COMPAT_EXPECT_ARCH, why, whycap)) return false;
+    if (!kv_must_equal(r, "KREL", COMPAT_EXPECT_KREL, why, whycap)) return false;
+    if (!kv_must_equal(r, "KVER", COMPAT_EXPECT_KVER, why, whycap)) return false;
+    return true;
+}
+
+static bool systemd_state_known(const char *s) {
+    return s && (strcmp(s, "active") == 0 || strcmp(s, "inactive") == 0);
+}
+
+static bool compat_extra1_eval(const char *r, char *why, int whycap) {
+    if (!kv_must_equal(r, "TRUSTC", "0", why, whycap)) return false;
+    if (!kv_must_equal(r, "COMPAT22", "0", why, whycap)) return false;
+    if (!kv_must_equal(r, "ABCONFLICT", "0", why, whycap)) return false;
+    if (!kv_must_equal(r, "UNITSMATCH", "1", why, whycap)) return false;
+    return true;
+}
+
+static bool compat_extra2_eval(const char *r, char *why, int whycap) {
+    char v[256]; unsigned long n = 0;
+    if (!kv_must_equal(r, "RECONFLICT", "0", why, whycap)) return false;
+    if (!kv_must_equal(r, "GUARDCONFLICT", "0", why, whycap)) return false;
+    if (!kv_must_equal(r, "SYSRO", "1", why, whycap)) return false;
+    if (!line_kv_get(r, "SYSAVAIL", v, sizeof(v)) || !parse_uint32_text(v, &n)) {
+        snprintf(why, (size_t)whycap, "SYSAVAIL missing/invalid"); return false;
+    }
+    if (n < COMPAT_MIN_ROOT_KB) {
+        snprintf(why, (size_t)whycap, "SYSAVAIL=%lu want>=%u", n, (unsigned)COMPAT_MIN_ROOT_KB); return false;
+    }
+    if (!line_kv_get(r, "DAILYSTATE", v, sizeof(v)) || !systemd_state_known(v)) {
+        snprintf(why, (size_t)whycap, "daily service state unknown"); return false;
+    }
+    if (!line_kv_get(r, "UPDATESTATE", v, sizeof(v)) || strcmp(v, "inactive") != 0) {
+        snprintf(why, (size_t)whycap, "update service is not confirmed inactive"); return false;
+    }
+    return true;
+}
+
+static bool abline_ok(const char *s, unsigned long expected_version) {
+    char active[8], vv[32], prev[8], pvv[32], floor[32], nf[16], extra[8];
+    int n = sscanf(s, "%7s %31s %7s %31s %31s %15s %7s", active, vv, prev, pvv, floor, nf, extra);
+    if (n != 6) return false;
+    if (!(strcmp(active, "A") == 0 || strcmp(active, "B") == 0)) return false;
+    if (!(strcmp(prev, "A") == 0 || strcmp(prev, "B") == 0)) return false;
+    if (strcmp(active, prev) == 0) return false;
+    unsigned long v = 0, pv = 0, fl = 0, nfv = 0;
+    if (!parse_uint32_text(vv, &v) || v != expected_version) return false;
+    if (!parse_uint32_text(nf, &nfv) || nfv != 5) return false;
+    if (!parse_uint32_text(pvv, &pv) || pv >= v) return false;
+    if (!parse_uint32_text(floor, &fl) || fl < v) return false;
+    if (expected_version == AUTOUPDATE_WANT && (strcmp(active, "A") != 0 || strcmp(prev, "B") != 0 || pv != 0))
+        return false;   // canonical healthy v8 seed is active=A, previous=B, prev_version=0
+    return true;
+}
+
+// A structurally complete response that contradicts a success rule is definitely
+// FAILED. Missing/truncated/malformed evidence is not proof of failure: return that
+// as STRICT_UNKNOWN so UNKNOWN remains latched instead of enabling a later retry.
+enum { STRICT_UNKNOWN = -1, STRICT_FAIL = 0, STRICT_PASS = 1 };
+
+static bool strict_verify_eval(const char *r, char *why, int whycap) {
+    char v[256]; unsigned long ver = 0;
+    if (!identity_eval(r, why, whycap)) return false;
+    if (!line_kv_get(r, "AUTOVER", v, sizeof(v)) || !parse_uint32_text(v, &ver)) {
+        snprintf(why, (size_t)whycap, "AUTOVER missing/invalid"); return false;
+    }
+    if (ver < AUTOUPDATE_WANT) { snprintf(why, (size_t)whycap, "AUTOVER=%lu want>=%d", ver, AUTOUPDATE_WANT); return false; }
+    if (!line_kv_get(r, "ABLINE", v, sizeof(v))) { snprintf(why, (size_t)whycap, "ABLINE missing"); return false; }
+    if (v[0] == 0 || !abline_ok(v, ver)) {
+        snprintf(why, (size_t)whycap, "updater-ab state missing/malformed/mismatched"); return false;
+    }
+    if (!kv_must_equal(r, "TIMER_ENABLED", "enabled", why, whycap)) return false;
+    if (!kv_must_equal(r, "TIMER_ACTIVE", "active", why, whycap)) return false;
+    if (!kv_must_equal(r, "BT_ACTIVE", "active", why, whycap)) return false;
+    if (!kv_must_equal(r, "HOLD", "0", why, whycap)) return false;
+    if (!kv_must_equal(r, "ROFAIL", "0", why, whycap)) return false;
+    if (!kv_must_equal(r, "TX_PENDING", "0", why, whycap)) return false;
+    if (!kv_must_equal(r, "TX_LOCK", "0", why, whycap)) return false;
+    if (!kv_must_equal(r, "RESCUE_STATE", "v8", why, whycap)) return false;
+    if (!kv_must_equal(r, "RECOVERY_ACTIVE", "active", why, whycap)) return false;
+    if (!line_kv_get(r, "ROOT_OPTS", v, sizeof(v)) || !mount_opts_have_ro(v)) {
+        snprintf(why, (size_t)whycap, "root is not restored read-only"); return false;
+    }
+    return true;
+}
+
+static int strict_verify_status(const char *r, char *why, int whycap) {
+    static const char *const keys[] = {"UID","HOST","ARCH","KREL","KVER",
+                                       "AUTOVER","TIMER_ENABLED","TIMER_ACTIVE","HOLD","ROFAIL",
+                                       "RESCUE_STATE","RECOVERY_ACTIVE","ROOT_OPTS","ABLINE",
+                                       "BT_ACTIVE","TX_PENDING","TX_LOCK"};
+    char v[256]; unsigned long ver = 0;
+    for (size_t i = 0; i < sizeof(keys) / sizeof(keys[0]); i++) {
+        if (!line_kv_get(r, keys[i], v, sizeof(v))) {
+            snprintf(why, (size_t)whycap, "strict evidence missing/malformed: %s", keys[i]);
+            return STRICT_UNKNOWN;
+        }
+    }
+    if (!line_kv_get(r, "AUTOVER", v, sizeof(v)) || !parse_uint32_text(v, &ver)) {
+        snprintf(why, (size_t)whycap, "AUTOVER missing/invalid"); return STRICT_UNKNOWN;
+    }
+    if (ver < AUTOUPDATE_WANT) { snprintf(why, (size_t)whycap, "AUTOVER=%lu want>=%d", ver, AUTOUPDATE_WANT); return STRICT_FAIL; }
+    if (!line_kv_get(r, "ABLINE", v, sizeof(v)) || v[0] == 0 || !abline_ok(v, ver)) {
+        snprintf(why, (size_t)whycap, "updater-ab state missing/malformed"); return STRICT_UNKNOWN;
+    }
+    if (strict_verify_eval(r, why, whycap)) return STRICT_PASS;
+    return STRICT_FAIL;
+}
+
+// ---------------------------------------------------------------------------
+// Unified install-entry state classification (read-only evidence only).
+//
+// Three recognised entry states (NOT_INSTALLED / V7_HEALTHY / V8_PLUS_HEALTHY)
+// and five blocking states (version unknown / incomplete / upgrading /
+// timeout-unconfirmed / configuration mismatch). A blocking verdict is final:
+// the caller must stop, keep existing data and report the reason. No code in
+// this block writes to the car or retries any command.
+// ---------------------------------------------------------------------------
+typedef enum {
+    ENTRY_STATE_NOT_INSTALLED = 0,
+    ENTRY_STATE_V7_HEALTHY,
+    ENTRY_STATE_V8_PLUS_HEALTHY,
+    ENTRY_STATE_BLOCKED_VERSION_UNKNOWN,
+    ENTRY_STATE_BLOCKED_INCOMPLETE,
+    ENTRY_STATE_BLOCKED_UPGRADING,
+    ENTRY_STATE_BLOCKED_TIMEOUT_UNCONFIRMED,
+    ENTRY_STATE_BLOCKED_CONFIG_MISMATCH
+} install_entry_state_t;
+
+static const char *entry_state_name(int st) {
+    switch (st) {
+        case ENTRY_STATE_NOT_INSTALLED: return "NOT_INSTALLED";
+        case ENTRY_STATE_V7_HEALTHY: return "V7_HEALTHY";
+        case ENTRY_STATE_V8_PLUS_HEALTHY: return "V8_PLUS_HEALTHY";
+        case ENTRY_STATE_BLOCKED_VERSION_UNKNOWN: return "BLOCKED_VERSION_UNKNOWN";
+        case ENTRY_STATE_BLOCKED_INCOMPLETE: return "BLOCKED_INCOMPLETE";
+        case ENTRY_STATE_BLOCKED_UPGRADING: return "BLOCKED_UPGRADING";
+        case ENTRY_STATE_BLOCKED_TIMEOUT_UNCONFIRMED: return "BLOCKED_TIMEOUT_UNCONFIRMED";
+        case ENTRY_STATE_BLOCKED_CONFIG_MISMATCH: return "BLOCKED_CONFIG_MISMATCH";
+        default: return "BLOCKED_VERSION_UNKNOWN";
+    }
+}
+
+typedef struct {
+    int state;                  // install_entry_state_t
+    unsigned long version;      // valid only when version_known
+    bool version_known;
+    char reason[40];            // short stable reason code
+    char detail[240];           // human-readable evidence
+} install_entry_verdict_t;
+
+static void entry_verdict_block(install_entry_verdict_t *v, int state,
+                                const char *reason, const char *detail) {
+    v->state = state;
+    snprintf(v->reason, sizeof(v->reason), "%s", reason ? reason : "blocked");
+    snprintf(v->detail, sizeof(v->detail), "%s", detail ? detail : "");
+}
+
+static bool entry_is_01(const char *s) {
+    return s && (strcmp(s, "0") == 0 || strcmp(s, "1") == 0);
+}
+
+static bool entry_rescue_in_progress(const char *s) {
+    return s && (strcmp(s, "preparing7") == 0 || strcmp(s, "preparing8") == 0 ||
+                 strcmp(s, "upgrading") == 0 || strcmp(s, "rolling-back") == 0);
+}
+
+// Classify from a successful STATE probe plus the read-only presence probe.
+// Missing/malformed evidence is always "version unknown" (never NOT_INSTALLED).
+// timeout_unconfirmed represents the persisted post-write UNKNOWN latch.
+static void install_entry_classify(const char *state, const char *presence, bool timeout_unconfirmed,
+                                   install_entry_verdict_t *out) {
+    memset(out, 0, sizeof(*out));
+    entry_verdict_block(out, ENTRY_STATE_BLOCKED_VERSION_UNKNOWN, "version_unknown",
+                        "no usable read-only state evidence");
+    if (timeout_unconfirmed) {
+        entry_verdict_block(out, ENTRY_STATE_BLOCKED_TIMEOUT_UNCONFIRMED, "timeout_unconfirmed",
+                            "previous install result unconfirmed; only read-only strict verification may continue; no automatic retry");
+        return;
+    }
+    if (!state || !state[0]) return;
+
+    static const char *const required[] = {
+        "UID","HOST","ARCH","KREL","KVER","AUTOVER","TIMER_ENABLED","TIMER_ACTIVE",
+        "RECOVERY_ACTIVE","BT_ACTIVE","HOLD","ROFAIL","TX_PENDING","TX_LOCK",
+        "RESCUE_STATE","ABLINE","ROOT_OPTS","DATA_AVAIL_KB","ROOT_AVAIL_KB","SYSUNIT",
+        "B1","B2","B3","B4","B5"
+    };
+    static const char *const presence_required[] = {"AVFILE","ARTIFACTS","RESCUEDIR","ABFILE"};
+    char v[256], why[240] = "", d[240] = "";
+    for (size_t i = 0; i < sizeof(required) / sizeof(required[0]); i++) {
+        if (!line_kv_get(state, required[i], v, sizeof(v))) {
+            snprintf(out->detail, sizeof(out->detail),
+                     "state evidence missing/malformed: %s", required[i]);
+            return;
+        }
+    }
+
+    for (size_t i = 0; i < sizeof(presence_required) / sizeof(presence_required[0]); i++) {
+        if (!presence || !line_kv_get(presence, presence_required[i], v, sizeof(v))) {
+            snprintf(out->detail, sizeof(out->detail),
+                     "presence evidence missing/malformed: %s", presence_required[i]);
+            return;
+        }
+    }
+
+    unsigned long artifacts = 0;
+    if (!line_kv_get(presence, "AVFILE", v, sizeof(v)) || !entry_is_01(v)) {
+        snprintf(out->detail, sizeof(out->detail), "invalid boolean evidence: AVFILE");
+        return;
+    }
+    int avfile = v[0] - '0';
+    if (!line_kv_get(presence, "ARTIFACTS", v, sizeof(v)) || !parse_uint32_text(v, &artifacts) || artifacts > 5) {
+        snprintf(out->detail, sizeof(out->detail), "invalid count evidence: ARTIFACTS");
+        return;
+    }
+    if (!line_kv_get(presence, "RESCUEDIR", v, sizeof(v)) || !entry_is_01(v)) {
+        snprintf(out->detail, sizeof(out->detail), "invalid boolean evidence: RESCUEDIR");
+        return;
+    }
+    int rescuedir = v[0] - '0';
+    if (!line_kv_get(presence, "ABFILE", v, sizeof(v)) || !entry_is_01(v)) {
+        snprintf(out->detail, sizeof(out->detail), "invalid boolean evidence: ABFILE");
+        return;
+    }
+    int abfile = v[0] - '0';
+
+    char autover[256] = "", timeren[256] = "", rescue[256] = "", abline[256] = "";
+    char txp[256] = "", txl[256] = "";
+    (void)line_kv_get(state, "AUTOVER", autover, sizeof(autover));
+    (void)line_kv_get(state, "TIMER_ENABLED", timeren, sizeof(timeren));
+    (void)line_kv_get(state, "RESCUE_STATE", rescue, sizeof(rescue));
+    (void)line_kv_get(state, "ABLINE", abline, sizeof(abline));
+    (void)line_kv_get(state, "TX_PENDING", txp, sizeof(txp));
+    (void)line_kv_get(state, "TX_LOCK", txl, sizeof(txl));
+
+    if (!identity_eval(state, why, sizeof(why))) {
+        entry_verdict_block(out, ENTRY_STATE_BLOCKED_CONFIG_MISMATCH, "target_identity", why);
+        return;
+    }
+
+    if (avfile == 0) {
+        if (autover[0]) {
+            snprintf(d, sizeof(d), "AUTOVER=%.80s but AUTOUPDATE_VERSION is absent", autover);
+            entry_verdict_block(out, ENTRY_STATE_BLOCKED_VERSION_UNKNOWN, "version_contradiction", d);
+            return;
+        }
+        if (artifacts == 0 && rescuedir == 0 && abfile == 0 && rescue[0] == 0 && abline[0] == 0 &&
+            strcmp(timeren, "enabled") != 0) {
+            entry_verdict_block(out, ENTRY_STATE_NOT_INSTALLED, "not_installed",
+                                "no AUTOUPDATE_VERSION, updater artifacts, rescue/AB state or enabled updater timer");
+        } else {
+            snprintf(d, sizeof(d), "version file absent but install remnants exist (artifacts=%lu rescuedir=%d abfile=%d rescue=%.32s timer_enabled=%.20s)",
+                     artifacts, rescuedir, abfile, rescue, timeren);
+            entry_verdict_block(out, ENTRY_STATE_BLOCKED_INCOMPLETE, "not_installed_with_remnants", d);
+        }
+        return;
+    }
+
+    if (!parse_uint32_text(autover, &out->version)) {
+        entry_verdict_block(out, ENTRY_STATE_BLOCKED_VERSION_UNKNOWN, "version_malformed",
+                            "AUTOUPDATE_VERSION exists but its value is empty or malformed");
+        return;
+    }
+    out->version_known = true;
+
+    if (entry_rescue_in_progress(rescue)) {
+        snprintf(d, sizeof(d), "RESCUE_STATE=%.48s; updater transition is not committed", rescue);
+        entry_verdict_block(out, ENTRY_STATE_BLOCKED_UPGRADING, "rescue_transition_in_progress", d);
+        return;
+    }
+    if (strcmp(txp, "1") == 0 || strcmp(txl, "1") == 0) {
+        snprintf(d, sizeof(d), "install has active update transaction markers (TX_PENDING=%.8s TX_LOCK=%.8s)", txp, txl);
+        entry_verdict_block(out, ENTRY_STATE_BLOCKED_UPGRADING, "update_transaction_in_progress", d);
+        return;
+    }
+
+    if (out->version == 7) {
+        char bad[16] = "";
+        for (int i = 0; i < 5; i++) {
+            char key[4] = { 'B', (char)('1' + i), 0, 0 };
+            if (!line_kv_get(state, key, v, sizeof(v)) || strcmp(v, COMPAT_V7_SHA256[i]) != 0) {
+                snprintf(bad, sizeof(bad), "%s", key);
+                break;
+            }
+        }
+        if (bad[0]) {
+            snprintf(d, sizeof(d), "v7 baseline %s is missing or does not match v7.sha256", bad);
+            entry_verdict_block(out, ENTRY_STATE_BLOCKED_INCOMPLETE, "v7_baseline_mismatch", d);
+            return;
+        }
+        if (abfile != 0) {
+            entry_verdict_block(out, ENTRY_STATE_BLOCKED_CONFIG_MISMATCH, "v7_with_ab_state",
+                                "v7 install unexpectedly has updater-ab/state");
+            return;
+        }
+        if (!(rescue[0] == 0 || strcmp(rescue, "v7") == 0)) {
+            snprintf(d, sizeof(d), "v7 install has non-v7 RESCUE_STATE=%.48s", rescue);
+            entry_verdict_block(out, ENTRY_STATE_BLOCKED_CONFIG_MISMATCH, "v7_rescue_state_mismatch", d);
+            return;
+        }
+        entry_verdict_block(out, ENTRY_STATE_V7_HEALTHY, "v7_baseline_ok",
+                            "installed v7 baseline intact; v8 upgrade preconditions are gated separately before any write");
+        return;
+    }
+
+    if (out->version >= 8) {
+        if (abfile == 0 || abline[0] == 0 || rescue[0] == 0 || rescuedir == 0 || artifacts != 5) {
+            snprintf(d, sizeof(d), "v8+ install lacks committed rescue/AB evidence or complete updater artifacts (abfile=%d rescuedir=%d artifacts=%lu rescue=%.32s abline=%.64s)",
+                     abfile, rescuedir, artifacts, rescue, abline);
+            entry_verdict_block(out, ENTRY_STATE_BLOCKED_INCOMPLETE, "v8_state_incomplete", d);
+            return;
+        }
+        int sv = strict_verify_status(state, why, sizeof(why));
+        if (sv == STRICT_PASS) {
+            entry_verdict_block(out, ENTRY_STATE_V8_PLUS_HEALTHY, "v8_plus_healthy",
+                                "strict existing-install verification passed; skip installation, do not overwrite or downgrade");
+        } else if (sv == STRICT_UNKNOWN) {
+            snprintf(d, sizeof(d), "strict evidence incomplete/malformed: %.150s", why);
+            entry_verdict_block(out, ENTRY_STATE_BLOCKED_VERSION_UNKNOWN, "v8_evidence_incomplete", d);
+        } else {
+            snprintf(d, sizeof(d), "v8+ state fails strict health verification: %.150s", why);
+            entry_verdict_block(out, ENTRY_STATE_BLOCKED_CONFIG_MISMATCH, "v8_unhealthy", d);
+        }
+        return;
+    }
+
+    entry_verdict_block(out, ENTRY_STATE_BLOCKED_VERSION_UNKNOWN, "unsupported_version",
+                        "installed AUTOVER is below v7; no supported branch");
+}
+
+// The single precondition gate every executable branch must pass before any
+// persistent write. The only branch that exists in this build is v7 -> v8; a
+// future manufacturer-authorised, compatibility-verified fresh-install package
+// must call this same gate rather than installing on its own.
+static bool install_entry_execution_gate_eval(const char *state, const char *caps,
+                                              const char *extra1, const char *extra2,
+                                              char *why, int whycap) {
+    if (!identity_eval(state, why, whycap)) return false;
+    if (!compat_probe_eval(state, why, whycap)) return false;
+    if (!compat_caps_eval(caps, why, whycap)) return false;
+    if (!compat_extra1_eval(extra1, why, whycap)) return false;
+    if (!compat_extra2_eval(extra2, why, whycap)) return false;
+    return true;
+}
+
+static void install_entry_log_state(const install_entry_verdict_t *v) {
+    char ver[32] = "unknown";
+    if (v->version_known) snprintf(ver, sizeof(ver), "%lu", v->version);
+    ESP_LOGI(TAG, "ER6_ENTRY_STATE=%s version=%s reason=%s detail=%s",
+             entry_state_name(v->state), ver, v->reason, v->detail);
+    er6_log_esp_note("ER6_ENTRY_STATE=%s version=%s reason=%s detail=%s",
+                     entry_state_name(v->state), ver, v->reason, v->detail);
+}
+
+// Shared success acceptance for the post-install and read-only recovery paths:
+// exactly the same V8_PLUS_HEALTHY verdict the installed fast path uses. Only a
+// complete STATE + ENTRY presence probe pair can pass; missing/malformed evidence
+// maps to UNKNOWN (keep the latch), any other negative to FAILED.
+static int install_acceptance_eval(const char *state, const char *presence,
+                                   install_entry_verdict_t *ev) {
+    install_entry_classify(state, presence, false, ev);
+    if (ev->state == ENTRY_STATE_V8_PLUS_HEALTHY) return STRICT_PASS;
+    if (ev->state == ENTRY_STATE_BLOCKED_VERSION_UNKNOWN ||
+        ev->state == ENTRY_STATE_BLOCKED_TIMEOUT_UNCONFIRMED) return STRICT_UNKNOWN;
+    return STRICT_FAIL;
+}
+
+// Parse the exact AU_RC=<integer> line emitted by install.sh's wrapper.
+static bool parse_au_rc(const char *resp, int *out) {
+    bool found = false; int rc = 0;
+    for (const char *p = resp; p && *p; ) {
+        const char *q = strstr(p, "AU_RC="); if (!q) break;
+        if (q == resp || q[-1] == '\n' || q[-1] == '\r') {
+            const char *s = q + 6;
+            char *end = NULL; long v = strtol(s, &end, 10);
+            if (end != s && (*end == '\n' || *end == '\r' || *end == 0) && v >= 0 && v <= 255) { found = true; rc = (int)v; }
+        }
+        p = q + 6;
+    }
+    if (found && out) *out = rc;
+    return found;
 }
 
 // ---------------------------------------------------------------------------
@@ -393,7 +1074,11 @@ static int install_autoupdate(int s) {
     // the counted base64 characters equal what the per-line echo upload actually sends.
     int blen = (int)strlen(b64);
     while (blen > 0 && (b64[blen - 1] == '\n' || b64[blen - 1] == '\r')) blen--;
-    if (blen <= 0 || (blen % 4) != 0) { ESP_LOGE(TAG, "bad embedded base64 length %d", blen); er6_log_esp_note("install: invalid embedded base64 length %d", blen); return 0; }
+    if (blen <= 0 || (blen % 4) != 0) {
+        ESP_LOGE(TAG, "bad embedded base64 length %d", blen);
+        install_state_fail(INSTALL_STATE_NOT_EXECUTED, "upload", "invalid embedded base64; install.sh not sent");
+        return INSTALL_STATE_NOT_EXECUTED;
+    }
     er6_log_esp_note("install: uploading embedded er6-autoupdate (%d b64 chars)", blen);
     char md5[64] = {0};
     int mlen = (int)(autoupdate_md5_txt_end - autoupdate_md5_txt_start);
@@ -405,7 +1090,8 @@ static int install_autoupdate(int s) {
 
     if (!cmd_wait(s, resp, sizeof(resp), "rm -f /tmp/er6au.b64", "__AU0__", 10000)) {
         ESP_LOGE(TAG, "step 0 timeout");
-        return 0;
+        install_state_fail(INSTALL_STATE_NOT_EXECUTED, "upload-step0", "failed before install.sh; no persistent write sent");
+        return INSTALL_STATE_NOT_EXECUTED;
     }
     const int CHUNK = 900;
     int lines = (blen + CHUNK - 1) / CHUNK;   // each echo line appends one trailing newline
@@ -414,24 +1100,51 @@ static int install_autoupdate(int s) {
         int n = blen - off;
         if (n > CHUNK) n = CHUNK;
         snprintf(line, sizeof(line), "echo '%.*s' >> /tmp/er6au.b64\n", n, b64 + off);
-        if (send_all(s, line, strlen(line), 10000) != 0) { ESP_LOGE(TAG, "send fail"); return 0; }
+        if (send_all(s, line, strlen(line), 10000) != 0) {
+            ESP_LOGE(TAG, "send fail");
+            install_state_fail(INSTALL_STATE_NOT_EXECUTED, "upload-send", "failed before install.sh; no persistent write sent");
+            return INSTALL_STATE_NOT_EXECUTED;
+        }
     }
     if (!cmd_wait(s, resp, sizeof(resp), "wc -c < /tmp/er6au.b64", "__AU1__", 30000)) {
         ESP_LOGE(TAG, "step 1 timeout");
-        return 0;
+        install_state_fail(INSTALL_STATE_NOT_EXECUTED, "upload-step1", "failed before install.sh; no persistent write sent");
+        return INSTALL_STATE_NOT_EXECUTED;
     }
     {
         char want[16];
         snprintf(want, sizeof(want), "%d", blen + lines);
-        if (!strstr(resp, want)) { ESP_LOGE(TAG, "b64 size mismatch: %s (want %d)", resp, blen + lines); return 0; }
+        if (!strstr(resp, want)) {
+            ESP_LOGE(TAG, "b64 size mismatch: %s (want %d)", resp, blen + lines);
+            install_state_fail(INSTALL_STATE_NOT_EXECUTED, "upload-size", "uploaded base64 size mismatch; install.sh not sent");
+            return INSTALL_STATE_NOT_EXECUTED;
+        }
     }
     if (!cmd_wait(s, resp, sizeof(resp),
                   "base64 -d /tmp/er6au.b64 > /tmp/er6au.tgz; md5sum /tmp/er6au.tgz", "__AU2__", 30000)) {
         ESP_LOGE(TAG, "step 2 timeout");
-        return 0;
+        install_state_fail(INSTALL_STATE_NOT_EXECUTED, "upload-step2", "failed before install.sh; no persistent write sent");
+        return INSTALL_STATE_NOT_EXECUTED;
     }
-    if (!strstr(resp, md5)) { ESP_LOGE(TAG, "md5 mismatch: %s", resp); er6_log_esp_note("install: uploaded package md5 mismatch"); return 0; }
+    if (!strstr(resp, md5)) {
+        ESP_LOGE(TAG, "md5 mismatch: %s", resp);
+        er6_log_esp_note("install: uploaded package md5 mismatch");
+        install_state_fail(INSTALL_STATE_NOT_EXECUTED, "upload-md5", "uploaded package md5 mismatch; install.sh not sent");
+        return INSTALL_STATE_NOT_EXECUTED;
+    }
     er6_log_esp_note("install: upload size + md5 OK");
+
+    // From here on a persistent write may start. Persist UNKNOWN BEFORE sending
+    // install.sh and treat any lost/malformed answer as UNKNOWN: never auto-retry.
+    (void)led_publish(LED_ISOLATED);
+    if (!install_state_mark(INSTALL_STATE_UNKNOWN, "write-precondition",
+                            "install.sh may start; result unconfirmed until strict verify; no automatic retry")) {
+        install_state_fail(INSTALL_STATE_NOT_EXECUTED, "persist-unknown",
+                           "cannot durably record UNKNOWN; install.sh not sent");
+        return INSTALL_STATE_NOT_EXECUTED;
+    }
+    install_state_signal_log(INSTALL_STATE_UNKNOWN, LED_ISOLATED, "write-precondition");
+
     // Embedded package = v7 -> v8 rescue transition (transaction protected: guard unit
     // + snapshot + boot-time recovery). Its idle() needs: no /tmp/hellocar-run, daily
     // and er6-autoupdate.service inactive, bt.service active. Stop hellocar-daily
@@ -447,34 +1160,61 @@ static int install_autoupdate(int s) {
         "systemctl is-active --quiet er6-autoupdate.service && systemctl stop er6-autoupdate.service >/dev/null 2>&1 && sleep 2; "
         "rm -rf /tmp/er6-autoupdate && cd /tmp && gunzip -c /tmp/er6au.tgz | tar xf - && cd er6-autoupdate && sh install.sh > /tmp/er6au-install.out 2>&1; "
         "rc=$?; echo \"AU_RC=$rc\"; tail -c 1200 /tmp/er6au-install.out 2>/dev/null";
-    if (!cmd_wait(s, resp, sizeof(resp), step3_cmd, "__AU3__", 300000)) {
-        ESP_LOGE(TAG, "step 3 timeout");
-        return 0;
+    if (!cmd_wait(s, resp, sizeof(resp), step3_cmd, "__AU3__", s_step3_timeout_ms)) {
+        ESP_LOGE(TAG, "step 3 timeout/disconnect after install.sh may have started");
+        install_state_fail(INSTALL_STATE_UNKNOWN, "write-timeout",
+                           "install.sh sent; response timeout/disconnect; no automatic retry");
+        return INSTALL_STATE_UNKNOWN;
     }
     ESP_LOGI(TAG, "install.sh output: %.300s", resp);
-    if (!strstr(resp, "AU_RC=0")) {
-        ESP_LOGE(TAG, "install.sh failed (no AU_RC=0 in output); not reporting success");
-        er6_log_esp_note("install: install.sh failed (no AU_RC=0)");
-        return 0;
+    int au_rc = 0;
+    if (!parse_au_rc(resp, &au_rc)) {
+        ESP_LOGE(TAG, "install.sh returned no complete AU_RC line; state stays UNKNOWN");
+        install_state_fail(INSTALL_STATE_UNKNOWN, "write-no-result",
+                           "install.sh sent; response lacked a complete AU_RC line; no automatic retry");
+        return INSTALL_STATE_UNKNOWN;
     }
-    er6_log_esp_note("install: install.sh reported AU_RC=0");
-    if (!cmd_wait(s, resp, sizeof(resp),
-                  "cat /data/hellocar/AUTOUPDATE_VERSION; systemctl is-enabled er6-autoupdate.timer; "
-                  "[ -e /data/hellocar/.update-hold ] && echo ER6_UPDATE_HOLD || echo ER6_NO_UPDATE_HOLD",
-                  "__AU4__", 30000)) {
-        ESP_LOGE(TAG, "step 4 timeout");
-        return 0;
+    if (au_rc != 0) {
+        char detail[180];
+        snprintf(detail, sizeof(detail), "install.sh explicit failure AU_RC=%d; updates not accepted", au_rc);
+        install_state_fail(INSTALL_STATE_FAILED, "install-sh", detail);
+        return INSTALL_STATE_FAILED;
     }
-    ESP_LOGI(TAG, "verify: %s", resp);
-    if (!install_verify_ok(resp)) {
-        ESP_LOGE(TAG, "verify failed: AUTOUPDATE_VERSION=%d want>=%d timer_enabled=%d update_hold=%d",
-                 atoi(resp), AUTOUPDATE_WANT, strstr(resp, "enabled") != NULL, strstr(resp, "ER6_UPDATE_HOLD") != NULL);
-        er6_log_esp_note("install: verify failed (version=%d want>=%d timer_enabled=%d update_hold=%d)",
-                         atoi(resp), AUTOUPDATE_WANT, strstr(resp, "enabled") != NULL, strstr(resp, "ER6_UPDATE_HOLD") != NULL);
-        return 0;
+    er6_log_esp_note("install: install.sh reported AU_RC=0; strict postconditions still required");
+    if (!cmd_wait(s, resp, sizeof(resp), STATE_PROBE_CMD, STATE_PROBE_MARKER, 30000)) {
+        ESP_LOGE(TAG, "post-install strict verification timeout/disconnect");
+        install_state_fail(INSTALL_STATE_UNKNOWN, "verify-timeout",
+                           "AU_RC=0 but strict verification unreachable; no automatic retry");
+        return INSTALL_STATE_UNKNOWN;
     }
-    er6_log_esp_note("install: verified AUTOUPDATE_VERSION=%d and timer enabled", AUTOUPDATE_WANT);
-    return 1;
+    static char presence[1024];
+    if (!cmd_wait(s, presence, sizeof(presence), ENTRY_PROBE_CMD, ENTRY_PROBE_MARKER, 15000)) {
+        ESP_LOGE(TAG, "post-install acceptance presence probe timeout/disconnect");
+        install_state_fail(INSTALL_STATE_UNKNOWN, "verify-presence-timeout",
+                           "AU_RC=0 but unified acceptance presence probe unreachable; no automatic retry");
+        return INSTALL_STATE_UNKNOWN;
+    }
+    install_entry_verdict_t ev;
+    int sv = install_acceptance_eval(resp, presence, &ev);
+    install_entry_log_state(&ev);
+    if (sv == STRICT_UNKNOWN) {
+        char detail[360];
+        snprintf(detail, sizeof(detail), "post-install unified acceptance evidence incomplete/malformed: %s", ev.detail);
+        ESP_LOGE(TAG, "%s", detail);
+        install_state_fail(INSTALL_STATE_UNKNOWN, "post-verify-inconclusive", detail);
+        return INSTALL_STATE_UNKNOWN;
+    }
+    if (sv == STRICT_FAIL) {
+        char detail[360];
+        snprintf(detail, sizeof(detail), "post-install unified acceptance failed: %s", ev.detail);
+        ESP_LOGE(TAG, "%s", detail);
+        install_state_fail(INSTALL_STATE_FAILED, "post-verify", detail);
+        return INSTALL_STATE_FAILED;
+    }
+    if (!install_state_success("post-verify",
+            "unified strict acceptance passed: identity, version/AB, timer enabled, BT active, no hold, tx quiescent, rescue v8, root ro, artifacts"))
+        return INSTALL_STATE_UNKNOWN;
+    return INSTALL_STATE_SUCCESS;
 }
 
 #define CAR_EXEC_UNREACHABLE (-1)
@@ -489,14 +1229,112 @@ static void remember_car_ip(const char *ip) {
 
 // Consume an already-connected shell socket. 4445 is reconnectable; 4444 is a one-shot
 // listener, so once we connect to 4444 we must use THAT socket (never probe-and-close it).
+//
+// Unified read-only entry: STATE probe + presence probe -> install_entry_classify().
+//   V8_PLUS_HEALTHY -> skip the installation and report strict success (no write);
+//   V7_HEALTHY      -> run every v8 upgrade precondition, then the single execution gate;
+//   NOT_INSTALLED   -> refuse: no manufacturer-authorised, verified-compatible fresh package;
+//   any BLOCKED_*   -> stop, report the reason and keep existing data untouched.
+// Only install_entry_execution_gate_eval() may unlock install_autoupdate().
+// Return PASS (1), a proved precondition failure (0), or an evidence timeout (-1).
+// A timeout is not proof of incompatibility: it must remain a blocked unknown.
+enum { ENTRY_GATE_IO_UNKNOWN = -1, ENTRY_GATE_FAIL = 0, ENTRY_GATE_PASS = 1 };
+static int install_entry_v7_gate_probes(int s, const char *state_resp, char *why, int whycap) {
+    static char caps[1024], extra1[1024], extra2[2048];
+    // Early stop for v7 state/compatibility fields before asking for capability probes.
+    if (!identity_eval(state_resp, why, whycap)) return ENTRY_GATE_FAIL;
+    if (!compat_probe_eval(state_resp, why, whycap)) return ENTRY_GATE_FAIL;
+    if (!cmd_wait(s, caps, sizeof(caps), CAPS_PROBE_CMD, CAPS_PROBE_MARKER, 15000)) {
+        snprintf(why, (size_t)whycap, "dependency capability probe timeout/disconnect");
+        return ENTRY_GATE_IO_UNKNOWN;
+    }
+    if (!compat_caps_eval(caps, why, whycap)) return ENTRY_GATE_FAIL;
+    if (!cmd_wait(s, extra1, sizeof(extra1), EXTRA_PROBE_CMD, EXTRA_PROBE_MARKER, 15000)) {
+        snprintf(why, (size_t)whycap, "backup/restore conflict probe timeout/disconnect");
+        return ENTRY_GATE_IO_UNKNOWN;
+    }
+    if (!compat_extra1_eval(extra1, why, whycap)) return ENTRY_GATE_FAIL;
+    if (!cmd_wait(s, extra2, sizeof(extra2), EXTRA2_PROBE_CMD, EXTRA2_PROBE_MARKER, 15000)) {
+        snprintf(why, (size_t)whycap, "recovery precondition probe timeout/disconnect");
+        return ENTRY_GATE_IO_UNKNOWN;
+    }
+    if (!compat_extra2_eval(extra2, why, whycap)) return ENTRY_GATE_FAIL;
+    // Final check: identity/authorisation, compatibility, backup and recovery
+    // conditions together, through the one shared gate.
+    return install_entry_execution_gate_eval(state_resp, caps, extra1, extra2, why, whycap)
+               ? ENTRY_GATE_PASS : ENTRY_GATE_FAIL;
+}
+
 static int install_on_socket(int s, const char *ip, int port) {
+    static char state_resp[4096];
+    static char presence[1024];
     ESP_LOGI(TAG, "connected to %s:%d", ip, port);
     vTaskDelay(pdMS_TO_TICKS(3000)); // warmup: let the shell pipe settle
-    int ok = install_autoupdate(s);
+    int result = INSTALL_STATE_UNKNOWN;
+    char why[240] = "";
+    if (!cmd_wait(s, state_resp, sizeof(state_resp), STATE_PROBE_CMD, STATE_PROBE_MARKER, 30000)) {
+        ESP_LOGE(TAG, "preflight state query timeout/disconnect");
+        install_state_hold("preflight-io",
+                           "state/compatibility query failed before any write; install.sh not sent");
+        result = INSTALL_STATE_NOT_EXECUTED;
+    } else if (!cmd_wait(s, presence, sizeof(presence), ENTRY_PROBE_CMD, ENTRY_PROBE_MARKER, 15000)) {
+        ESP_LOGE(TAG, "preflight presence query timeout/disconnect");
+        install_state_hold("entry-presence-io",
+                           "install presence query failed before any write; install.sh not sent");
+        result = INSTALL_STATE_NOT_EXECUTED;
+    } else {
+        install_entry_verdict_t ev;
+        install_entry_classify(state_resp, presence, s_unknown_hold, &ev);
+        install_entry_log_state(&ev);
+        if (ev.state == ENTRY_STATE_V8_PLUS_HEALTHY) {
+            ESP_LOGI(TAG, "ER6_ENTRY_DECISION=SKIP_HEALTHY state=V8_PLUS_HEALTHY version=%lu; no write", ev.version);
+            er6_log_esp_note("ER6_ENTRY_DECISION=SKIP_HEALTHY state=V8_PLUS_HEALTHY version=%lu; do not overwrite/downgrade", ev.version);
+            result = install_state_success("preflight-skip",
+                         "existing v8+ healthy; installation skipped; no overwrite or downgrade")
+                         ? INSTALL_STATE_SUCCESS : INSTALL_STATE_UNKNOWN;
+        } else if (ev.state == ENTRY_STATE_NOT_INSTALLED) {
+            ESP_LOGE(TAG, "ER6_ENTRY_DECISION=REFUSE_FRESH_UNSUPPORTED state=NOT_INSTALLED");
+            er6_log_esp_note("ER6_ENTRY_DECISION=REFUSE_FRESH_UNSUPPORTED; 未安装：暂不支持首次安装（缺少厂家授权且已验证兼容的全新安装包）");
+            install_state_hold("entry-fresh-unsupported",
+                               "未安装：暂不支持首次安装（缺少厂家授权且已验证兼容的全新安装包）");
+            result = INSTALL_STATE_NOT_EXECUTED;
+        } else if (ev.state == ENTRY_STATE_V7_HEALTHY) {
+            int gr = install_entry_v7_gate_probes(s, state_resp, why, sizeof(why));
+            if (gr != ENTRY_GATE_PASS) {
+                char detail[360];
+                const char *estate = (gr == ENTRY_GATE_IO_UNKNOWN) ? "BLOCKED_VERSION_UNKNOWN" : "BLOCKED_CONFIG_MISMATCH";
+                const char *reason = (gr == ENTRY_GATE_IO_UNKNOWN) ? "gate_evidence_timeout" : "upgrade_preconditions";
+                snprintf(detail, sizeof(detail), "v7->v8 upgrade gate %s: %s",
+                         gr == ENTRY_GATE_IO_UNKNOWN ? "evidence timeout" : "failed", why);
+                ESP_LOGE(TAG, "ER6_ENTRY_DECISION=STOP state=%s reason=%s detail=%s", estate, reason, detail);
+                er6_log_esp_note("ER6_ENTRY_DECISION=STOP state=%s reason=%s; existing data preserved; awaiting confirmed recovery plan: %s", estate, reason, detail);
+                install_state_hold(gr == ENTRY_GATE_IO_UNKNOWN ? "entry-gate-io" : "entry-gate", detail);
+                result = INSTALL_STATE_NOT_EXECUTED;
+            } else {
+                ESP_LOGI(TAG, "ER6_ENTRY_DECISION=UPGRADE_V7_TO_V8 gate=PASS version=7");
+                er6_log_esp_note("ER6_ENTRY_DECISION=UPGRADE_V7_TO_V8 gate=PASS (identity/auth/compat/backup/recovery all passed)");
+                result = install_autoupdate(s);
+            }
+        } else {
+            char detail[360];
+            snprintf(detail, sizeof(detail), "%s reason=%s: %s", entry_state_name(ev.state), ev.reason, ev.detail);
+            ESP_LOGE(TAG, "ER6_ENTRY_DECISION=STOP state=%s", detail);
+            er6_log_esp_note("ER6_ENTRY_DECISION=STOP %s; existing data preserved; awaiting confirmed recovery plan", detail);
+            if (ev.state == ENTRY_STATE_BLOCKED_TIMEOUT_UNCONFIRMED) {
+                install_state_fail(INSTALL_STATE_UNKNOWN, "entry-blocked", detail);
+                result = INSTALL_STATE_UNKNOWN;
+            } else {
+                install_state_hold("entry-blocked", detail);
+                result = INSTALL_STATE_NOT_EXECUTED;
+            }
+        }
+    }
     close(s);
-    er6_log_esp_note("install_on_socket: port=%d result=%s", port, ok ? "OK" : "FAILED");
-    return ok ? 1 : -1;   // 1 = installed, -1 = reached a shell but install failed
+    ESP_LOGI(TAG, "install_on_socket: port=%d outcome=%s", port, install_state_name(result));
+    return result;
 }
+
+
 
 static void fmt_ipv4(uint32_t a, char *buf, size_t cap) {
     snprintf(buf, cap, "%u.%u.%u.%u", (unsigned)(a >> 24) & 255u, (unsigned)(a >> 16) & 255u,
@@ -544,37 +1382,34 @@ static int ap_probe_4445(char *out_ip, size_t cap) {
     return 0;
 }
 
-// Try to install on real ESP32 SoftAP clients. 4445 is probed first; 4444 is a one-shot
-// listener so the successful connect itself becomes the install socket (no probe-close).
-// No phone relay is involved: the car talks directly to the ESP32.
+// Try to verify/install on real ESP32 SoftAP clients. 4445 is probed first; 4444 is
+// a one-shot listener so the successful connect itself becomes the check/install socket.
+// Returns INSTALL_STATE_* from the first connected shell, or NO_TARGET if none connects.
 static int ap_try_install(void) {
     char ips[AP_MAX_IPS][16];
     int n = ap_get_client_ips(ips, AP_MAX_IPS);
-    if (n == 0) return 0;
+    if (n == 0) return INSTALL_STATE_NO_TARGET;
     for (int i = 0; i < n; i++) {
         int s = connect_port(ips[i], 4445, 300);
         if (s >= 0) {
             ESP_LOGI(TAG, "AP client 4445 shell %s", ips[i]);
-            int r = install_on_socket(s, ips[i], 4445);
-            if (r == 1) { remember_car_ip(ips[i]); return 1; }
-            return -1;
+            remember_car_ip(ips[i]);
+            return install_on_socket(s, ips[i], 4445);
         }
     }
     for (int i = 0; i < n; i++) {
         int s = connect_port(ips[i], 4444, 500);
         if (s >= 0) {
             ESP_LOGI(TAG, "AP client 4444 one-shot shell %s", ips[i]);
-            int r = install_on_socket(s, ips[i], 4444);
-            if (r == 1) { remember_car_ip(ips[i]); return 1; }
-            return -1;
+            remember_car_ip(ips[i]);
+            return install_on_socket(s, ips[i], 4444);
         }
     }
-    return 0;
+    return INSTALL_STATE_NO_TARGET;
 }
 
 // Look for the head unit's shell among real clients of our pure SoftAP. Caller owns the
-// operation gate (OP_INSTALL). Returns 1 installed, -1 reached a shell but install failed,
-// 0 nothing found. 4445 is probed first; a 4444 connect is used directly (one-shot).
+// operation gate (OP_INSTALL). Returns an INSTALL_STATE_* value or NO_TARGET.
 static int find_and_install(void) {
     return ap_try_install();
 }
@@ -631,105 +1466,64 @@ static int car_exec_locked(const char *cmd, char *out, int outcap, int timeout_m
     return rc;
 }
 
-// "KEY=value" lookup in the text output (key must start a line or follow a space).
-static void kv_get(const char *text, const char *key, char *dst, int cap) {
-    dst[0] = 0;
-    size_t kl = strlen(key);
-    for (const char *p = strstr(text, key); p; p = strstr(p + 1, key)) {
-        if (p == text || p[-1] == '\n' || p[-1] == ' ' || p[-1] == '\r') {
-            p += kl;
-            int i = 0;
-            while (*p && *p != ' ' && *p != '\n' && *p != '\r' && i < cap - 1) dst[i++] = *p++;
-            dst[i] = 0;
-            return;
-        }
-    }
-}
-
-static const char INSTALLER_PROBE_CMD[] =
-        "echo \"A=$(cat /data/hellocar/AUTOUPDATE_VERSION 2>/dev/null) "
-        "T=$(systemctl is-enabled er6-autoupdate.timer 2>/dev/null)\"; "
-        "[ -e /data/hellocar/.update-hold ] && echo ER6_UPDATE_HOLD || echo ER6_NO_UPDATE_HOLD; "
-        "cat /data/hellocar/AUTOUPDATE_VERSION 2>/dev/null; "
-        "[ -e /data/hellocar/.ro-restore-failed ] && echo RORESTORE_FAILED";
-
 // ---------------------------------------------------------------------------
 // Installer task
-// ---------------------------------------------------------------------------
-enum { INSTALL_ATTEMPT_RETRY = 0, INSTALL_ATTEMPT_DONE, INSTALL_ATTEMPT_STOP };
+enum { INSTALL_ATTEMPT_RETRY = 0, INSTALL_ATTEMPT_DONE, INSTALL_ATTEMPT_STOP, INSTALL_ATTEMPT_UNKNOWN };
 
-// One complete installer round under the OP_INSTALL gate: version probe, target scan,
-// upload/install/verify and the resulting LED/log state. Returning an enum keeps every
-// outcome on the same release path in installer_task; no early break can strand the gate.
+// One complete installer round under the OP_INSTALL gate. The per-socket path performs
+// the strict verify/compat checks and records the terminal state; this wrapper only maps
+// that state to the task loop. No blanket 'retry after error' exists: only NO_TARGET
+// (no shell reached, so no compatibility answer) may loop for another scan.
 static int installer_attempt(int *fails) {
-    static char out[1500];
-    int rc = car_exec_locked(INSTALLER_PROBE_CMD, out, sizeof(out), 8000);
-    if (rc == 0 && strstr(out, "RORESTORE_FAILED")) {
-        ESP_LOGE(TAG, "ro-restore-failed marker present; not reporting success (updates held)");
-        er6_log_esp_note("ro-restore-failed marker present; updates held");
-        er6_log_esp_fail("安装器停止：车机存在 .ro-restore-failed 标记，更新被暂停");
-        s_led_state = LED_FAULT;
-        return INSTALL_ATTEMPT_STOP;
-    }
-    char av[32] = "";
-    char tv[32] = "";
-    if (rc == 0) kv_get(out, "A=", av, sizeof(av));
-    if (rc == 0) kv_get(out, "T=", tv, sizeof(tv));
-    int have = (rc == 0) ? atoi(av) : 0;
-    if (rc == 0 && have >= AUTOUPDATE_WANT) {
-        bool timer_enabled = (strcmp(tv, "enabled") == 0);
-        bool update_hold = (strstr(out, "ER6_UPDATE_HOLD") != NULL);
-        bool no_hold = (strstr(out, "ER6_NO_UPDATE_HOLD") != NULL);
-        if (!timer_enabled || update_hold || !no_hold) {
-            ESP_LOGE(TAG, "installed version %d but timer_enabled=%d update_hold=%d no_hold=%d; not reporting success", have, timer_enabled, update_hold, no_hold);
-            er6_log_esp_note("installed version %d but timer_enabled=%d update_hold=%d no_hold=%d; not reporting success", have, timer_enabled, update_hold, no_hold);
-            er6_log_esp_fail("安装器停止：车机已有 AUTOUPDATE_VERSION=%d，但 timer_enabled=%d update_hold=%d no_hold=%d，不报告安装成功", have, timer_enabled, update_hold, no_hold);
-            s_led_state = LED_FAULT;
-            return INSTALL_ATTEMPT_STOP;
-        }
-        ESP_LOGI(TAG, "er6-autoupdate already installed (version %d, want %d)", have, AUTOUPDATE_WANT);
-        er6_log_esp_note("er6-autoupdate already installed (version %d, want %d)", have, AUTOUPDATE_WANT);
-        er6_log_esp_finish_normal();
-        s_led_state = LED_DONE;
-        return INSTALL_ATTEMPT_DONE;
-    }
-    if (rc == 0 && have > 0) {
-        ESP_LOGI(TAG, "upgrading er6-autoupdate: have %d, want %d", have, AUTOUPDATE_WANT);
-        er6_log_esp_note("upgrading er6-autoupdate: have %d, want %d", have, AUTOUPDATE_WANT);
-    }
+    (void)fails;
     int r = find_and_install();
-    if (r == 1) {
-        ESP_LOGI(TAG, "DONE: er6-autoupdate installed");
-        er6_log_esp_note("DONE: er6-autoupdate installed");
-        er6_log_esp_finish_normal();
-        s_led_state = LED_DONE;
-        return INSTALL_ATTEMPT_DONE;
-    }
-    if (r < 0) {
-        s_led_state = LED_FAULT;
-        er6_log_esp_note("install attempt failed (fails=%d)", *fails + 1);
-        // The embedded package is ~1.1 MB (1.5 MB base64): don't re-upload it forever.
-        if (++(*fails) >= 3) {
-            ESP_LOGE(TAG, "install failed %d times; giving up (power-cycle the ESP32 to retry)", *fails);
-            er6_log_esp_fail("安装失败：连续 3 次尝试失败；已放弃（需重新上电）");
-            return INSTALL_ATTEMPT_STOP;
+    if (r == INSTALL_STATE_NO_TARGET) { (void)led_publish(LED_WORK); return INSTALL_ATTEMPT_RETRY; }
+    if (r == INSTALL_STATE_SUCCESS) return INSTALL_ATTEMPT_DONE;
+    if (r == INSTALL_STATE_UNKNOWN) return INSTALL_ATTEMPT_UNKNOWN;
+    return INSTALL_ATTEMPT_STOP;   // NOT_EXECUTED / FAILED (already logged; red blink or red solid)
+}
+
+// Persistent UNKNOWN is cleared only by a fresh read-only strict verification. This
+// path never uploads or runs install.sh; no automatic install retry is possible here.
+static int installer_recovery_attempt(void) {
+    static char probe[4096];
+    static char presence[1024];
+    int rc = car_exec_locked(STATE_PROBE_CMD, probe, sizeof(probe), 30000);
+    if (rc != 0) return INSTALL_STATE_UNKNOWN;
+    rc = car_exec_locked(ENTRY_PROBE_CMD, presence, sizeof(presence), 15000);
+    if (rc != 0) return INSTALL_STATE_UNKNOWN;
+    install_entry_verdict_t ev;
+    if (install_acceptance_eval(probe, presence, &ev) != STRICT_PASS) {
+        if (!s_unknown_mismatch_emitted) {
+            ESP_LOGW(TAG, "UNKNOWN remains: read-only unified acceptance not satisfied: %s", ev.detail);
+            er6_log_esp_note("UNKNOWN remains: read-only unified acceptance not satisfied: %s", ev.detail);
+            s_unknown_mismatch_emitted = true;
         }
-    } else {
-        s_led_state = LED_WORK;
+        return INSTALL_STATE_UNKNOWN;
     }
-    return INSTALL_ATTEMPT_RETRY;
+    s_unknown_mismatch_emitted = false;
+    install_entry_log_state(&ev);
+    er6_log_esp_start_run();   // no-op while the record is active; opens a fresh one if UNKNOWN sealed it
+    if (!install_state_success("recovery-verify", "persisted UNKNOWN confirmed by unified strict read-only acceptance"))
+        return INSTALL_STATE_UNKNOWN;
+    s_unknown_hold = false;
+    return INSTALL_STATE_SUCCESS;
 }
 
 static void installer_task(void *arg) {
     ESP_LOGI(TAG, "installer task: waiting for the head unit on the hotspot LAN ...");
     er6_log_esp_note("installer task: waiting for head unit");
+    if (s_unknown_hold) {
+        ESP_LOGE(TAG, "installer: persisted UNKNOWN from previous boot; read-only verification only; automatic install retry disabled");
+        er6_log_esp_note("installer: persisted UNKNOWN from previous boot; read-only verification only; automatic install retry disabled");
+    }
     int fails = 0;
     bool deferred_logged = false;
     for (;;) {
         int busy = OP_NONE;
         if (!op_try_begin(OP_INSTALL, &busy)) {
             // Gate busy (defensive; only one installer task is created). Do not touch
-            // the AP client list, car shell, LED or failure counter; retry soon.
+            // the AP client list, car shell, LED or failure state; retry soon.
             if (!deferred_logged) {
                 ESP_LOGI(TAG, "installer: deferred, operation busy (%s)", op_kind_name(busy));
                 er6_log_esp_note("installer: deferred, busy (%s)", op_kind_name(busy));
@@ -742,9 +1536,17 @@ static void installer_task(void *arg) {
             ESP_LOGI(TAG, "installer: operation gate free, resuming");
             deferred_logged = false;
         }
+        if (s_unknown_hold) {
+            int ur = installer_recovery_attempt();
+            op_end();
+            if (ur == INSTALL_STATE_SUCCESS) break;
+            vTaskDelay(pdMS_TO_TICKS(2000));
+            continue;
+        }
         int r = installer_attempt(&fails);
         op_end();   // release on success, not-found, upload failure, timeout and stop alike
         if (r == INSTALL_ATTEMPT_DONE || r == INSTALL_ATTEMPT_STOP) break;
+        if (r == INSTALL_ATTEMPT_UNKNOWN) { s_unknown_hold = true; vTaskDelay(pdMS_TO_TICKS(2000)); continue; }
         vTaskDelay(pdMS_TO_TICKS(2000));
     }
     vTaskDelete(NULL);
@@ -772,9 +1574,8 @@ static void usb_init(void) {
 
 // A failed status indicator must never look like a successfully completed run.
 static void boot_fault(const char *reason) {
-    s_led_state = LED_FAULT;
+    install_state_hold("boot-fault", reason);
     ESP_LOGE(TAG, "BOOT FAULT: %s; installation not started; LED off is NOT success", reason);
-    er6_log_esp_fail("启动失败：%s；安装未启动，请查看串口日志", reason);
 }
 
 void app_main(void) {
@@ -783,16 +1584,26 @@ void app_main(void) {
     // Visible in the UART boot log: the real embedded text length (no trailing NUL) is 1,514,188.
     ESP_LOGI(TAG, "embedded autoupdate base64: %u chars", (unsigned)strlen(autoupdate_b64_txt_start));
 
-    // Flash run log (v1.2 port, 24 KiB er6log partition): start the boot/installer run record.
-    // Failure-tolerant: no partition / no slot just leaves this disabled; the installer continues.
+    // Flash run log (v1.2 port, 24 KiB er6log partition): read the last install-state
+    // marker BEFORE starting a new run, then carry an unresolved UNKNOWN forward in
+    // this boot's append-only record. This never erases old records or NVS.
     er6_log_esp_init();
+    er6_prev_install_state_t prev_ist = er6_log_esp_previous_install_state();
+    bool boot_unknown = (prev_ist == ER6_PREV_INSTALL_UNKNOWN);
+    s_unknown_hold = boot_unknown;
     er6_log_esp_start_run();
     er6_log_esp_note("BOOT: app_main start (embedded autoupdate b64 %u chars)", (unsigned)strlen(autoupdate_b64_txt_start));
     er6_log_esp_start_console();  // early: owns UART0 RX via uart_driver_install (keeps ESP_LOG TX path)
+    if (boot_unknown) {
+        install_state_fail(INSTALL_STATE_UNKNOWN, "boot-recovery",
+                           "previous boot ended unconfirmed; read-only recovery only; no automatic install retry");
+    } else {
+        (void)install_state_mark(INSTALL_STATE_NOT_EXECUTED, "boot", "no write performed yet");
+    }
 
     // Verify the LED driver and an actual green frame before starting any install task.
     esp_err_t led_err = led_init();
-    if (led_err == ESP_OK) led_err = led_set(0, 128, 0);
+    if (led_err == ESP_OK) led_err = led_publish(s_led_state);  // green WORK, or red ISOLATED after boot-unknown
     if (led_err != ESP_OK) {
         boot_fault("LED initialization/output failed");
         (void)led_set(128, 0, 0);  // best effort; UART remains authoritative on a broken LED
