@@ -1,0 +1,36 @@
+/mnt/c/Users/xiagu/er6-prep/m3/esp32/er6-installer/host_test/test_installer.c: In function ‘vTaskDelay’:
+/mnt/c/Users/xiagu/er6-prep/m3/esp32/er6-installer/host_test/test_installer.c:116:9: warning: this ‘if’ clause does not guard... [-Wmisleading-indentation]
+  116 |         if (ex) pthread_exit(NULL); return;
+      |         ^~
+/mnt/c/Users/xiagu/er6-prep/m3/esp32/er6-installer/host_test/test_installer.c:116:37: note: ...this statement, but the latter is misleadingly indented as if it were guarded by the ‘if’
+  116 |         if (ex) pthread_exit(NULL); return;
+      |                                     ^~~~~~
+/mnt/c/Users/xiagu/er6-prep/m3/esp32/er6-installer/host_test/test_installer.c: In function ‘esp_wifi_ap_get_sta_list’:
+/mnt/c/Users/xiagu/er6-prep/m3/esp32/er6-installer/host_test/test_installer.c:153:5: warning: this ‘if’ clause does not guard... [-Wmisleading-indentation]
+  153 |     if (!list) return ESP_FAIL; memset(list, 0, sizeof(*list)); int n = g_fake_ap_clients; if (n > 16) n = 16; list->num = n;
+      |     ^~
+/mnt/c/Users/xiagu/er6-prep/m3/esp32/er6-installer/host_test/test_installer.c:153:33: note: ...this statement, but the latter is misleadingly indented as if it were guarded by the ‘if’
+  153 |     if (!list) return ESP_FAIL; memset(list, 0, sizeof(*list)); int n = g_fake_ap_clients; if (n > 16) n = 16; list->num = n;
+      |                                 ^~~~~~
+/mnt/c/Users/xiagu/er6-prep/m3/esp32/er6-installer/host_test/test_installer.c:154:5: warning: this ‘for’ clause does not guard... [-Wmisleading-indentation]
+  154 |     for (int i = 0; i < n; i++) list->sta[i].mac[0] = (uint8_t)(0x20 + i); return ESP_OK;
+      |     ^~~
+/mnt/c/Users/xiagu/er6-prep/m3/esp32/er6-installer/host_test/test_installer.c:154:76: note: ...this statement, but the latter is misleadingly indented as if it were guarded by the ‘for’
+  154 |     for (int i = 0; i < n; i++) list->sta[i].mac[0] = (uint8_t)(0x20 + i); return ESP_OK;
+      |                                                                            ^~~~~~
+/mnt/c/Users/xiagu/er6-prep/m3/esp32/er6-installer/host_test/test_installer.c: In function ‘fake_srv_loop’:
+/mnt/c/Users/xiagu/er6-prep/m3/esp32/er6-installer/host_test/test_installer.c:218:13: warning: this ‘if’ clause does not guard... [-Wmisleading-indentation]
+  218 |             if (n == 0) break; if (errno == EINTR) continue; if (errno == EAGAIN || errno == EWOULDBLOCK) break; break;
+      |             ^~
+/mnt/c/Users/xiagu/er6-prep/m3/esp32/er6-installer/host_test/test_installer.c:218:32: note: ...this statement, but the latter is misleadingly indented as if it were guarded by the ‘if’
+  218 |             if (n == 0) break; if (errno == EINTR) continue; if (errno == EAGAIN || errno == EWOULDBLOCK) break; break;
+      |                                ^~
+/mnt/c/Users/xiagu/er6-prep/m3/esp32/er6-installer/host_test/test_installer.c: At top level:
+/mnt/c/Users/xiagu/er6-prep/m3/esp32/er6-installer/host_test/test_installer.c:176:19: warning: array ‘_binary_autoupdate_md5_txt_end’ assumed to have one element
+  176 | extern const char _binary_autoupdate_md5_txt_end[] __attribute__((alias("_binary_autoupdate_md5_txt_start")));
+      |                   ^~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+In file included from /mnt/c/Users/xiagu/er6-prep/m3/esp32/er6-installer/host_test/test_installer.c:179:
+/tmp/er6-trimmed-test.AOeNq8/main_under_test.c: In function ‘installer_attempt’:
+/tmp/er6-trimmed-test.AOeNq8/main_under_test.c:540:34: warning: ‘__builtin_strncpy’ output may be truncated copying 15 bytes from a string of length 127 [-Wstringop-truncation]
+  540 |             if (out_ip && cap) { strncpy(out_ip, ips[i], cap - 1); out_ip[cap - 1] = 0; }
+      |                                  ^

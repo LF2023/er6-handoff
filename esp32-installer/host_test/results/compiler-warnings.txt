@@ -1,19 +1,36 @@
-/mnt/c/Users/xiagu/er6-prep/m3/esp32/er6-installer/host_test/test_op_mutex.c:47:19: warning: array ‘_binary_autoupdate_md5_txt_end’ assumed to have one element
-   47 | extern const char _binary_autoupdate_md5_txt_end[] __attribute__((alias("_binary_autoupdate_md5_txt_start")));
+/mnt/c/Users/xiagu/er6-prep/m3/esp32/er6-installer/host_test/test_installer.c: In function ‘vTaskDelay’:
+/mnt/c/Users/xiagu/er6-prep/m3/esp32/er6-installer/host_test/test_installer.c:114:9: warning: this ‘if’ clause does not guard... [-Wmisleading-indentation]
+  114 |         if (ex) pthread_exit(NULL); return;
+      |         ^~
+/mnt/c/Users/xiagu/er6-prep/m3/esp32/er6-installer/host_test/test_installer.c:114:37: note: ...this statement, but the latter is misleadingly indented as if it were guarded by the ‘if’
+  114 |         if (ex) pthread_exit(NULL); return;
+      |                                     ^~~~~~
+/mnt/c/Users/xiagu/er6-prep/m3/esp32/er6-installer/host_test/test_installer.c: In function ‘esp_wifi_ap_get_sta_list’:
+/mnt/c/Users/xiagu/er6-prep/m3/esp32/er6-installer/host_test/test_installer.c:149:5: warning: this ‘if’ clause does not guard... [-Wmisleading-indentation]
+  149 |     if (!list) return ESP_FAIL; memset(list, 0, sizeof(*list)); int n = g_fake_ap_clients; if (n > 16) n = 16; list->num = n;
+      |     ^~
+/mnt/c/Users/xiagu/er6-prep/m3/esp32/er6-installer/host_test/test_installer.c:149:33: note: ...this statement, but the latter is misleadingly indented as if it were guarded by the ‘if’
+  149 |     if (!list) return ESP_FAIL; memset(list, 0, sizeof(*list)); int n = g_fake_ap_clients; if (n > 16) n = 16; list->num = n;
+      |                                 ^~~~~~
+/mnt/c/Users/xiagu/er6-prep/m3/esp32/er6-installer/host_test/test_installer.c:150:5: warning: this ‘for’ clause does not guard... [-Wmisleading-indentation]
+  150 |     for (int i = 0; i < n; i++) list->sta[i].mac[0] = (uint8_t)(0x20 + i); return ESP_OK;
+      |     ^~~
+/mnt/c/Users/xiagu/er6-prep/m3/esp32/er6-installer/host_test/test_installer.c:150:76: note: ...this statement, but the latter is misleadingly indented as if it were guarded by the ‘for’
+  150 |     for (int i = 0; i < n; i++) list->sta[i].mac[0] = (uint8_t)(0x20 + i); return ESP_OK;
+      |                                                                            ^~~~~~
+/mnt/c/Users/xiagu/er6-prep/m3/esp32/er6-installer/host_test/test_installer.c: In function ‘fake_srv_loop’:
+/mnt/c/Users/xiagu/er6-prep/m3/esp32/er6-installer/host_test/test_installer.c:214:13: warning: this ‘if’ clause does not guard... [-Wmisleading-indentation]
+  214 |             if (n == 0) break; if (errno == EINTR) continue; if (errno == EAGAIN || errno == EWOULDBLOCK) break; break;
+      |             ^~
+/mnt/c/Users/xiagu/er6-prep/m3/esp32/er6-installer/host_test/test_installer.c:214:32: note: ...this statement, but the latter is misleadingly indented as if it were guarded by the ‘if’
+  214 |             if (n == 0) break; if (errno == EINTR) continue; if (errno == EAGAIN || errno == EWOULDBLOCK) break; break;
+      |                                ^~
+/mnt/c/Users/xiagu/er6-prep/m3/esp32/er6-installer/host_test/test_installer.c: At top level:
+/mnt/c/Users/xiagu/er6-prep/m3/esp32/er6-installer/host_test/test_installer.c:172:19: warning: array ‘_binary_autoupdate_md5_txt_end’ assumed to have one element
+  172 | extern const char _binary_autoupdate_md5_txt_end[] __attribute__((alias("_binary_autoupdate_md5_txt_start")));
       |                   ^~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-In file included from /mnt/c/Users/xiagu/er6-prep/m3/esp32/er6-installer/host_test/test_op_mutex.c:508:
-/tmp/er6-opmutex-test.MOJou0/main_under_test.c: In function ‘car_exec_locked’:
-/tmp/er6-opmutex-test.MOJou0/main_under_test.c:988:34: warning: ‘__builtin_strncpy’ output may be truncated copying 15 bytes from a string of length 127 [-Wstringop-truncation]
-  988 |             if (out_ip && cap) { strncpy(out_ip, ips[i], cap - 1); out_ip[cap - 1] = 0; }
+In file included from /mnt/c/Users/xiagu/er6-prep/m3/esp32/er6-installer/host_test/test_installer.c:175:
+/tmp/er6-trimmed-test.Viw7Ox/main_under_test.c: In function ‘installer_attempt’:
+/tmp/er6-trimmed-test.Viw7Ox/main_under_test.c:538:34: warning: ‘__builtin_strncpy’ output may be truncated copying 15 bytes from a string of length 127 [-Wstringop-truncation]
+  538 |             if (out_ip && cap) { strncpy(out_ip, ips[i], cap - 1); out_ip[cap - 1] = 0; }
       |                                  ^
-/tmp/er6-opmutex-test.MOJou0/main_under_test.c: In function ‘h_sta_locked.isra’:
-/tmp/er6-opmutex-test.MOJou0/main_under_test.c:595:5: warning: ‘__builtin_strncpy’ output may be truncated copying 32 bytes from a string of length 127 [-Wstringop-truncation]
-  595 |     strncpy((char *)sc.sta.ssid, ssid, sizeof(sc.sta.ssid));
-      |     ^
-/tmp/er6-opmutex-test.MOJou0/main_under_test.c: In function ‘app_main’:
-/tmp/er6-opmutex-test.MOJou0/main_under_test.c:563:5: warning: ‘__builtin_strncpy’ output may be truncated copying 32 bytes from a string of length 32 [-Wstringop-truncation]
-  563 |     strncpy((char *)sc.sta.ssid, s_sta_ssid, sizeof(sc.sta.ssid));
-      |     ^
-/tmp/er6-opmutex-test.MOJou0/main_under_test.c:564:5: warning: ‘__builtin_strncpy’ output may be truncated copying 64 bytes from a string of length 64 [-Wstringop-truncation]
-  564 |     strncpy((char *)sc.sta.password, s_sta_pass, sizeof(sc.sta.password));
-      |     ^

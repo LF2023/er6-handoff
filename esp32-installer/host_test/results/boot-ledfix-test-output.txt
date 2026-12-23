@@ -1,0 +1,108 @@
+TRIMMED_STATIC_CHECKS=PASS
+main_under_test sha256: a5239ff6f131e21de8eedcccdbc34c94b1b6973ba084fa45db894943668471f4
+== er6-installer trimmed pure-AP host regression (no voice/web) ==
+
+[T01] installer gate exclusivity + installer_task defers while gate is held
+ok   T01 first installer claim succeeds
+ok   T01 second claim is refused immediately with OP_INSTALL owner
+ok   T01 gate free after release
+ok   T01 hold gate for deferral test
+ok   T01 start installer_task while gate held
+ok   T01 installer logged deferred with exact owner
+ok   T01 installer parked in 200ms retry delay (not blocked)
+ok   T01 deferred installer did not displace owner or touch Wi-Fi
+ok   T01 installer did not start before release
+ok   T01 installer resumed after gate released
+ok   T01 installer attempted once and parked again
+ok   T01 gate free while installer is between attempts
+ok   T01 deferral logged once, not spammed
+ok   T01 installer exit leaves gate free
+
+[T02] app_main pure-AP runtime: AP-only Wi-Fi, LED, UART/Flash log init, task count, boot metrics
+ok   T02 wifi_set_mode is pure WIFI_MODE_AP
+ok   T02 Wi-Fi config applied only to WIFI_IF_AP
+ok   T02 no STA esp_netif created
+ok   T02 AP esp_netif created
+ok   T02 zero STA connect/disconnect calls
+ok   T02 AP started and AP event handler registered once
+ok   T02 LED strip initialized in app_main
+ok   T02 UART/Flash log console init hook invoked once
+ok   T02 exactly two app tasks created (led + installer)
+ok   T02 boot log records pure-AP init
+ok   T02 boot log records installer task creation
+ok   T02 serial boot metrics log includes free heap and task count
+ok   T02 no unexpected log
+ok   T02 gate free after app_main stubs
+
+[T03] AP client 4445 path: upload failure -> LED_FAULT/no success, gate released
+ok   T03 fake car shell bound on 127.0.0.1:4445
+ok   T03 start real installer_task over AP client path
+ok   T03 discovered AP client via DHCP lease and probed 4445
+ok   T03 installer recorded real upload failure fails=1
+ok   T03 installer parked after releasing gate
+ok   T03 gate free after failure (no permanent BUSY/deadlock)
+ok   T03 LED state set to LED_FAULT
+ok   T03 failed install did not seal normal success
+ok   T03 fake shell answered installer version probe
+ok   T03 final gate free
+
+[T04] AP client 4444 one-shot path: successful connect is used directly (no throwaway probe)
+ok   T04 fake car shell bound on 127.0.0.1:4444
+ok   T04 start real installer_task with only 4444 listener
+ok   T04 AP fallback connected directly to 4444
+ok   T04 install_on_socket used the same 4444 connection
+ok   T04 4444 path reached upload failure (fake peer close)
+ok   T04 installer parked after 4444 failure
+ok   T04 4444 failure sets LED_FAULT and no success log
+ok   T04 4444 path was never used as persistent version-query probe
+ok   T04 gate free after 4444 failure
+
+[T05] installed-state/step4 verification: timer enabled, no update-hold, version>=8 accepted
+ok   T05 fake shell on 127.0.0.1:4445
+ok   T05 verify accepts v8/enabled/no-hold
+ok   T05 verify accepts v9 self-OTA race
+ok   T05 verify rejects .update-hold
+ok   T05 verify rejects timer disabled
+ok   T05 verify rejects v7
+ok   T05 verify rejects missing hold result
+ok   T05 clean installed state => DONE/LED_DONE/finish_normal
+ok   T05 A=8 timer disabled => STOP/LED_FAULT/no success
+ok   T05 A=8 .update-hold => STOP/LED_FAULT/no success
+ok   T05 .ro-restore-failed => STOP/LED_FAULT/no success
+ok   T05 gate free after probe cases
+
+[T06] LED I/O, AP event state, DHCP lease error path
+ok   T06 led_init creates LED strip once
+ok   T06 led_set writes pixel and refreshes once
+ok   T06 AP_START event marks AP started
+ok   T06 AP_STOP event clears AP started
+ok   T06 associated AP client without DHCP lease yields no target
+ok   T06 DHCP lease MAC match yields client IP
+ok   T06 no AP clients yields no target
+
+[T07] startup failures fail closed; no misleading web URL
+ok   T07 LED startup failure marks fault
+ok   T07 LED startup failure prevents installer and AP startup
+ok   T07 startup failure reported to UART and persistent log
+ok   T07 no NORMAL/success on LED failure
+ok   T07 LED startup failure marks fault
+ok   T07 LED startup failure prevents installer and AP startup
+ok   T07 startup failure reported to UART and persistent log
+ok   T07 no NORMAL/success on LED failure
+ok   T07 LED startup failure marks fault
+ok   T07 LED startup failure prevents installer and AP startup
+ok   T07 startup failure reported to UART and persistent log
+ok   T07 no NORMAL/success on LED failure
+ok   T07 LED startup failure marks fault
+ok   T07 LED startup failure prevents installer and AP startup
+ok   T07 startup failure reported to UART and persistent log
+ok   T07 no NORMAL/success on LED failure
+ok   T07 LED task failure prevents installer task creation
+ok   T07 LED task failure preserves red fault if driver is working
+ok   T07 LED task failure reported, not success
+ok   T07 installer task creation failure sets LED fault
+ok   T07 installer startup failure reported, not success
+ok   T07 AP log lists its address without advertising deleted web service
+
+CHECKS=88 FAILS=0
+test_exit=0

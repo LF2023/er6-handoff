@@ -4,7 +4,7 @@
 #include "esp_err.h"
 #include "esp_netif.h"
 typedef enum { WIFI_IF_STA = 0, WIFI_IF_AP = 1 } wifi_interface_t;
-typedef enum { WIFI_MODE_APSTA = 3 } wifi_mode_t;
+typedef enum { WIFI_MODE_AP = 1, WIFI_MODE_APSTA = 3 } wifi_mode_t;
 typedef enum { WIFI_PS_NONE = 0 } wifi_ps_type_t;
 typedef enum { WIFI_AUTH_WPA2_PSK = 3 } wifi_auth_mode_t;
 typedef struct { uint8_t ssid[32]; uint8_t password[64]; } wifi_sta_config_t;

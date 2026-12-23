@@ -1,182 +1,84 @@
-main_under_test sha256: 839678ff14270868878f2423481484af4059c74aa1a3f653183db5dfa6c3e0e7
-== er6-installer unified operation-gate concurrency regression ==
-real main.c compiled against host stubs; WSL/Linux pthreads; loopback 127.0.0.1:4445 fake shell
+TRIMMED_STATIC_CHECKS=PASS
+main_under_test sha256: 659545ca9e88376a669a6e1eac353e2ef036a5900878e1849f5c0e62fa206994
+== er6-installer trimmed pure-AP host regression (no voice/web) ==
 
-[T01] atomic once-only claim (no check-then-take window)
-ok   T01 setup: gate starts free
-ok   T01 200 barrier rounds: exactly one winner, loser sees busy owner, state consistent
-ok   T01 stress: many successful claims happened
-ok   T01 stress: at most one owner at any moment
-ok   T01 gate released after stress
+[T01] installer gate exclusivity + installer_task defers while gate is held
+ok   T01 first installer claim succeeds
+ok   T01 second claim is refused immediately with OP_INSTALL owner
+ok   T01 gate free after release
+ok   T01 hold gate for deferral test
+ok   T01 start installer_task while gate held
+ok   T01 installer logged deferred with exact owner
+ok   T01 installer parked in 200ms retry delay (not blocked)
+ok   T01 deferred installer did not displace owner or touch Wi-Fi
+ok   T01 installer did not start before release
+ok   T01 installer resumed after gate released
+ok   T01 installer attempted once and parked again
+ok   T01 gate free while installer is between attempts
+ok   T01 deferral logged once, not spammed
+ok   T01 installer exit leaves gate free
 
-[T02] install active: /api/sta, /api/carip, /api/install, /api/log immediately 409, no side effects; status stays 200
-ok   T02 simulated installer holds OP_INSTALL
-ok   T02 /api/sta during install => HTTP 409
-ok   T02 /api/sta busy body names install owner
-ok   T02 /api/sta rejected immediately (<250ms)
-ok   T02 /api/sta conflict: zero Wi-Fi driver side effects
-ok   T02 /api/sta conflict: zero NVS side effects
-ok   T02 /api/sta conflict: shared state and install ownership untouched
-ok   T02 /api/carip during install => 409 busy
-ok   T02 /api/carip conflict: no NVS/hint/cache change
-ok   T02 four concurrent/repeated /api/install during install => all 409 busy
-ok   T02 rejected install requests never probed the car
-ok   T02 rejected install requests had no NVS/Wi-Fi side effects
-ok   T02 /api/log during install => 409 busy (no queueing)
-ok   T02 rejected /api/log never touched the car shell
-ok   T02 /api/status during install remains HTTP 200
-ok   T02 status shows install owner
-ok   T02 status shell line reports busy cache snapshot instead of querying
-ok   T02 status still returns local cached IP
-ok   T02 status response immediate (<250ms)
-ok   T02 status contention did not touch car shell
-ok   T02 status query did not steal/alter install ownership
-ok   T02 /api/devlog remains local and available
-ok   T02 releasing install ownership frees gate
+[T02] app_main pure-AP runtime: AP-only Wi-Fi, LED, UART/Flash log init, task count, boot metrics
+ok   T02 wifi_set_mode is pure WIFI_MODE_AP
+ok   T02 Wi-Fi config applied only to WIFI_IF_AP
+ok   T02 no STA esp_netif created
+ok   T02 AP esp_netif created
+ok   T02 zero STA connect/disconnect calls
+ok   T02 AP started and AP event handler registered once
+ok   T02 LED strip initialized in app_main
+ok   T02 UART/Flash log console init hook invoked once
+ok   T02 exactly two app tasks created (led + installer)
+ok   T02 boot log records pure-AP init
+ok   T02 boot log records installer task creation
+ok   T02 serial boot metrics log includes free heap and task count
+ok   T02 no unexpected log
+ok   T02 gate free after app_main stubs
 
-[T03] Wi-Fi config active: real installer_task defers, no overlap/no side effects, then resumes after config finishes
-ok   T03 start /api/sta thread
-ok   T03 /api/sta reached Wi-Fi set_config (owns OP_WIFI_CONFIG)
-ok   T03 gate owner is OP_WIFI_CONFIG while handler is inside radio config
-ok   T03 start installer_task while Wi-Fi config blocked
-ok   T03 installer observed Wi-Fi config owner and deferred
-ok   T03 installer parked in retry delay (not blocked on lock)
-ok   T03 installer did not displace config owner
-ok   T03 deferred installer had zero Wi-Fi/NVS/car-probe side effects
-ok   T03 installer did not start while network config still active
-ok   T03 /api/sta completes HTTP 200 after hook release
-ok   T03 Wi-Fi config completed NVS ssid+pass+cleared-carip saves
-ok   T03 configured SSID/password visible in shared state
-ok   T03 installer acquired gate after config handler released it
-ok   T03 installer completed one gated attempt and parked again (gate already released)
-ok   T03 installer actually executed its probe path after resume
-ok   T03 gate free while installer is between attempts
-ok   T03 deferral was logged once, not spammed
-ok   T03 installer exit leaves gate free
+[T03] AP client 4445 path: upload failure -> LED_FAULT/no success, gate released
+ok   T03 fake car shell bound on 127.0.0.1:4445
+ok   T03 start real installer_task over AP client path
+ok   T03 discovered AP client via DHCP lease and probed 4445
+ok   T03 installer recorded real upload failure fails=1
+ok   T03 installer parked after releasing gate
+ok   T03 gate free after failure (no permanent BUSY/deadlock)
+ok   T03 LED state set to LED_FAULT
+ok   T03 failed install did not seal normal success
+ok   T03 fake shell answered installer version probe
+ok   T03 final gate free
 
-[T04] real installer failure path releases OP_INSTALL; subsequent /api/sta succeeds; LED/state are failure not success
-ok   T04 fake car shell bound on 127.0.0.1:4445
-ok   T04 start real installer_task against local fake shell
-ok   T04 installer reached real upload failure and recorded fails=1
-ok   T04 installer parked after releasing gate
-ok   T04 gate is free after installer failure (no permanent BUSY/deadlock)
-ok   T04 LED state is LED_FAULT on failed install, not LED_DONE
-ok   T04 failed install did not seal/log normal success
-ok   T04 fake shell actually answered the installer version probe
-ok   T04 gate still free immediately before retry
-ok   T04 /api/sta succeeds after installer failure
-ok   T04 retry applied config and released gate
-ok   T04 final state gate free
+[T04] AP client 4444 one-shot path: successful connect is used directly (no throwaway probe)
+ok   T04 fake car shell bound on 127.0.0.1:4444
+ok   T04 start real installer_task with only 4444 listener
+ok   T04 AP fallback connected directly to 4444
+ok   T04 install_on_socket used the same 4444 connection
+ok   T04 4444 path reached upload failure (fake peer close)
+ok   T04 installer parked after 4444 failure
+ok   T04 4444 failure sets LED_FAULT and no success log
+ok   T04 4444 path was never used as persistent version-query probe
+ok   T04 gate free after 4444 failure
 
-[T05] /api/check times out against stalled fake shell, releases gate, then /api/sta and a failed /api/sta both release cleanly
-ok   T05 fake stalled shell bound on 127.0.0.1:4445
-ok   T05 /api/check HTTP handler returns immediately; worker runs the command
-ok   T05 async /api/check response delivered
-ok   T05 /api/check timeout keeps HTTP 200 error text
-ok   T05 timeout response explicitly says car-side task may still be running
-ok   T05 timeout actually waited (accelerated clock, >=300ms wall)
-ok   T05 timeout released OP_CAR_ACTION worker ownership
-ok   T05 timeout marks car task unknown, not equivalent to finished
-ok   T05 while unknown, conflicting operation claims are refused
-ok   T05 fake shell accepted the timed-out connection
-ok   T05 /api/sta during unknown car task => 409 unknown (not allowed to interrupt)
-ok   T05 rejected /api/sta during unknown had zero radio/NVS side effects
-ok   T05 new /api/install during unknown => 409 unknown
-ok   T05 /api/status during unknown returns 200 cached snapshot with unknown state
-ok   T05 /api/log during unknown => 409 unknown
-ok   T05 verifier confirms car lock free and clears unknown
-ok   T05 gate usable again only after verification
-ok   T05 /api/sta succeeds after verification cleared unknown
-ok   T05 post-timeout Wi-Fi config applied and released gate
-ok   T05 /api/sta NVS failure returns 500 save failed
-ok   T05 /api/sta early error path released OP_WIFI_CONFIG
-ok   T05 /api/sta succeeds again after its failure
-ok   T05 final gate free
+[T05] installed-state/step4 verification: timer enabled, no update-hold, version>=8 accepted
+ok   T05 fake shell on 127.0.0.1:4445
+ok   T05 verify accepts v8/enabled/no-hold
+ok   T05 verify accepts v9 self-OTA race
+ok   T05 verify rejects .update-hold
+ok   T05 verify rejects timer disabled
+ok   T05 verify rejects v7
+ok   T05 verify rejects missing hold result
+ok   T05 clean installed state => DONE/LED_DONE/finish_normal
+ok   T05 A=8 timer disabled => STOP/LED_FAULT/no success
+ok   T05 A=8 .update-hold => STOP/LED_FAULT/no success
+ok   T05 .ro-restore-failed => STOP/LED_FAULT/no success
+ok   T05 gate free after probe cases
 
-[T06] automatic reconnect during install is deferred; runs once after release; no connect while install owns gate
-ok   T06 simulated install holds gate
-ok   T06 retry timer did not call esp_wifi_connect during install
-ok   T06 STA_START event did not call esp_wifi_connect during install
-ok   T06 STA_DISCONNECTED handler only clears state/schedules retry, no connect
-ok   T06 in-install disconnect scheduled retry timer (not executed inline)
-ok   T06 fired retry timer while install active still did not connect
-ok   T06 reconnect is marked pending
-ok   T06 releasing install gate serviced pending reconnect exactly once
-ok   T06 pending cleared and gate free after deferred connect
-ok   T06 simulated Wi-Fi config holds gate
-ok   T06 retry deferred during Wi-Fi config
-ok   T06 retry runs after Wi-Fi config releases gate
-ok   T06 final gate free
+[T06] LED I/O, AP event state, DHCP lease error path
+ok   T06 led_init creates LED strip once
+ok   T06 led_set writes pixel and refreshes once
+ok   T06 AP_START event marks AP started
+ok   T06 AP_STOP event clears AP started
+ok   T06 associated AP client without DHCP lease yields no target
+ok   T06 DHCP lease MAC match yields client IP
+ok   T06 no AP clients yields no target
 
-[T07] early-return/error paths in handlers release gate; read-only status and devlog stay usable
-ok   T07 invalid /api/sta returns 400
-ok   T07 invalid /api/sta released gate
-ok   T07 invalid /api/sta had no config/NVS side effects
-ok   T07 short password /api/sta 400 and gate free
-ok   T07 invalid /api/carip 400 and gate free
-ok   T07 invalid /api/carip had no NVS side effects
-ok   T07 unknown action 400 and gate free
-ok   T07 status works with free gate without taking ownership
-ok   T07 status shows idle when nothing is active
-ok   T07 /api/log with free gate returns 200 and releases ownership
-ok   T07 /api/devlog available and gate free
-
-[T08] /api/carip active blocks /api/sta, /api/install and installer claim; active web action rejects duplicate installs without extra shell connects
-ok   T08 start /api/carip thread
-ok   T08 /api/carip reached netif validation while holding OP_CARIP
-ok   T08 gate owner is OP_CARIP
-ok   T08 /api/sta during carip validation => 409 busy(carip)
-ok   T08 /api/sta conflict had zero radio/NVS side effects
-ok   T08 /api/install during carip validation => 409 busy(carip)
-ok   T08 rejected /api/install did not probe the car
-ok   T08 installer cannot atomically claim OP_INSTALL while carip owns gate
-ok   T08 failed installer claim caused no NVS writes
-ok   T08 /api/carip completes HTTP 200 after validation
-ok   T08 carip applied hint and released gate
-ok   T08 carip performed one NVS save after validation
-ok   T08 fake stalled shell restarted
-ok   T08 start active /api/check thread
-ok   T08 active /api/check owns OP_CAR_ACTION and connected to fake shell
-ok   T08 duplicate /api/install during active car action => 409 busy(car action)
-ok   T08 duplicate install rejected immediately
-ok   T08 duplicate install opened zero extra shell connections
-ok   T08 /api/status during active web action => HTTP 200 local busy snapshot
-ok   T08 status returned promptly while async action active
-ok   T08 h_action HTTP callback returned before the 60s-scaled command finished
-ok   T08 async response delivered after active /api/check timeout
-ok   T08 active /api/check eventually times out; response states unresolved car task
-ok   T08 active action timeout enters unknown until verified
-ok   T08 verifier confirms free (verify_held=0) and clears unknown
-ok   T08 gate usable after verification
-
-[T09] concurrent op_end vs reconnect request: atomic claim+pending, exactly one connect per round
-ok   T09 3000 rounds: each op_end/reconnect race yields exactly one connect, pending cleared, gate free
-ok   T09 gate free after reconnect race stress
-
-[T10] /api/status is cache-only: zero network on read, cached fields shown, refresh helper owns gate
-ok   T10 initial status reads cache with zero network/shell calls
-ok   T10 status reflects cached VERSION/AUTOUPDATE/timer without network
-ok   T10 hold gate to prepare status test
-ok   T10 status during busy returns immediate cached snapshot
-ok   T10 status during busy made zero network calls
-ok   T10 background refresh helper takes gate, runs, releases
-ok   T10 refresh helper with no netif made no external network call
-
-[T11] installed fast-path + step4 verify require timer enabled, reject update-hold, accept self-OTA newer version
-ok   T11 fake shell on 127.0.0.1:4445
-ok   T11 step4 verify accepts v8/timer enabled/no hold
-ok   T11 step4 verify accepts newer v9 from self-OTA race
-ok   T11 step4 verify rejects .update-hold
-ok   T11 step4 verify rejects timer disabled
-ok   T11 step4 verify rejects older version 7
-ok   T11 step4 verify rejects missing hold result
-ok   T11 A=8 + timer enabled + no hold => DONE (legitimate already-installed path)
-ok   T11 clean installed state not marked failure
-ok   T11 A=8 but timer disabled => STOP/FAULT and no success log
-ok   T11 disabled-timer failure reason logged
-ok   T11 A=8 + .update-hold => STOP/FAULT and no success log
-ok   T11 update-hold failure reason logged
-ok   T11 gate free after probe cases
-
-CHECKS=154 FAILS=0
+CHECKS=66 FAILS=0
 test_exit=0

@@ -7,9 +7,8 @@ CONFIG_ESP_CONSOLE_UART_DEFAULT=y
 CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ_240=y
 # Bigger stacks: the web handlers / installer use a few KB of buffers.
 CONFIG_ESP_MAIN_TASK_STACK_SIZE=8192
-# Legacy NAPT settings from the earlier SoftAP build; unused in the current STA-only firmware.
-CONFIG_LWIP_IP_FORWARD=y
-CONFIG_LWIP_IPV4_NAPT=y
+# Pure AP: no upstream routing/NAT and Wi-Fi must not read/write/reset NVS.
+CONFIG_ESP_WIFI_NVS_ENABLED=n
 # TinyUSB CDC-ACM on the native USB port (tinyusb_cdc_acm.h errors unless enabled).
 CONFIG_TINYUSB_CDC_ENABLED=y
 # Custom partition table: 4 MB factory app (firmware + embedded voice prompts).

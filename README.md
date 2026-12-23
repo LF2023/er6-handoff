@@ -88,7 +88,7 @@
 | `hicar/er6-hellocar-m3-20261222v20.tar.gz` | 上一版（v20），下载地址、长度与 SHA-256 见 [update.json](update.json)；蓝牙广播/显示名 HelloCar → **ER6Car**（其余同 v19） |
 | `hicar/er6-hellocar-m3-20261222v19.tar.gz` | 上一版（v19），下载地址、长度与 SHA-256 见 [update.json](update.json)；投屏时方向盘按键 EVIOCGRAB（原厂不再同时响应）+ uinput 回灌音量/静音键、电话键→接听/挂断、语音/SRC 键映射（HELLOCAR_KEY_VOICE / HELLOCAR_KEY_SRC）、audiokeep `have()` 修复 |
 | `hicar/hellocar-validation.json`、`hellocar-SHA256SUMS.txt`、`debian12-debs.txt` | 校验与依赖清单 |
-| `esp32-installer/` | **ESP32-S3 安装器（APSTA + Flash 持久日志 v1.2 + P1 操作互斥 + 安装链路校验修复）源码**（2026-12-23）：ER6-Setup 直连热点、网页/C SRF防护、固定/自动 IP、串口持久日志（er6log 24KiB，UART0 115200：LIST/LATEST/GET/EXPORT/CLEAR/HELP等，JSON/敏感信息脱敏）；统一操作门（安装/改网/重连/车机命令互斥、409 busy、原子重连、后台状态缓存、网页动作异步 worker + 超时 unknown/flock 确认）；已装快速路径与 step4 强制校验 timer enabled 与 `.update-hold`（不再误报成功，接受 v8 自升级 v9）；主机并发回归 154 checks 通过（ASan/UBSan 154/0），ESP-IDF 5.5.7 0 warning/0 error；已刷 COM7 并串口验证 ELF `e65e9603…` 启动，**未实车安装验证；公开库仅脱敏源码，不含预编译镜像/真实热点凭据**，构建前按 `esp32-installer/README.md` 创建本地 `wifi_secret.local.h` |
+| `esp32-installer/` | **ESP32-S3 安装器（精简纯 AP；无语音、无网页）源码**（2026-12-23）：ER6-Setup 纯 AP 热点 + DHCP（无 STA/外网、无 HTTP/API、无 I2S 语音）；AP 客户端表 + DHCP 租约发现车机，4445 → 4444 一次性口安装；保留安装门互斥、已装/step4 的 timer enabled、`.update-hold`、`.ro-restore-failed` 校验；UART0/Flash 持久日志 v1.2（er6log 24KiB、115200 串口 `ER6LOG` 命令、敏感信息脱敏）；启动先验证 LED 驱动/清屏/绿色帧并 fail-closed（`BOOT FAULT`）；主机回归 88/88（ASan/UBSan 88/0）、ESP-IDF 5.5.7 0 warning/0 error；COM7 已刷写并串口启动验证（新 ELF，free_heap=221016 tasks=13，无 BOOT FAULT；NVS/phy_init 回读全 FF），**未实车安装验证；公开库仅脱敏源码，不含预编译镜像/真实凭据** |
 
 ## 版本追溯与打包
 
