@@ -55,9 +55,10 @@
 let busy=false, refreshing=false;
 const ACTION_HEADERS={'X-ER6-Request':'1'};
 async function refresh(){
-  // One in-flight status request at most. Do NOT abort+retry on a timer: the ESP32 has a
-  // single httpd task, so abandoning a slow request would only pile up another queued one.
-  if(busy||refreshing) return;
+  // One in-flight status request at most. Do NOT abort+retry on a timer. check/download/
+  // install run on the ESP32 async action worker, so /api/status stays responsive while
+  // one of those actions is pending (the page can therefore refresh and show busy state).
+  if(refreshing) return;
   refreshing=true;
   try{
     const r=await fetch('/api/status',{cache:'no-store'});

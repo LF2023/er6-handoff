@@ -3,9 +3,9 @@
 2026-12-23 晚更新：ESP32 **常驻自己的 WPA2 热点，车机可直接连它，不再需要手机热点中转**。同时保留原 STA（连 Faraz 手机热点）路径作备选。当前固件还带**本机 RAM 日志**（网页 /api/devlog），并已集成**独立的 Flash 持久运行日志 v1.2 C 模块**（er6log 分区，COM7 实机验证，仅通过 UART 串口读取，不提供网页入口）。
 
 - 常驻热点（AP）：SSID **ER6-Setup**，密码 **er6car2026**（固定安装器默认值，非个人凭据）；ESP32 地址 **http://192.168.4.1/**，DHCP 给客户端分配 192.168.4.x。此热点**不能上外网**。
-- 本机最终构建（含 Flash 日志，用私有 `wifi_secret.local.h` 编译；含真实凭据的二进制不进公开库）：app **3,776,848 B** SHA-256 `a00f202eb7e85ce6f8bcfa364b2e9eacbfdd16911f01a883657f36f1b5aeeef6`；merged **3,842,384 B** SHA-256 `487635a6b4d0ebc78452b0302d2a95aa2b0434ee4955e6cbc4e94092a4c56f40`；ELF SHA-256 `aa0b814c3952ced98426105b7ae49006e416d1fe00b9a796b4ea1a65414f89d8`；bootloader `c950002c…`；partition-table `73a18b28…`（含 er6log）。
+- 当前已刷 COM7 的构建（2026-12-23 21:41，含 P1 互斥修复、状态缓存与超时未知隔离；含 Flash 日志，用私有 `wifi_secret.local.h` 编译；含真实凭据的二进制不进公开库）：app **3,780,144 B** SHA-256 `c9f28bdbca6aa5b3cb3fdce70c4299ee54319a7a66febb1680287598cdc83989`；merged **3,845,680 B** SHA-256 `8130af57546b8ccefebe41adb58eb33c89a23db2e459f95dd066c9df967d29b3`；ELF SHA-256 `64c25481054fa200ae4c2b7c75de3ba638791dc5b0cdf7aad10bdea97bf5906f`；bootloader `c950002c…`；partition-table `73a18b28…`（含 er6log）。旧版 dist 备份在 `work/dist-pre-opmutex-second-20261223-2134/`。
 - 公开仓库只含脱敏源码，不含 `dist/` 二进制；`main/wifi_secret.local.h` 被 .gitignore 排除，复制 `wifi_secret.local.h.example` 填自己的 STA 凭据后构建（没有该头文件时用占位值）。AP 默认值来自源码 `AP_SSID_DEFAULT`/`AP_PASS_DEFAULT`。
-- 构建验证：home-ai ESP-IDF 5.5.7，0 warning / 0 error；COM7 刷写最终 merged 返回 Hash of data verified，启动 ELF SHA `809e7c66…`；COM7 真实 UART0 读取验证见下方 Flash 日志章节。
+- 构建/刷写验证：home-ai ESP-IDF 5.5.7，0 warning / 0 error；2026-12-23 21:41 本地 esptool 刷写 COM7 merged 0x0：Wrote 3,845,680 bytes、**Hash of data verified**；串口启动日志 `ELF file SHA256: 64c254810...` 与本次 ELF 一致、SoftAP/HTTP 启动；仍未实车验证。
 - **实车状态**：上一版 STA 固件实车出现红灯（已连到车机 shell 但安装失败），失败原因尚未知；AP/本机日志版是在此之后加的诊断与替代链路。**AP 直连安装尚未实车验证。**
 
 ## AP 直连安装（推荐先试）
@@ -28,7 +28,7 @@
 - 首页按钮：检查更新/下载/安装（经 4445 跑 `er6-autoupdate.sh`）、查看日志（车机 7 个日志尾部）、**本机日志**（ESP32 自己最近 16 KB RAM 日志，GET `/api/devlog`，无需车机在线；断电/重启清空）、复制日志、刷新。
 - 状态/首页/日志/本机日志为只读 GET；所有写操作（check/download/install/sta/carip）为 **POST + 必须带 `X-ER6-Request: 1`**，若带 Origin/Sec-Fetch-Site 会校验同源。仅适用于可信隔离网络：没有登录/token，4445 是无鉴权 root shell。
 - `/api/sta` 读 POST 表单体；SSID 1–32 字节、密码空或 8–64 字节，校验错误返回 4xx/5xx。`/api/carip` 校验固定 IP 是当前 STA 子网其他可用主机；AP 路径不依赖 car_ip。
-- 写操作仍同步执行（下载/安装期间会等，页面已做单请求轮询防堆叠）；无真正登录 token。
+- 写操作 HTTP handler 对 check/download/install 已异步化：页面仍等待最终响应（原接口/返回体不变），但 ESP32 httpd 已可同时处理 `/api/status` 与冲突请求的 409；页面定时刷新也能在动作执行期间显示忙碌状态。无真正登录 token。
 
 ## 刷机
 
@@ -73,3 +73,16 @@
 
 - 按车主 2026-12-23 晚要求，移除 `/api/flashlog` 路由与 `index.html` 的持久日志按钮/读取函数，同时移除 `er6_log_esp_read_render`；持久日志只通过 UART0 115200 的 `ER6LOG` 命令读取。
 - 实机复测：`GET /` HTTP200，原安装器页面与 `/api/status`、`/api/devlog`（RAM 16KB 本机日志）保留；页面不含 Flash日志列表/导出Flash日志按钮；`GET /api/flashlog?op=list` HTTP404。原 COM7 串口命令 `ER6LOG VERSION/PING/LIST/LATEST/GET/EXPORT` 仍正常，历史日志仍保留。
+
+## 2026-12-23 P1 安装/网络配置互斥修复（源码 + 主机模拟 + 编译 + COM7 刷写，未实车）
+
+- 统一操作门：`main/main.c` 用 `s_op_kind`（受 `s_state_mux` 临界区保护的原子比较并设置）取代原先仅串行 shell I/O 的 `s_shell_mu`。安装整轮（版本探测→扫描→上传→install.sh→验证）、`/api/sta` Wi-Fi 配置/断开/重连、`/api/carip`、`/api/check|download|install`、`/api/log`、后台状态刷新与自动 STA 重连（STA_START/重试定时器）全部以非阻塞原子 try-acquire 取得同一操作权限；无“先检查再取锁”窗口，无排队等锁。`/api/status` 只读缓存，完全不取门、不做网络 I/O。
+- 冲突响应：安装或网页长动作进行中 `/api/sta`、`/api/carip`、重复 `/api/install|check|download`、`/api/log` 立即 409 `busy: …`，不读 body、不改 NVS/Wi-Fi/缓存/探测；安装任务忙碌时只记一条 deferred 日志并 200ms 后重试，不计失败、不改 LED。`/api/status` 始终立即 HTTP 200，返回本地/缓存快照并显示当前操作；`/api/devlog` 保持本地可读。
+- 自动重连：`op_try_begin_reconnect` 在**同一次** `s_state_mux` 临界区内完成：空闲则取得 `OP_RECONNECT` 并清 pending，忙碌则置 pending；`sta_auto_connect` 用它取代原先分开的 try-lock 与置 pending。释放 `op_end` 后若有 pending 触发一次重连；不存在“安装刚好在检查与置 pending 之间结束而漏掉重连”的窗口。安装/配置持权期间自动重连仍延迟。
+- 状态缓存：`/api/status` 只读 `s_cache_*` 快照；`installer_attempt` 合并 probe 命令（版本/timer/端口 + AUTOUPDATE_VERSION + ro 标记）同时刷新缓存；安装任务退出后低优先级 `status_cache_task` 每 5s 在 `OP_SHELL_QUERY` 内后台刷新（安装运行时不与安装争门）。网页与自动安装不再因状态查询被同步网络操作阻塞或推迟。
+- 网页长动作与超时未知状态：`h_action` 取得 `OP_CAR_ACTION` 后用 ESP-IDF `httpd_req_async_handler_begin` 把命令交给单 worker（`car_action_task`，队列容量 1），HTTP handler 立即返回。网页 check/download/install 命令被 `flock` 包装（`/tmp/er6-web-action.lock`，子进程继承 FD）。worker 在通信超时/输出丢失（`CAR_EXEC_CMD_FAILED`）时**不把超时当安装结束**：先置 `s_remote_task_unknown` 再释放 `OP_CAR_ACTION`；此后所有冲突操作被 `OP_REMOTE_UNKNOWN` 拒绝并返回 409“车机任务状态未知（上次网页命令超时，可能仍在运行）”，`/api/status` 显示未知/等待确认。worker 继续在后台以 `OP_REMOTE_VERIFY` 探测车机锁是否空闲且 `/data/hellocar/.update-lock` 不存在，确认后才清 unknown 并恢复操作；若 10 分钟隔离期仍无法确认，则隔离到期释放以允许恢复（仅写入 ESP_LOGW 日志与 Flash note；到期后 `s_remote_task_unknown` 清除，`/api/status` 恢复普通空闲/缓存显示，不再显示未确认）。自动重连在未知状态下仍可用（用于恢复连接），新网页动作即使隔离到期也会被车机 flock 包装立即以 `ER6_WEB_ACTION_BUSY` 拒绝并发执行。async/队列失败路径回 503 busy 且先释放权，未执行命令。
+- 安全释放：`/api/sta`、`/api/carip`、`/api/check|download|install`、`/api/log` 等用 locked 内层函数 + 唯一外层 `op_end`，所有早退/失败/超时路径都释放（超时释放的是 worker 所有权，同时进入 unknown 隔离，不等于任务结束）；`installer_task` 用 `installer_attempt` 枚举返回，DONE/STOP/RETRY 都在 `op_end` 后退出/延迟，失败三次的 LED=FAULT/日志语义保留。
+- 页面刷新：`index.html` 的 `refresh()` 不再因 `busy` 跳过定时状态刷新（`if(refreshing) return;`，仍单飞）；异步长动作期间同一页面也会取得 `/api/status` 的 HTTP 200 忙碌快照；内联 JS `node --check` 通过。
+- 验证：home-ai ESP-IDF 5.5.7 `idf.py build` **0 warning / 0 error**；app **3,780,144 B** SHA-256 `c9f28bdbca6aa5b3cb3fdce70c4299ee54319a7a66febb1680287598cdc83989`；ELF **13,339,208 B** SHA-256 `64c25481054fa200ae4c2b7c75de3ba638791dc5b0cdf7aad10bdea97bf5906f`（源码 87,139 B SHA-256 `1f87242425c1e34a01e008930f2e18663264083fe91dc1666472b992d36f9621`）。本地正式 `dist/` 已更新为本次新编译产物，并于 2026-12-23 21:41 用 esptool 刷写 COM7 merged 0x0 成功（Wrote 3,845,680 bytes、Hash of data verified；旧 dist 备份在 `work/dist-pre-opmutex-second-20261223-2134/`）：`er6-installer.bin` 3,780,144 B（c9f28bdb…）；`er6-installer-merged.bin` 3,845,680 B SHA-256 `8130af57546b8ccefebe41adb58eb33c89a23db2e459f95dd066c9df967d29b3`；bootloader/partition-table 哈希不变，`SHA256SUMS` 已重写并核对实际文件哈希一致。已刷写 COM7 并验证启动（见上）；未实车。`host_test/` 执行 `bash host_test/run_tests.sh` → **CHECKS=140 FAILS=0，test_exit=0**；ASan/UBSan 同样 **140/0**、运行时 stderr 空；结果存 `host_test/results/`。
+- 主机新增验证：T09 并发竞争 3000 轮（owner `op_end` vs `sta_retry_cb`），每轮恰 1 次 `esp_wifi_connect`、pending=0、gate free；T05 超时后 unknown 为真、冲突 sta/action/log 409 且零副作用、status 200 未知、验证器确认锁空闲后才允许 sta；T08 活跃异步动作期间 status 即时 200 busy 快照、重复 install 409、超时进入 unknown 后由验证器清除；T10 status 零网络读取与缓存字段/刷新 helper 验证。
+- 限制/剩余风险：已完成主机桩 + ESP-IDF 编译 + COM7 刷写与串口启动验证；未连接车机/未实车验证真实 esp_http_server async/flock 行为、Wi-Fi 事件时序、双核/看门狗；主机测试未直接覆盖 DONE/STOP、async begin/队列失败注入、并发重连压力（T09 仅压力 op_end vs 重试回调）和 10 分钟隔离到期；验证锁探针依赖车机 `flock` 可用且 `/tmp`、`/data` 可写（v8 updater 本身要求 flock），真实车机 4445 并发连接能力未核；外部热点掉线仍可能使安装失败，自动重连被推迟到权限释放后；`/api/sta` 在应用 `esp_wifi_set_config` 后 NVS 保存失败仍沿旧逻辑返回 500 但驱动已切新配置（既有问题）；慢客户端 body 读取持权受重试约束无总时限。安装两轮尝试间 2s 间隙不持门（有意允许改网）。

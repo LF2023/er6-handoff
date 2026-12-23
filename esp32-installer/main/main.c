@@ -29,7 +29,6 @@
 
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
-#include "freertos/semphr.h"
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "esp_err.h"
@@ -133,7 +132,6 @@ uint16_t const *__wrap_tud_descriptor_string_cb(uint8_t index, uint16_t langid) 
 // ---------------------------------------------------------------------------
 // Shared state
 // ---------------------------------------------------------------------------
-static SemaphoreHandle_t s_shell_mu = NULL;   // serialises use of the car's 4445 shell
 static esp_netif_t *s_sta_netif = NULL;
 static esp_netif_t *s_ap_netif = NULL;
 static volatile bool s_ap_started = false;
@@ -149,6 +147,118 @@ static esp_timer_handle_t s_sta_retry_timer = NULL;
 // Every shared string/IP above, plus s_car_ip/s_probe_ip/s_car_ip_hint, is written and
 // copied under this tiny spinlock; network/shell operations never run inside it.
 static portMUX_TYPE s_state_mux = portMUX_INITIALIZER_UNLOCKED;
+
+// Unified operation ownership. Installing, changing the STA Wi-Fi, changing the car IP,
+// running a mutating web action and asking the car for a status/log snapshot all use the
+// same gate. Every caller must claim it atomically with a non-blocking try-acquire: there
+// is no "check busy, then take later" window and no request waits behind a 600 s operation.
+// s_op_kind itself is the single authority, tested and set inside one s_state_mux critical
+// section. A deferred STA reconnect is requested here and serviced only after the gate is
+// free (see sta_auto_connect/op_end).
+enum {
+    OP_NONE = 0,
+    OP_INSTALL,       // installer_task: version probe + find/probe/upload/install/verify
+    OP_WIFI_CONFIG,   // /api/sta: validate/apply STA config, NVS save, disconnect/connect
+    OP_CARIP,         // /api/carip: change car IP hint/probe cache
+    OP_CAR_ACTION,    // /api/check|download|install: mutating command on the car shell
+    OP_SHELL_QUERY,   // /api/log or background status cache refresh
+    OP_RECONNECT,     // automatic esp_wifi_connect from event/timer
+    OP_REMOTE_VERIFY, // background confirmation after a web action timed out
+    OP_REMOTE_UNKNOWN // synthetic busy reason only (never stored as owner)
+};
+static int s_op_kind = OP_NONE;               // protected by s_state_mux
+static bool s_sta_reconnect_pending = false;  // protected by s_state_mux
+static bool s_remote_task_unknown = false;    // protected by s_state_mux
+static int64_t s_remote_unknown_since_ms = 0; // protected by s_state_mux
+static bool s_installer_running = true;       // protected by s_state_mux
+#define REMOTE_UNKNOWN_MAX_MS (10 * 60 * 1000)
+
+static const char *op_kind_name(int kind) {
+    switch (kind) {
+        case OP_INSTALL:     return "安装进行中";
+        case OP_WIFI_CONFIG: return "Wi-Fi 配置/重连中";
+        case OP_CARIP:       return "车机 IP 设置中";
+        case OP_CAR_ACTION:  return "车机命令执行中";
+        case OP_SHELL_QUERY: return "车机状态/日志查询中";
+        case OP_RECONNECT:   return "Wi-Fi 自动重连中";
+        case OP_REMOTE_VERIFY: return "车机任务状态未知（正在确认）";
+        case OP_REMOTE_UNKNOWN: return "车机任务状态未知（上次网页命令超时，可能仍在运行）";
+        default:             return "操作进行中";
+    }
+}
+
+// Atomically take the single operation gate (compare-and-set under s_state_mux). Returns
+// false immediately with the exact current owner when any other operation owns it. After a
+// web command timeout, all conflicting operations are refused with OP_REMOTE_UNKNOWN until
+// the out-of-band verifier confirms the car-side task is no longer running (or a bounded
+// 10-minute quarantine expires so recovery is possible when the car stays unreachable).
+static bool op_try_begin(int kind, int *busy_kind) {
+    bool ok = false;
+    int busy = OP_NONE;
+    bool expired = false;
+    int64_t now_ms = esp_timer_get_time() / 1000;
+    taskENTER_CRITICAL(&s_state_mux);
+    busy = s_op_kind;
+    if (busy == OP_NONE && s_remote_task_unknown && kind != OP_REMOTE_VERIFY) {
+        if (now_ms - s_remote_unknown_since_ms < REMOTE_UNKNOWN_MAX_MS) {
+            busy = OP_REMOTE_UNKNOWN;
+        } else {
+            s_remote_task_unknown = false;
+            expired = true;
+        }
+    }
+    if (busy == OP_NONE) {
+        s_op_kind = kind;
+        ok = true;
+    }
+    taskEXIT_CRITICAL(&s_state_mux);
+    if (expired) {
+        ESP_LOGW(TAG, "remote task unknown for >%d ms; quarantine expired without confirmation", REMOTE_UNKNOWN_MAX_MS);
+    }
+    if (busy_kind) *busy_kind = busy;
+    return ok;
+}
+
+// Atomic automatic-reconnect claim. "Gate is free and claim it" and "gate is busy, set
+// pending" happen in ONE s_state_mux critical section, so a concurrent op_release either
+// sees pending=true or runs before this claim (in which case the claim succeeds). This
+// removes the lost-wakeup window between a failed try-lock and setting the pending flag.
+// It deliberately ignores s_remote_task_unknown: Wi-Fi auto-reconnect is recovery, not a
+// user Wi-Fi configuration change, and may be required to verify the car again.
+static bool op_try_begin_reconnect(int *busy_kind) {
+    bool ok = false;
+    int busy = OP_NONE;
+    taskENTER_CRITICAL(&s_state_mux);
+    busy = s_op_kind;
+    if (busy == OP_NONE) {
+        s_op_kind = OP_RECONNECT;
+        s_sta_reconnect_pending = false;   // claim consumes any pending reconnect
+        ok = true;
+    } else {
+        s_sta_reconnect_pending = true;    // defer atomically with observing busy
+    }
+    taskEXIT_CRITICAL(&s_state_mux);
+    if (busy_kind) *busy_kind = busy;
+    return ok;
+}
+
+// Release the gate and return whether an automatic reconnect was deferred while busy.
+static bool op_release(void) {
+    bool pending;
+    taskENTER_CRITICAL(&s_state_mux);
+    s_op_kind = OP_NONE;
+    pending = s_sta_reconnect_pending;
+    taskEXIT_CRITICAL(&s_state_mux);
+    return pending;
+}
+
+static void sta_auto_connect(void);
+
+// Release in one place so every success/failure/timeout/early-return path also services
+// a reconnect that arrived while the gate was held.
+static void op_end(void) {
+    if (op_release()) sta_auto_connect();
+}
 
 // ---- On-board diagnostic log (last 16 KB of ESP_LOG output) ---------------------------
 // The car's shell may be one-shot (4444), so once an install attempt fails the webpage may
@@ -364,9 +474,28 @@ static esp_err_t nvs_save_car_ip(const char *ip) {
     return e;
 }
 
+// Automatic (re)connect is itself an operation. It must never call esp_wifi_connect while
+// installer/web Wi-Fi config/car action owns the gate. op_try_begin_reconnect atomically
+// either claims OP_RECONNECT (and consumes pending) or records pending while busy, so an
+// owner finishing concurrently can never miss a reconnect request.
+static void sta_auto_connect(void) {
+    for (;;) {
+        int busy = OP_NONE;
+        if (!op_try_begin_reconnect(&busy)) {
+            ESP_LOGI(TAG, "STA reconnect deferred: %s", op_kind_name(busy));
+            return;
+        }
+        esp_err_t e = esp_wifi_connect();
+        if (e != ESP_OK && e != ESP_ERR_WIFI_STATE) {
+            ESP_LOGW(TAG, "STA connect request failed: %s", esp_err_to_name(e));
+        }
+        if (!op_release()) return;
+    }
+}
+
 static void wifi_event_handler(void *arg, esp_event_base_t base, int32_t id, void *data) {
     if (base == WIFI_EVENT && id == WIFI_EVENT_STA_START) {
-        esp_wifi_connect();
+        sta_auto_connect();
     } else if (base == WIFI_EVENT && id == WIFI_EVENT_STA_DISCONNECTED) {
         taskENTER_CRITICAL(&s_state_mux);
         s_sta_connected = false;
@@ -400,7 +529,7 @@ static void wifi_event_handler(void *arg, esp_event_base_t base, int32_t id, voi
     }
 }
 
-static void sta_retry_cb(void *arg) { esp_wifi_connect(); }
+static void sta_retry_cb(void *arg) { sta_auto_connect(); }
 
 static void wifi_init(void) {
     ESP_ERROR_CHECK(esp_netif_init());
@@ -450,7 +579,8 @@ static void wifi_init(void) {
 }
 
 // Configure the optional upstream STA Wi-Fi at runtime (from the page).
-static esp_err_t sta_set(const char *ssid, const char *pass) {
+// Caller owns the operation gate (OP_WIFI_CONFIG); every early return releases it in h_sta.
+static esp_err_t sta_set_locked(const char *ssid, const char *pass) {
     size_t sl = strlen(ssid), pl = strlen(pass);
     if (sl == 0 || sl > 32 || pl > 64 || (pl > 0 && pl < 8)) return ESP_ERR_INVALID_ARG;
     char old_ssid[33];
@@ -513,7 +643,7 @@ static int connect_port(const char *ip, int port, int timeout_ms) {
 }
 
 // Send all bytes on an O_NONBLOCK socket. Never blocks forever: polls for writability
-// with a total deadline, so a stalled peer cannot pin s_shell_mu indefinitely.
+// with a total deadline, so a stalled peer cannot pin the operation gate indefinitely.
 static int send_all(int s, const char *buf, int len, int timeout_ms) {
     int off = 0;
     int64_t deadline = esp_timer_get_time() / 1000 + timeout_ms;
@@ -692,6 +822,15 @@ static int install_autoupdate(int s) {
 #define CAR_EXEC_UNREACHABLE (-1)
 #define CAR_EXEC_CMD_FAILED  (-2)
 
+// Last status snapshot read from the car shell. Written only under the operation gate by
+// the installer probe or the background refresher; /api/status only reads this cache.
+static int s_cache_rc = CAR_EXEC_UNREACHABLE;
+static char s_cache_v[32] = "";
+static char s_cache_a[32] = "";
+static char s_cache_t[32] = "";
+static char s_cache_l4[8] = "";
+static char s_cache_l5[8] = "";
+
 static void remember_car_ip(const char *ip) {
     taskENTER_CRITICAL(&s_state_mux);
     strncpy(s_car_ip, ip, sizeof(s_car_ip) - 1);
@@ -795,7 +934,7 @@ static void fmt_ipv4(uint32_t a, char *buf, size_t cap) {
 
 // Get the exact IPs of stations associated to our SoftAP from the DHCP server's lease table
 // (matching the MAC list from Wi-Fi). We only probe real clients, never a /24 blind sweep,
-// so a phone alone on the AP does not hold s_shell_mu for seconds at a time.
+// so a phone alone on the AP does not hold the operation gate for seconds at a time.
 static int ap_get_client_ips(char ips[][16], int max) {
     if (!s_ap_started || !s_ap_netif || max <= 0) return 0;
     wifi_sta_list_t list;
@@ -867,7 +1006,7 @@ static int ap_try_install(void) {
     return 0;
 }
 
-// Look for the head unit's shell. Caller holds s_shell_mu.
+// Look for the head unit's shell. Caller owns the operation gate (OP_INSTALL).
 // Returns 1 installed, -1 reached a shell but install failed, 0 nothing found.
 // First tries the old phone-hotspot (STA) path when Faraz is connected; then the direct
 // SoftAP path (car is a client of the ESP32's own ER6-Setup hotspot).
@@ -914,7 +1053,9 @@ static int find_and_install(void) {
 }
 
 // ---------------------------------------------------------------------------
-// Run one command on the car's persistent 4445 shell (used by the web page).
+// Run one command on the car's persistent 4445 shell. Caller already owns the operation
+// gate (OP_INSTALL / OP_CAR_ACTION / OP_SHELL_QUERY); this helper never waits for another
+// operation and never tries to acquire the gate again, so lock ordering cannot deadlock.
 // Returns 0 on success; CAR_EXEC_CMD_FAILED if connected but timed out/lost;
 // CAR_EXEC_UNREACHABLE if no shell could be reached.
 // ---------------------------------------------------------------------------
@@ -928,9 +1069,7 @@ static int exec_on_socket(int s, const char *cmd, char *out, int outcap, int tim
     return ok ? 0 : -1;
 }
 
-static int car_exec(const char *cmd, char *out, int outcap, int timeout_ms) {
-    if (!s_shell_mu) return CAR_EXEC_UNREACHABLE;
-    if (xSemaphoreTake(s_shell_mu, pdMS_TO_TICKS(timeout_ms + 60000)) != pdTRUE) return CAR_EXEC_UNREACHABLE;
+static int car_exec_locked(const char *cmd, char *out, int outcap, int timeout_ms) {
     int rc = CAR_EXEC_UNREACHABLE;
     int connected = 0;
     int s = -1;
@@ -966,7 +1105,6 @@ static int car_exec(const char *cmd, char *out, int outcap, int timeout_ms) {
             rc = CAR_EXEC_CMD_FAILED;
         }
     }
-    xSemaphoreGive(s_shell_mu);
     return rc;
 }
 
@@ -986,6 +1124,66 @@ static void kv_get(const char *text, const char *key, char *dst, int cap) {
 }
 
 // ---------------------------------------------------------------------------
+// Status cache: /api/status never performs network I/O. The installer's periodic probe
+// updates this snapshot while installer_task is alive; after it exits, a low-priority
+// background task refreshes the cache (and never competes with a running installer).
+// ---------------------------------------------------------------------------
+static const char STATUS_QUERY_CMD[] =
+        "echo \"V=$(cat /data/hellocar/VERSION 2>/dev/null) A=$(cat /data/hellocar/AUTOUPDATE_VERSION 2>/dev/null) "
+        "T=$(systemctl is-enabled er6-autoupdate.timer 2>/dev/null)\"; "
+        "echo \"L4444=$(netstat -ltn 2>/dev/null | grep -c ':4444 ')\"; "
+        "echo \"L4445=$(netstat -ltn 2>/dev/null | grep -c ':4445 ')\"";
+static const char INSTALLER_PROBE_CMD[] =
+        "echo \"V=$(cat /data/hellocar/VERSION 2>/dev/null) A=$(cat /data/hellocar/AUTOUPDATE_VERSION 2>/dev/null) "
+        "T=$(systemctl is-enabled er6-autoupdate.timer 2>/dev/null)\"; "
+        "echo \"L4444=$(netstat -ltn 2>/dev/null | grep -c ':4444 ')\"; "
+        "echo \"L4445=$(netstat -ltn 2>/dev/null | grep -c ':4445 ')\"; "
+        "cat /data/hellocar/AUTOUPDATE_VERSION 2>/dev/null; "
+        "[ -e /data/hellocar/.ro-restore-failed ] && echo RORESTORE_FAILED";
+
+static void status_cache_store(int rc, const char *out) {
+    char v[32] = "", a[32] = "", t[32] = "", l4[8] = "", l5[8] = "";
+    if (rc == 0 && out) {
+        kv_get(out, "V=", v, sizeof(v));
+        kv_get(out, "A=", a, sizeof(a));
+        kv_get(out, "T=", t, sizeof(t));
+        kv_get(out, "L4444=", l4, sizeof(l4));
+        kv_get(out, "L4445=", l5, sizeof(l5));
+    }
+    taskENTER_CRITICAL(&s_state_mux);
+    s_cache_rc = rc;
+    strncpy(s_cache_v, v, sizeof(s_cache_v) - 1); s_cache_v[sizeof(s_cache_v) - 1] = 0;
+    strncpy(s_cache_a, a, sizeof(s_cache_a) - 1); s_cache_a[sizeof(s_cache_a) - 1] = 0;
+    strncpy(s_cache_t, t, sizeof(s_cache_t) - 1); s_cache_t[sizeof(s_cache_t) - 1] = 0;
+    strncpy(s_cache_l4, l4, sizeof(s_cache_l4) - 1); s_cache_l4[sizeof(s_cache_l4) - 1] = 0;
+    strncpy(s_cache_l5, l5, sizeof(s_cache_l5) - 1); s_cache_l5[sizeof(s_cache_l5) - 1] = 0;
+    taskEXIT_CRITICAL(&s_state_mux);
+}
+
+static int status_cache_refresh_once(void) {
+    int busy = OP_NONE;
+    if (!op_try_begin(OP_SHELL_QUERY, &busy)) return 0;
+    static char out[1500];
+    int rc = car_exec_locked(STATUS_QUERY_CMD, out, sizeof(out), 15000);
+    status_cache_store(rc, out);
+    op_end();
+    return 1;
+}
+
+static void status_cache_task(void *arg) {
+    (void)arg;
+    for (;;) {
+        vTaskDelay(pdMS_TO_TICKS(5000));
+        bool running;
+        taskENTER_CRITICAL(&s_state_mux);
+        running = s_installer_running;
+        taskEXIT_CRITICAL(&s_state_mux);
+        if (running) continue;   // installer probe already updates the cache; do not contend
+        (void)status_cache_refresh_once();
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Web page
 // ---------------------------------------------------------------------------
 static esp_err_t h_index(httpd_req_t *req) {
@@ -995,27 +1193,15 @@ static esp_err_t h_index(httpd_req_t *req) {
 }
 
 static esp_err_t h_status(httpd_req_t *req) {
-    static char out[1500];
     static char resp[2048];
-    static const char cmd[] =
-        "echo \"V=$(cat /data/hellocar/VERSION 2>/dev/null) A=$(cat /data/hellocar/AUTOUPDATE_VERSION 2>/dev/null) "
-        "T=$(systemctl is-enabled er6-autoupdate.timer 2>/dev/null)\"; "
-        "echo \"L4444=$(netstat -ltn 2>/dev/null | grep -c ':4444 ')\"; "
-        "echo \"L4445=$(netstat -ltn 2>/dev/null | grep -c ':4445 ')\"";
-    int rc = car_exec(cmd, out, sizeof(out), 15000);
+    // Read-only cache snapshot: no gate, no socket, no waiting. Network refresh runs in the
+    // installer probe (while it is alive) or status_cache_task after installer stops.
     char v[32] = "", a[32] = "", t[32] = "", l4[8] = "", l5[8] = "";
-    if (rc == 0) {
-        kv_get(out, "V=", v, sizeof(v));
-        kv_get(out, "A=", a, sizeof(a));
-        kv_get(out, "T=", t, sizeof(t));
-        kv_get(out, "L4444=", l4, sizeof(l4));
-        kv_get(out, "L4445=", l5, sizeof(l5));
-    }
     // Snapshot shared state under the lock; never read strings being rewritten by Wi-Fi events.
     char sta_ssid[33], sta_ip[16], car_ip[16], probe_ip[16], hint[16];
-    bool sta_connected;
+    bool sta_connected, remote_unknown;
     uint32_t probe_ms;
-    int last_port;
+    int last_port, op_kind, rc;
     taskENTER_CRITICAL(&s_state_mux);
     memcpy(sta_ssid, s_sta_ssid, sizeof(sta_ssid));
     memcpy(sta_ip, s_sta_ip, sizeof(sta_ip));
@@ -1025,13 +1211,37 @@ static esp_err_t h_status(httpd_req_t *req) {
     memcpy(hint, s_car_ip_hint, sizeof(hint));
     probe_ms = s_probe_ms;
     last_port = s_last_shell_port;
+    op_kind = s_op_kind;
+    remote_unknown = s_remote_task_unknown;
+    rc = s_cache_rc;
+    memcpy(v, s_cache_v, sizeof(v));
+    memcpy(a, s_cache_a, sizeof(a));
+    memcpy(t, s_cache_t, sizeof(t));
+    memcpy(l4, s_cache_l4, sizeof(l4));
+    memcpy(l5, s_cache_l5, sizeof(l5));
     taskEXIT_CRITICAL(&s_state_mux);
     char sta[220];
     if (!sta_ssid[0]) snprintf(sta, sizeof(sta), "未配置");
     else if (sta_connected) snprintf(sta, sizeof(sta), "已连接 %s (IP %s)", sta_ssid, sta_ip);
     else snprintf(sta, sizeof(sta), "连接中/失败: %s", sta_ssid);
-    const char *shell_state = rc == 0 ? "可达"
-        : (rc == CAR_EXEC_CMD_FAILED ? "已连接但命令读取失败/超时" : "不可达/未找到");
+    char shell_state[160];
+    if (remote_unknown) {
+        snprintf(shell_state, sizeof(shell_state), "状态未知：上次网页命令超时，车机任务可能仍在运行（等待确认）");
+    } else if (op_kind == OP_REMOTE_VERIFY) {
+        snprintf(shell_state, sizeof(shell_state), "车机任务状态未知，正在后台确认（显示缓存快照）");
+    } else if (op_kind != OP_NONE) {
+        snprintf(shell_state, sizeof(shell_state), "忙碌：%s（显示缓存快照，未主动查询）", op_kind_name(op_kind));
+    } else if (rc == 0) {
+        snprintf(shell_state, sizeof(shell_state), "可达（缓存）");
+    } else if (rc == CAR_EXEC_CMD_FAILED) {
+        snprintf(shell_state, sizeof(shell_state), "已连接但命令读取失败/超时（缓存）");
+    } else {
+        snprintf(shell_state, sizeof(shell_state), "不可达/未找到（缓存）");
+    }
+    const char *op_text;
+    if (remote_unknown) op_text = "车机任务状态未知（上次网页命令超时，等待确认）";
+    else if (op_kind == OP_NONE) op_text = "空闲";
+    else op_text = op_kind_name(op_kind);
     int n = snprintf(resp, sizeof(resp),
         "车机 IP: %s\n"
         "固定车机 IP 设置: %s\n"
@@ -1042,7 +1252,8 @@ static esp_err_t h_status(httpd_req_t *req) {
         "更新器 timer: %s\n"
         "最近连接 shell 端口: %s\n"
         "上次 4445 探测: %s (%u ms)\n"
-        "ESP32 上网 Wi-Fi（STA）: %s",
+        "ESP32 上网 Wi-Fi（STA）: %s\n"
+        "当前操作: %s",
         car_ip[0] ? car_ip : "（未找到）",
         hint[0] ? hint : "自动扫描（无固定 IP）",
         shell_state,
@@ -1052,7 +1263,8 @@ static esp_err_t h_status(httpd_req_t *req) {
         rc == 0 && t[0] ? t : "?",
         last_port == 4445 ? "4445（常驻）" : (last_port == 4444 ? "4444（一次性）" : "尚未连接"),
         probe_ip[0] ? probe_ip : "未命中", (unsigned)probe_ms,
-        sta);
+        sta,
+        op_text);
     if (n >= (int)sizeof(resp)) n = sizeof(resp) - 1;
     httpd_resp_set_type(req, "text/plain; charset=utf-8");
     httpd_resp_send(req, resp, n);
@@ -1068,6 +1280,18 @@ static void send_plain_status(httpd_req_t *req, const char *status, const char *
     httpd_resp_set_status(req, status);
     httpd_resp_set_type(req, "text/plain; charset=utf-8");
     httpd_resp_sendstr(req, msg);
+}
+
+// Conflict response for a mutating/conflicting request: HTTP 409, explicit busy text,
+// and no state/radio/NVS change. The caller must check op_try_begin's result first.
+static void send_busy_status(httpd_req_t *req, const char *path, int busy_kind) {
+    char msg[224];
+    int n = snprintf(msg, sizeof(msg), "busy: %s；%s 请求被拒绝，未执行任何更改，请稍后重试",
+                     op_kind_name(busy_kind), path);
+    ESP_LOGW(TAG, "rejected %s: busy (%s)", path, op_kind_name(busy_kind));
+    if (n < 0) n = 0;
+    if (n >= (int)sizeof(msg)) n = sizeof(msg) - 1;
+    send_plain_status(req, "409 Conflict", msg);
 }
 
 // Mutating endpoints are POST + X-ER6-Request: 1. Cross-site forms/images cannot add
@@ -1112,30 +1336,151 @@ static bool parse_ipv4_text(const char *s, struct in_addr *out) {
     return true;
 }
 
+// Caller owns OP_CAR_ACTION; all exits release in h_action below.
+static esp_err_t h_action_locked(httpd_req_t *req, const char *cmd, int tmo, int *rc_out) {
+    static char out[1500];
+    static char resp[1800];
+    int rc = car_exec_locked(cmd, out, sizeof(out), tmo);
+    int n;
+    if (rc == 0) n = snprintf(resp, sizeof(resp), "%s", out);
+    else if (rc == CAR_EXEC_CMD_FAILED) n = snprintf(resp, sizeof(resp), "ERROR: 4445 connected but the command timed out or its output was lost; 车机任务是否仍在运行未确认 / car-side task may still be running (not retried). ESP32 will verify the car-side task before allowing conflicting operations.");
+    else n = snprintf(resp, sizeof(resp), "ERROR: 4445 shell unreachable (车机没连上热点？)");
+    if (n < 0) n = 0;
+    if (n >= (int)sizeof(resp)) n = sizeof(resp) - 1;
+    if (rc_out) *rc_out = rc;
+    httpd_resp_set_type(req, "text/plain; charset=utf-8");
+    httpd_resp_send(req, resp, n);
+    return ESP_OK;
+}
+
+// Long-running check/download/install commands run on one worker task using ESP-IDF's
+// async HTTP handler API. The single httpd task therefore returns immediately and can
+// still serve /api/status (200 local busy snapshot) and reject conflicting requests with
+// 409 while the worker owns OP_CAR_ACTION. The operation gate guarantees at most one job.
+typedef struct {
+    httpd_req_t *req;      // async copy owned until httpd_req_async_handler_complete
+    const char *cmd;       // static dispatch string
+    int timeout_ms;
+} car_action_job_t;
+static QueueHandle_t s_action_q = NULL;
+
+// A web command that times out may still be running on the car after ESP32 closed the
+// socket. Every web command is wrapped in an flock held for its whole lifetime (inherited
+// by children); after a timeout, retry this probe until the lock is free and no app
+// transaction marker exists. Only then is the remote task known to have ended.
+static const char WEB_ACTION_VERIFY_CMD[] =
+        "echo ER6_VERIFY_WEB_TASK; "
+        "( exec 9>/tmp/er6-web-action.lock; if flock -n 9; then echo ER6_WEB_LOCK_FREE; else echo ER6_WEB_LOCK_HELD; fi ) 2>/dev/null; "
+        "[ -e /data/hellocar/.update-lock ] && echo ER6_APP_TX_PRESENT || echo ER6_APP_TX_ABSENT";
+
+static void remote_unknown_set(void) {
+    int64_t now_ms = esp_timer_get_time() / 1000;
+    taskENTER_CRITICAL(&s_state_mux);
+    s_remote_task_unknown = true;
+    s_remote_unknown_since_ms = now_ms;
+    taskEXIT_CRITICAL(&s_state_mux);
+}
+
+static bool remote_unknown_clear_if_confirmed(void) {
+    int busy = OP_NONE;
+    if (!op_try_begin(OP_REMOTE_VERIFY, &busy)) return false;
+    static char out[256];
+    int rc = car_exec_locked(WEB_ACTION_VERIFY_CMD, out, sizeof(out), 8000);
+    bool confirmed = (rc == 0 && strstr(out, "ER6_WEB_LOCK_FREE") != NULL && strstr(out, "ER6_APP_TX_ABSENT") != NULL);
+    if (confirmed) {
+        taskENTER_CRITICAL(&s_state_mux);
+        s_remote_task_unknown = false;
+        taskEXIT_CRITICAL(&s_state_mux);
+        ESP_LOGI(TAG, "timed-out web task confirmed finished on car (lock free, no app transaction)");
+        er6_log_esp_note("web action timeout: car-side task confirmed finished");
+    }
+    op_end();
+    return confirmed;
+}
+
+static void remote_verify_until_finished(void) {
+    for (;;) {
+        vTaskDelay(pdMS_TO_TICKS(2000));
+        int64_t now_ms = esp_timer_get_time() / 1000;
+        bool unknown;
+        int64_t since;
+        taskENTER_CRITICAL(&s_state_mux);
+        unknown = s_remote_task_unknown;
+        since = s_remote_unknown_since_ms;
+        if (unknown && now_ms - since >= REMOTE_UNKNOWN_MAX_MS) {
+            s_remote_task_unknown = false;
+            unknown = false;
+        }
+        taskEXIT_CRITICAL(&s_state_mux);
+        if (!unknown) {
+            if (now_ms - since >= REMOTE_UNKNOWN_MAX_MS) {
+                ESP_LOGW(TAG, "timed-out web task still unverified after quarantine; releasing");
+                er6_log_esp_note("web action timeout: verification quarantine expired");
+            }
+            return;
+        }
+        if (remote_unknown_clear_if_confirmed()) return;
+    }
+}
+
+static void car_action_task(void *arg) {
+    QueueHandle_t q = (QueueHandle_t)arg;
+    for (;;) {
+        car_action_job_t job;
+        if (xQueueReceive(q, &job, portMAX_DELAY) != pdTRUE) continue;
+        int rc = CAR_EXEC_UNREACHABLE;
+        (void)h_action_locked(job.req, job.cmd, job.timeout_ms, &rc);
+        bool uncertain = (rc == CAR_EXEC_CMD_FAILED);
+        if (uncertain) {
+            // Mark unknown BEFORE releasing OP_CAR_ACTION so no conflicting request can
+            // slip into the gap and change Wi-Fi while the car task may still be running.
+            remote_unknown_set();
+            ESP_LOGW(TAG, "web action timeout: car-side task state unknown; refusing conflicts until verified");
+            er6_log_esp_note("web action timeout: car-side task may still run; quarantine until verified");
+        }
+        op_end();
+        if (httpd_req_async_handler_complete(job.req) != ESP_OK) {
+            ESP_LOGW(TAG, "httpd_req_async_handler_complete failed");
+        }
+        if (uncertain) remote_verify_until_finished();
+    }
+}
+
 static esp_err_t h_action(httpd_req_t *req) {
     if (!web_action_allowed(req)) {
         send_plain_status(req, "403 Forbidden", "forbidden: POST with X-ER6-Request: 1 from the installer page");
         return ESP_OK;
     }
-    static char out[1500];
-    static char resp[1800];
     const char *uri = req->uri;
     const char *cmd; int tmo;
-    if (path_is(uri, "/api/check"))          { cmd = "sh /data/hellocar/scripts/er6-autoupdate.sh check";    tmo = 60000; }
-    else if (path_is(uri, "/api/download"))  { cmd = "sh /data/hellocar/scripts/er6-autoupdate.sh download"; tmo = 600000; }
-    else if (path_is(uri, "/api/install"))   { cmd = "sh /data/hellocar/scripts/er6-autoupdate.sh install";  tmo = 120000; }
+    // The flock wrapper is inherited by children and held for the whole car-side command,
+    // so after a communication timeout the verifier can tell whether it is still running.
+    if (path_is(uri, "/api/check"))          { cmd = "( exec 9>/tmp/er6-web-action.lock; if flock -n 9; then sh /data/hellocar/scripts/er6-autoupdate.sh check; else echo ER6_WEB_ACTION_BUSY; exit 75; fi ) 2>&1";    tmo = 60000; }
+    else if (path_is(uri, "/api/download"))  { cmd = "( exec 9>/tmp/er6-web-action.lock; if flock -n 9; then sh /data/hellocar/scripts/er6-autoupdate.sh download; else echo ER6_WEB_ACTION_BUSY; exit 75; fi ) 2>&1"; tmo = 600000; }
+    else if (path_is(uri, "/api/install"))   { cmd = "( exec 9>/tmp/er6-web-action.lock; if flock -n 9; then sh /data/hellocar/scripts/er6-autoupdate.sh install; else echo ER6_WEB_ACTION_BUSY; exit 75; fi ) 2>&1";  tmo = 120000; }
     else { send_plain_status(req, "400 Bad Request", "unknown action"); return ESP_OK; }
 
-    int rc = car_exec(cmd, out, sizeof(out), tmo);
-    int n;
-    if (rc == 0) n = snprintf(resp, sizeof(resp), "%s", out);
-    else if (rc == CAR_EXEC_CMD_FAILED) n = snprintf(resp, sizeof(resp), "ERROR: 4445 connected but the command failed or its output timed out (not retried)");
-    else n = snprintf(resp, sizeof(resp), "ERROR: 4445 shell unreachable (车机没连上热点？)");
-    if (n < 0) n = 0;
-    if (n >= (int)sizeof(resp)) n = sizeof(resp) - 1;
-    httpd_resp_set_type(req, "text/plain; charset=utf-8");
-    httpd_resp_send(req, resp, n);
-    return ESP_OK;
+    int busy = OP_NONE;
+    if (!op_try_begin(OP_CAR_ACTION, &busy)) {
+        send_busy_status(req, uri, busy);
+        return ESP_OK;
+    }
+    httpd_req_t *async_req = NULL;
+    esp_err_t e = httpd_req_async_handler_begin(req, &async_req);
+    if (e != ESP_OK) {
+        op_end();
+        ESP_LOGE(TAG, "httpd_req_async_handler_begin failed: %s", esp_err_to_name(e));
+        send_plain_status(req, "503 Service Unavailable", "busy: failed to allocate async request; command not run");
+        return ESP_OK;
+    }
+    car_action_job_t job = { .req = async_req, .cmd = cmd, .timeout_ms = tmo };
+    if (!s_action_q || xQueueSend(s_action_q, &job, 0) != pdTRUE) {
+        httpd_req_async_handler_complete(async_req);
+        op_end();
+        send_plain_status(req, "503 Service Unavailable", "busy: action worker unavailable; command not run");
+        return ESP_OK;
+    }
+    return ESP_OK;   // worker owns the gate and sends the HTTP response asynchronously
 }
 
 static int hexval(int c) {
@@ -1157,11 +1502,8 @@ static void url_decode(char *s) {
     *d = 0;
 }
 
-static esp_err_t h_sta(httpd_req_t *req) {
-    if (!web_action_allowed(req)) {
-        send_plain_status(req, "403 Forbidden", "forbidden: POST with X-ER6-Request: 1 from the installer page");
-        return ESP_OK;
-    }
+// Caller owns OP_WIFI_CONFIG; all exits release in h_sta below.
+static esp_err_t h_sta_locked(httpd_req_t *req) {
     char body[512], ssid[128] = "", pass[256] = "";
     if (read_request_body(req, body, sizeof(body)) <= 0) {
         send_plain_status(req, "400 Bad Request", "missing form body");
@@ -1181,7 +1523,7 @@ static esp_err_t h_sta(httpd_req_t *req) {
     size_t sl = strlen(ssid), pl = strlen(pass);
     if (sl == 0 || sl > 32) { send_plain_status(req, "400 Bad Request", "SSID must be 1-32 bytes"); return ESP_OK; }
     if (pl > 0 && (pl < 8 || pl > 64)) { send_plain_status(req, "400 Bad Request", "password must be 8-63 chars/64 hex or empty"); return ESP_OK; }
-    esp_err_t e = sta_set(ssid, pass);
+    esp_err_t e = sta_set_locked(ssid, pass);
     if (e != ESP_OK) {
         char msg[96]; snprintf(msg, sizeof(msg), "save failed: %s", esp_err_to_name(e));
         send_plain_status(req, "500 Internal Server Error", msg);
@@ -1199,11 +1541,25 @@ static esp_err_t h_sta(httpd_req_t *req) {
     return ESP_OK;
 }
 
-static esp_err_t h_carip(httpd_req_t *req) {
+static esp_err_t h_sta(httpd_req_t *req) {
     if (!web_action_allowed(req)) {
         send_plain_status(req, "403 Forbidden", "forbidden: POST with X-ER6-Request: 1 from the installer page");
         return ESP_OK;
     }
+    // Claim the gate before reading the body or touching NVS/radio: during an install
+    // (or any other operation) this is an immediate 409 with zero side effects.
+    int busy = OP_NONE;
+    if (!op_try_begin(OP_WIFI_CONFIG, &busy)) {
+        send_busy_status(req, "/api/sta", busy);
+        return ESP_OK;
+    }
+    esp_err_t e = h_sta_locked(req);
+    op_end();
+    return e;
+}
+
+// Caller owns OP_CARIP; all exits release in h_carip below.
+static esp_err_t h_carip_locked(httpd_req_t *req) {
     char body[160], ip[64] = "";
     if (read_request_body(req, body, sizeof(body)) <= 0) { send_plain_status(req, "400 Bad Request", "missing form body"); return ESP_OK; }
     if (httpd_query_key_value(body, "ip", ip, sizeof(ip)) != ESP_OK) { send_plain_status(req, "400 Bad Request", "missing ip field"); return ESP_OK; }
@@ -1245,7 +1601,25 @@ static esp_err_t h_carip(httpd_req_t *req) {
     return ESP_OK;
 }
 
-static esp_err_t h_log(httpd_req_t *req) {
+static esp_err_t h_carip(httpd_req_t *req) {
+    if (!web_action_allowed(req)) {
+        send_plain_status(req, "403 Forbidden", "forbidden: POST with X-ER6-Request: 1 from the installer page");
+        return ESP_OK;
+    }
+    // Car-IP hint/cache changes conflict with an install target scan too; same atomic
+    // gate, immediate 409 while any install/network/config/action/query owns it.
+    int busy = OP_NONE;
+    if (!op_try_begin(OP_CARIP, &busy)) {
+        send_busy_status(req, "/api/carip", busy);
+        return ESP_OK;
+    }
+    esp_err_t e = h_carip_locked(req);
+    op_end();
+    return e;
+}
+
+// Caller owns OP_SHELL_QUERY; all exits release in h_log below.
+static esp_err_t h_log_locked(httpd_req_t *req) {
     static char out[16000];
     static const char cmd[] =
         "echo '== logs (tail) =='; "
@@ -1268,7 +1642,7 @@ static esp_err_t h_log(httpd_req_t *req) {
         "h=$(openssl dgst -sha256 </dev/null 2>/dev/null | awk '{print $NF}'); [ \"$h\" = e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855 ] && echo openssl-dgst=OK || echo openssl-dgst=BAD; "
         "h=$(sha256sum </dev/null 2>/dev/null | awk '{print $1}'); [ \"$h\" = e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855 ] && echo sha256sum=OK || echo sha256sum=BAD; "
         "cmp -s /dev/null /dev/null && echo cmp=OK || echo cmp=BAD";
-    int rc = car_exec(cmd, out, sizeof(out), 30000);
+    int rc = car_exec_locked(cmd, out, sizeof(out), 30000);
     char *m = strstr(out, "__ER6_END__");
     if (m) *m = 0;
     httpd_resp_set_type(req, "text/plain; charset=utf-8");
@@ -1280,6 +1654,24 @@ static esp_err_t h_log(httpd_req_t *req) {
         httpd_resp_sendstr(req, out);
     }
     return ESP_OK;
+}
+
+static esp_err_t h_log(httpd_req_t *req) {
+    // Read-only, but still uses the shared shell: try once, and immediately return a busy
+    // status instead of queueing behind an install or another action. /api/status and
+    // /api/devlog remain available (local snapshots) while this is rejected.
+    int busy = OP_NONE;
+    if (!op_try_begin(OP_SHELL_QUERY, &busy)) {
+        char msg[192];
+        int n = snprintf(msg, sizeof(msg), "busy: %s；本次未读取车机日志，请稍后重试", op_kind_name(busy));
+        if (n < 0) n = 0;
+        if (n >= (int)sizeof(msg)) n = sizeof(msg) - 1;
+        send_plain_status(req, "409 Conflict", msg);
+        return ESP_OK;
+    }
+    esp_err_t e = h_log_locked(req);
+    op_end();
+    return e;
 }
 
 // Last 16 KB of the ESP32's own log, held in RAM. Useful when the car's one-shot 4444
@@ -1325,47 +1717,91 @@ static void web_start(void) {
 // ---------------------------------------------------------------------------
 // Installer task
 // ---------------------------------------------------------------------------
+enum { INSTALL_ATTEMPT_RETRY = 0, INSTALL_ATTEMPT_DONE, INSTALL_ATTEMPT_STOP };
+
+// One complete installer round under the OP_INSTALL gate: version probe, target scan,
+// upload/install/verify and the resulting LED/log state. Returning an enum keeps every
+// outcome on the same release path in installer_task; no early break can strand the gate.
+static int installer_attempt(int *fails) {
+    static char out[1500];
+    int rc = car_exec_locked(INSTALLER_PROBE_CMD, out, sizeof(out), 8000);
+    status_cache_store(rc, out);   // the installer probe is the live status refresh source
+    if (rc == 0 && strstr(out, "RORESTORE_FAILED")) {
+        ESP_LOGE(TAG, "ro-restore-failed marker present; not reporting success (updates held)");
+        er6_log_esp_note("ro-restore-failed marker present; updates held");
+        er6_log_esp_fail("安装器停止：车机存在 .ro-restore-failed 标记，更新被暂停");
+        s_led_state = LED_FAULT;
+        return INSTALL_ATTEMPT_STOP;
+    }
+    char av[32] = "";
+    if (rc == 0) kv_get(out, "A=", av, sizeof(av));
+    int have = (rc == 0) ? atoi(av) : 0;
+    if (rc == 0 && have >= AUTOUPDATE_WANT) {
+        ESP_LOGI(TAG, "er6-autoupdate already installed (version %d, want %d)", have, AUTOUPDATE_WANT);
+        er6_log_esp_note("er6-autoupdate already installed (version %d, want %d)", have, AUTOUPDATE_WANT);
+        er6_log_esp_finish_normal();
+        s_led_state = LED_DONE;
+        prompt_post(PROMPT_ALREADY);
+        return INSTALL_ATTEMPT_DONE;
+    }
+    if (rc == 0 && have > 0) {
+        ESP_LOGI(TAG, "upgrading er6-autoupdate: have %d, want %d", have, AUTOUPDATE_WANT);
+        er6_log_esp_note("upgrading er6-autoupdate: have %d, want %d", have, AUTOUPDATE_WANT);
+    }
+    int r = find_and_install();
+    if (r == 1) {
+        ESP_LOGI(TAG, "DONE: er6-autoupdate installed");
+        er6_log_esp_note("DONE: er6-autoupdate installed");
+        er6_log_esp_finish_normal();
+        s_led_state = LED_DONE;
+        prompt_post(PROMPT_DONE);
+        return INSTALL_ATTEMPT_DONE;
+    }
+    if (r < 0) {
+        s_led_state = LED_FAULT;
+        er6_log_esp_note("install attempt failed (fails=%d)", *fails + 1);
+        // The embedded package is ~1.1 MB (1.5 MB base64): don't re-upload it forever.
+        if (++(*fails) >= 3) {
+            ESP_LOGE(TAG, "install failed %d times; giving up (power-cycle the ESP32 to retry)", *fails);
+            er6_log_esp_fail("安装失败：连续 3 次尝试失败；已放弃（需重新上电）");
+            return INSTALL_ATTEMPT_STOP;
+        }
+    } else {
+        s_led_state = LED_WORK;
+    }
+    return INSTALL_ATTEMPT_RETRY;
+}
+
 static void installer_task(void *arg) {
     ESP_LOGI(TAG, "installer task: waiting for the head unit on the hotspot LAN ...");
     er6_log_esp_note("installer task: waiting for head unit");
     int fails = 0;
+    bool deferred_logged = false;
     for (;;) {
-        char out[64];
-        int rc = car_exec("cat /data/hellocar/AUTOUPDATE_VERSION 2>/dev/null; "
-                          "[ -e /data/hellocar/.ro-restore-failed ] && echo RORESTORE_FAILED",
-                          out, sizeof(out), 8000);
-        if (rc == 0 && strstr(out, "RORESTORE_FAILED")) {
-            ESP_LOGE(TAG, "ro-restore-failed marker present; not reporting success (updates held)");
-            er6_log_esp_note("ro-restore-failed marker present; updates held");
-            er6_log_esp_fail("安装器停止：车机存在 .ro-restore-failed 标记，更新被暂停");
-            s_led_state = LED_FAULT;
-            break;
-        }
-        int have = (rc == 0) ? atoi(out) : 0;
-        if (rc == 0 && have >= AUTOUPDATE_WANT) {
-            ESP_LOGI(TAG, "er6-autoupdate already installed (version %d, want %d)", have, AUTOUPDATE_WANT);
-            er6_log_esp_note("er6-autoupdate already installed (version %d, want %d)", have, AUTOUPDATE_WANT);
-            er6_log_esp_finish_normal();
-            s_led_state = LED_DONE;
-            prompt_post(PROMPT_ALREADY);
-            break;
-        }
-        if (rc == 0 && have > 0) { ESP_LOGI(TAG, "upgrading er6-autoupdate: have %d, want %d", have, AUTOUPDATE_WANT); er6_log_esp_note("upgrading er6-autoupdate: have %d, want %d", have, AUTOUPDATE_WANT); }
-        if (xSemaphoreTake(s_shell_mu, portMAX_DELAY) == pdTRUE) {
-            int r = find_and_install();
-            xSemaphoreGive(s_shell_mu);
-            if (r == 1) { ESP_LOGI(TAG, "DONE: er6-autoupdate installed"); er6_log_esp_note("DONE: er6-autoupdate installed"); er6_log_esp_finish_normal(); s_led_state = LED_DONE; prompt_post(PROMPT_DONE); break; }
-            if (r < 0) {
-                s_led_state = LED_FAULT;
-                er6_log_esp_note("install attempt failed (fails=%d)", fails + 1);
-                // The embedded package is ~1.1 MB (1.5 MB base64): don't re-upload it forever.
-                if (++fails >= 3) { ESP_LOGE(TAG, "install failed %d times; giving up (power-cycle the ESP32 to retry)", fails); er6_log_esp_fail("安装失败：连续 3 次尝试失败；已放弃（需重新上电）"); break; }
-            } else {
-                s_led_state = LED_WORK;
+        int busy = OP_NONE;
+        if (!op_try_begin(OP_INSTALL, &busy)) {
+            // A network config, web car action or status query is in progress. Do not
+            // touch Wi-Fi, the car shell, the LED or the failure counter; retry soon.
+            if (!deferred_logged) {
+                ESP_LOGI(TAG, "installer: deferred, operation busy (%s)", op_kind_name(busy));
+                er6_log_esp_note("installer: deferred, busy (%s)", op_kind_name(busy));
+                deferred_logged = true;
             }
+            vTaskDelay(pdMS_TO_TICKS(200));
+            continue;
         }
+        if (deferred_logged) {
+            ESP_LOGI(TAG, "installer: operation gate free, resuming");
+            deferred_logged = false;
+        }
+        int r = installer_attempt(&fails);
+        op_end();   // release on success, not-found, upload failure, timeout and stop alike
+        if (r == INSTALL_ATTEMPT_DONE || r == INSTALL_ATTEMPT_STOP) break;
         vTaskDelay(pdMS_TO_TICKS(2000));
     }
+    taskENTER_CRITICAL(&s_state_mux);
+    s_installer_running = false;   // status_cache_task takes over cache refresh now
+    taskEXIT_CRITICAL(&s_state_mux);
     vTaskDelete(NULL);
 }
 
@@ -1409,7 +1845,6 @@ void app_main(void) {
     er6_log_esp_note("BOOT: app_main start (embedded autoupdate b64 %u chars)", (unsigned)strlen(autoupdate_b64_txt_start));
     er6_log_esp_start_console();  // early: owns UART0 RX via uart_driver_install (keeps ESP_LOG TX path)
 
-    s_shell_mu = xSemaphoreCreateMutex();
     led_init();
     xTaskCreate(led_task, "led", 3072, NULL, 3, NULL);
     audio_init();
@@ -1419,9 +1854,27 @@ void app_main(void) {
     er6_log_esp_add_known_secret(s_sta_ssid);
     er6_log_esp_add_known_secret(s_sta_pass);
     er6_log_esp_note("wifi_init done: APSTA started");
+    QueueHandle_t action_q = xQueueCreate(1, sizeof(car_action_job_t));
+    if (action_q && xTaskCreate(car_action_task, "car_action", 6144, action_q, 5, NULL) == pdPASS) {
+        s_action_q = action_q;
+    } else {
+        ESP_LOGE(TAG, "car action worker unavailable; /api/check|download|install will return 503");
+    }
+    if (xTaskCreate(status_cache_task, "status_cache", 6144, NULL, 2, NULL) != pdPASS) {
+        ESP_LOGW(TAG, "status cache task unavailable; /api/status will show last cached snapshot");
+    }
     web_start();
     er6_log_esp_note("web server started");
-    xTaskCreate(installer_task, "installer", 8192, NULL, 5, NULL);
-    er6_log_esp_note("installer task created");
+    taskENTER_CRITICAL(&s_state_mux);
+    s_installer_running = false;
+    taskEXIT_CRITICAL(&s_state_mux);
+    if (xTaskCreate(installer_task, "installer", 8192, NULL, 5, NULL) == pdPASS) {
+        taskENTER_CRITICAL(&s_state_mux);
+        s_installer_running = true;
+        taskEXIT_CRITICAL(&s_state_mux);
+        er6_log_esp_note("installer task created");
+    } else {
+        ESP_LOGE(TAG, "installer task unavailable; background status refresh enabled");
+    }
     prompt_post(PROMPT_BOOT);
 }
