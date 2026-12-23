@@ -1,0 +1,6 @@
+# Name,   Type, SubType, Offset,   Size, Flags
+# 16 MB flash: same nvs/phy_init offsets as the IDF single-app layout; factory 4 MB.
+# Current app is ~3.72 MB (about 89% of factory, ~0.48 MB free); keep additions small.
+nvs,      data, nvs,     0x9000,   0x6000,
+phy_init, data, phy,     0xf000,   0x1000,
+factory,  app,  factory, 0x10000,  0x400000,

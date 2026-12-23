@@ -1,0 +1,17 @@
+CONFIG_IDF_TARGET="esp32s3"
+# ESP32-S3-DevKitC-1 N16R8 (16 MB flash), same board as mg6-inject.
+CONFIG_ESPTOOLPY_FLASHSIZE_16MB=y
+# Console on UART0 (the board's CH343 USB-serial port); the native USB port is the CDC-ACM
+# injection device.
+CONFIG_ESP_CONSOLE_UART_DEFAULT=y
+CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ_240=y
+# Bigger stacks: the web handlers / installer use a few KB of buffers.
+CONFIG_ESP_MAIN_TASK_STACK_SIZE=8192
+# Legacy NAPT settings from the earlier SoftAP build; unused in the current STA-only firmware.
+CONFIG_LWIP_IP_FORWARD=y
+CONFIG_LWIP_IPV4_NAPT=y
+# TinyUSB CDC-ACM on the native USB port (tinyusb_cdc_acm.h errors unless enabled).
+CONFIG_TINYUSB_CDC_ENABLED=y
+# Custom partition table: 4 MB factory app (firmware + embedded voice prompts).
+CONFIG_PARTITION_TABLE_CUSTOM=y
+CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitions.csv"
