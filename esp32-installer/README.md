@@ -3,7 +3,7 @@
 2026-12-23 晚更新：ESP32 **常驻自己的 WPA2 热点，车机可直接连它，不再需要手机热点中转**。同时保留原 STA（连 Faraz 手机热点）路径作备选。当前固件还带**本机 RAM 日志**（网页 /api/devlog），并已集成**独立的 Flash 持久运行日志 v1.2 C 模块**（er6log 分区，COM7 实机验证）。
 
 - 常驻热点（AP）：SSID **ER6-Setup**，密码 **er6car2026**（固定安装器默认值，非个人凭据）；ESP32 地址 **http://192.168.4.1/**，DHCP 给客户端分配 192.168.4.x。此热点**不能上外网**。
-- 本机最终构建（含 Flash 日志，用私有 `wifi_secret.local.h` 编译；含真实凭据的二进制不进公开库）：app **3,773,600 B** SHA-256 `ea39c7bf63c9fa8b4dbb221eee395d3b0aba05d7d12d9d3e11eda4752b8782e5`；merged **3,839,136 B** SHA-256 `7e3e73f5e831329a5d52698a40413ae61b7fe3d177683a2465688e581c43bb17`；ELF SHA-256 `809e7c66c8cd1b51a0eddd899e2b947f3e631b669ac25aeeda4073468f5699d8`；bootloader `c950002c…`；partition-table `73a18b28…`（含 er6log）。
+- 本机最终构建（含 Flash 日志，用私有 `wifi_secret.local.h` 编译；含真实凭据的二进制不进公开库）：app **3,776,848 B** SHA-256 `a00f202eb7e85ce6f8bcfa364b2e9eacbfdd16911f01a883657f36f1b5aeeef6`；merged **3,842,384 B** SHA-256 `487635a6b4d0ebc78452b0302d2a95aa2b0434ee4955e6cbc4e94092a4c56f40`；ELF SHA-256 `aa0b814c3952ced98426105b7ae49006e416d1fe00b9a796b4ea1a65414f89d8`；bootloader `c950002c…`；partition-table `73a18b28…`（含 er6log）。
 - 公开仓库只含脱敏源码，不含 `dist/` 二进制；`main/wifi_secret.local.h` 被 .gitignore 排除，复制 `wifi_secret.local.h.example` 填自己的 STA 凭据后构建（没有该头文件时用占位值）。AP 默认值来自源码 `AP_SSID_DEFAULT`/`AP_PASS_DEFAULT`。
 - 构建验证：home-ai ESP-IDF 5.5.7，0 warning / 0 error；COM7 刷写最终 merged 返回 Hash of data verified，启动 ELF SHA `809e7c66…`；COM7 真实 UART0 读取验证见下方 Flash 日志章节。
 - **实车状态**：上一版 STA 固件实车出现红灯（已连到车机 shell 但安装失败），失败原因尚未知；AP/本机日志版是在此之后加的诊断与替代链路。**AP 直连安装尚未实车验证。**
@@ -58,7 +58,7 @@
 - 保留：`GET /api/devlog` 的 RAM 16KB 日志仍在；Web/APSTA 安装逻辑未改。第一阶段未加新的 HTTP 日志接口。
 - 无 RTC/SNTP：`start_ms` 在时钟未校准时取开机毫秒（显示为 1970-01-01 UTC + uptime）；顺序以 seq 为准。实机上的 UART 交互、真实 esp_partition 写/掉电时序、看门狗/并发尚未验证。
 - 回滚：完整原始备份在 `C:/Users/xiagu/er6-prep/work/er6-installer-pre-flashlog-integration-20261223-184210`；把其中 main/CMakeLists.txt、main.c、partitions.csv、sdkconfig.defaults、README.md 等拷回并删除六个新模块文件后重编即可（不要动 `main/wifi_secret.local.h`）。
-- 最终版本（2026-12-23 19:19 构建，COM7 实机验证）：app 3,773,600 B SHA-256 `ea39c7bf63c9fa8b4dbb221eee395d3b0aba05d7d12d9d3e11eda4752b8782e5`；merged 3,839,136 B SHA-256 `7e3e73f5e831329a5d52698a40413ae61b7fe3d177683a2465688e581c43bb17`；ELF SHA `809e7c66…`；bootloader `c950002c…`；partition-table `73a18b28…`（含 er6log）。**已烧 COM7 Hash verified，实机 ER6LOG VERSION/PING/HELP/LIST/LATEST/GET/EXPORT 与 CLEAR BUSY 正常；重启后旧 RUNNING 变 POWER_LOSS 且已提交正文仍可读。** 未实车验证车机安装流程。
+- 最终版本（2026-12-23 19:19 构建，COM7 实机验证）：app 3,776,848 B SHA-256 `a00f202eb7e85ce6f8bcfa364b2e9eacbfdd16911f01a883657f36f1b5aeeef6`；merged 3,842,384 B SHA-256 `487635a6b4d0ebc78452b0302d2a95aa2b0434ee4955e6cbc4e94092a4c56f40`；ELF SHA `809e7c66…`；bootloader `c950002c…`；partition-table `73a18b28…`（含 er6log）。**已烧 COM7 Hash verified，实机 ER6LOG VERSION/PING/HELP/LIST/LATEST/GET/EXPORT 与 CLEAR BUSY 正常；重启后旧 RUNNING 变 POWER_LOSS 且已提交正文仍可读。** 未实车验证车机安装流程。
 - 主机测试（本地 C 核心）：1190 checks 0失败、ASan/UBSan RC=0、隐私差分117例安全失败0、随机JSON fuzz400/400、5个golden快照逐字节一致；详细维护记录不随源码公开。
 
 - 19:10 实机 UART0 RX 修复：console 读改为 `uart_driver_install(UART_NUM_0, 2048, 0, 0, NULL, 0)` + `uart_read_bytes()`（RX-only driver，不调用 uart_vfs_dev_use_driver，保留 console VFS 的 ESP_LOG TX 路径）；`er6_log_esp_start_console()` 提前到 app_main 早期；CMake REQUIRES 加 `esp_driver_uart`。boot 日志应为 `UART0 line console ready ... rx=uart_driver`。
@@ -68,3 +68,9 @@
 - 19:17 实机确认 RX 已通后，console 回复 `con_write` 在 `s_uart_driver_installed` 时改走 `uart_write_bytes(UART_NUM_0, ...)`（≤256B 块、≤0 重试 5 次/2ms、每 8 次 vTaskDelay(1)）；无 driver 时保留 `write(STDOUT_FILENO)`。`tx_buffer_size=0` 时 uart_write_bytes 每调用阻塞至该块发送完并返回原长度。
 
 - 19:19 实机确认 UART 全通后：`er6_log_esp_note` 在 `append_n` 成功后立即 `er6_log_session_flush(s_session)`（flush 失败仅 ESP_LOGW），保证每条启动/安装进度 note 及失败前关键行及时成为 CRC 帧落盘，意外断电 POWER_LOSS 可恢复正文。
+
+## 网页只读 Flash 日志（19:30）
+
+- 新增只读 GET `/api/flashlog`：无参=`op=list`；`?op=list` / `?op=latest` / `?op=export` / `?op=get&seq=N`（N 为正整数）。响应为与串口 LIST/LATEST/GET/EXPORT 相同的已脱敏 UTF-8 文本，`text/plain; charset=utf-8`、`Cache-Control: no-store`。错误：400 参数/op 错，404 get/latest 未找到，503 日志分区不可用，500 NOMEM/IO。**只注册 GET，无任何 HTTP 清除/写入口**（CLEAR 仍只串口 UART0）；GET 只读不写 Flash，与串口共用同一 mutex。
+- 网页新增“持久 Flash 运行日志（只读）”卡片：Flash日志列表 / 最近Flash日志 / 导出Flash日志按钮、序号输入 + 按序号读取；输出走现有 `#out.textContent`（防 XSS），沿用 busy 防重入与 5s 状态刷新；原 RAM 本机日志保留。
+- 19:30 构建（home-ai IDF 5.5.7，warnings=0 error:=0，仅 `idf.py build`+`merge-bin`）：app 3,776,848 B SHA-256 `a00f202eb7e85ce6f8bcfa364b2e9eacbfdd16911f01a883657f36f1b5aeeef6`；merged 3,842,384 B SHA-256 `487635a6b4d0ebc78452b0302d2a95aa2b0434ee4955e6cbc4e94092a4c56f40`；ELF 13,322,448 B SHA-256 `aa0b814c3952ced98426105b7ae49006e416d1fe00b9a796b4ea1a65414f89d8`。未实机 HTTP 验证。

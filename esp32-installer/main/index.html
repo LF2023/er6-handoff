@@ -34,6 +34,19 @@
   </div>
 </div>
 <pre id="out">点上面的按钮……</pre>
+<div class="card">
+  <div style="font-weight:600">持久 Flash 运行日志（只读）</div>
+  <div class="hint">重启仍保留；查看不写入、不清除。清除只在串口 UART0（CLEAR）。</div>
+  <div class="btns">
+    <button class="gray" onclick="flashlist()">Flash日志列表</button>
+    <button class="gray" onclick="flashlatest()">最近Flash日志</button>
+    <button class="gray" onclick="flashexport()">导出Flash日志</button>
+  </div>
+  <div style="display:flex;gap:8px;margin-top:8px">
+    <input id="flashseq" type="number" min="1" step="1" inputmode="numeric" placeholder="序号，如 1" autocomplete="off" style="flex:1;min-width:0;margin:0">
+    <button class="gray" style="flex:0 0 108px;min-width:0;padding:10px 6px" onclick="flashget()">按序号读取</button>
+  </div>
+</div>
 <div class="card" style="margin-top:12px">
   <div style="font-weight:600">车机固定 IP / 自动扫描</div>
   <div class="hint">默认固定探测 192.168.43.10（更快）。留空保存 = 扫描整个热点网段；换热点或车机 IP 变了，在这里改新 IP 或清空后自动找。</div>
@@ -161,6 +174,26 @@ async function setcarip(){
   }catch(e){ msg.textContent='失败: '+e; }
   busy=false;
   refresh();
+}
+async function flashfetch(qs, label){
+  if(busy) return; busy=true;
+  const out=document.getElementById('out');
+  out.textContent='正在读取'+label+'…';
+  try{
+    const r=await fetch('/api/flashlog?'+qs,{cache:'no-store'});
+    const t=await r.text();
+    out.textContent=r.ok ? t : ('HTTP '+r.status+'\n'+t);
+  }catch(e){ out.textContent='失败: '+e; }
+  busy=false;
+  refresh();
+}
+function flashlist(){ return flashfetch('op=list','Flash日志列表'); }
+function flashlatest(){ return flashfetch('op=latest','最近Flash日志'); }
+function flashexport(){ return flashfetch('op=export','Flash日志导出'); }
+function flashget(){
+  const v=String(document.getElementById('flashseq').value||'').trim();
+  if(!/^[0-9]+$/.test(v)||Number(v)<1){ document.getElementById('out').textContent='请输入正整数日志序号'; return; }
+  return flashfetch('op=get&seq='+encodeURIComponent(v),'Flash日志 #'+v);
 }
 refresh();
 setInterval(refresh, 5000);

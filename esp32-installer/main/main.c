@@ -1299,6 +1299,76 @@ static esp_err_t h_devlog(httpd_req_t *req) {
     return ESP_OK;
 }
 
+// Read-only persistent Flash run log (er6log partition). GET only; no clear/erase action here
+// (CLEAR remains UART0 console only). Query: op=list|latest|export|get[&seq=N]; op defaults list.
+static esp_err_t h_flashlog(httpd_req_t *req) {
+    char q[96];
+    char op[12] = "list";
+    char seqbuf[16] = "";
+    size_t qlen = httpd_req_get_url_query_len(req);
+    if (qlen > 0) {
+        if (qlen + 1 > sizeof(q)) {
+            httpd_resp_set_status(req, "400 Bad Request");
+            httpd_resp_set_type(req, "text/plain; charset=utf-8");
+            httpd_resp_sendstr(req, "query too long\n");
+            return ESP_OK;
+        }
+        if (httpd_req_get_url_query_str(req, q, qlen + 1) != ESP_OK) {
+            httpd_resp_set_status(req, "400 Bad Request");
+            httpd_resp_set_type(req, "text/plain; charset=utf-8");
+            httpd_resp_sendstr(req, "bad query\n");
+            return ESP_OK;
+        }
+        if (httpd_query_key_value(q, "op", op, sizeof(op)) != ESP_OK) strcpy(op, "list");
+        (void)httpd_query_key_value(q, "seq", seqbuf, sizeof(seqbuf));
+    }
+    for (char *p = op; *p; p++) if (*p >= 'A' && *p <= 'Z') *p = (char)(*p - 'A' + 'a');
+    int is_get = strcmp(op, "get") == 0;
+    if (!is_get && strcmp(op, "list") != 0 && strcmp(op, "latest") != 0 && strcmp(op, "export") != 0) {
+        httpd_resp_set_status(req, "400 Bad Request");
+        httpd_resp_set_type(req, "text/plain; charset=utf-8");
+        httpd_resp_sendstr(req, "unknown op (use list|latest|export|get&seq=N)\n");
+        return ESP_OK;
+    }
+    uint32_t seq = 0;
+    if (is_get) {
+        char *ep = NULL; errno = 0;
+        unsigned long v = strtoul(seqbuf, &ep, 10);
+        if (seqbuf[0] == '\0' || ep == seqbuf || errno != 0 || *ep != '\0' || v == 0 || v > 0xFFFFFFFFul) {
+            httpd_resp_set_status(req, "400 Bad Request");
+            httpd_resp_set_type(req, "text/plain; charset=utf-8");
+            httpd_resp_sendstr(req, "op=get requires seq=<positive integer>\n");
+            return ESP_OK;
+        }
+        seq = (uint32_t)v;
+    }
+    if (!er6_log_esp_ready()) {
+        httpd_resp_set_status(req, "503 Service Unavailable");
+        httpd_resp_set_type(req, "text/plain; charset=utf-8");
+        httpd_resp_sendstr(req, "flash log partition unavailable\n");
+        return ESP_OK;
+    }
+    char *out = NULL; size_t out_len = 0;
+    er6_log_err_t e = er6_log_esp_read_render(op, seq, &out, &out_len);
+    if (e != ER6_LOG_OK) {
+        free(out);
+        const char *status = "500 Internal Server Error";
+        const char *msg = "flash log read failed\n";
+        if (e == ER6_LOG_ERR_NOT_FOUND) { status = "404 Not Found"; msg = "no matching retained flash log record\n"; }
+        else if (e == ER6_LOG_ERR_NOMEM) msg = "out of memory reading flash log\n";
+        else if (e == ER6_LOG_ERR_INVALID) { status = "400 Bad Request"; msg = "invalid request or flash log unavailable\n"; }
+        httpd_resp_set_status(req, status);
+        httpd_resp_set_type(req, "text/plain; charset=utf-8");
+        httpd_resp_sendstr(req, msg);
+        return ESP_OK;
+    }
+    httpd_resp_set_type(req, "text/plain; charset=utf-8");
+    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+    (void)httpd_resp_send(req, out, (ssize_t)out_len);
+    free(out);
+    return ESP_OK;
+}
+
 static void web_start(void) {
     httpd_config_t cfg = HTTPD_DEFAULT_CONFIG();
     cfg.stack_size = 10240;
@@ -1317,6 +1387,7 @@ static void web_start(void) {
         { .uri = "/api/carip",    .method = HTTP_POST, .handler = h_carip },
         { .uri = "/api/log",      .method = HTTP_GET, .handler = h_log },
         { .uri = "/api/devlog",   .method = HTTP_GET, .handler = h_devlog },
+        { .uri = "/api/flashlog", .method = HTTP_GET, .handler = h_flashlog },
     };
     for (int i = 0; i < (int)(sizeof(uris) / sizeof(uris[0])); i++) httpd_register_uri_handler(srv, &uris[i]);
     ESP_LOGI(TAG, "HTTP server started (open http://<ESP32 STA IP>/ on the hotspot LAN)");
