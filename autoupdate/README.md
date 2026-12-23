@@ -1,15 +1,24 @@
-# ER6 自动更新器 v8 A/B 候选包（内置正式公钥）
+# ER6 自动更新器 v8 A/B · HTTPS 跳转修正版
 
-> **仅电脑验证，未实车验证。** 本次只同步安装包。签名发布通道尚未上线，现有 OTA 更新清单仍指向原版 HiCar v22。安装包内置公钥不代表现在可以在线获取 v9 或 HiCar v23。
+> **仅电脑验证，未实车验证。** [独立签名通道](../ota-signed/)已发布更新器 v9 和 HiCar v23。根目录 update.json 保持原版 v22。旧版 v8 不能自动获得本次下载修正。
+
+| 文件 | 用途 | SHA-256 |
+|---|---|---|
+| [v7 → v8 升级救援包（HTTPS 修正版）](./er6-updater-v7-v8-ab-rescue-trusted-https-pc.tar.gz) | 含 v7 救援与回退，适用于已核对的 v7 | [校验文件](./er6-updater-v7-v8-ab-rescue-trusted-https-pc.tar.gz.sha256) |
+| [v8 独立安装包（HTTPS 修正版）](./er6-autoupdate-v8-ab-trusted-https-pc.tar.gz) | 不含 v7 救援工具 | [校验文件](./er6-autoupdate-v8-ab-trusted-https-pc.tar.gz.sha256) |
+
+两个修正版在下载更新器清单、签名及引擎时允许最多五次 HTTPS 跳转，拒绝降级到 HTTP。保留原公钥与验签逻辑。签名私钥不在仓库内。
+
+电脑测试通过 Gitee 实际地址完成 v8 → v9 和 HiCar v17 → v22 兼容版 → v23。v22 运行期间先缓存 v23，模拟下一次启动后切换。测试使用 WSL 临时服务、缩短的定时器、模拟蓝牙与投屏状态及 QEMU 命令行启动检查。未验证真实车机网络、手机连接或物理断电。
+
+## 历史版本 · 内置正式公钥的 v8 初版
+
+以下两个旧包仅供追溯。Gitee 原始文件地址返回 302 时，旧包无法正确下载更新器签名清单。
 
 | 文件 | 用途 | SHA-256 |
 |---|---|---|
 | [v7 → v8 升级救援包](./er6-updater-v7-v8-ab-rescue-trusted-pc.tar.gz) | 从已核对的 v7 升级，含更新器回退与中断恢复工具 | [校验文件](./er6-updater-v7-v8-ab-rescue-trusted-pc.tar.gz.sha256) |
 | [v8 独立安装包](./er6-autoupdate-v8-ab-trusted-pc.tar.gz) | 独立安装 v8，不含 v7 救援工具 | [校验文件](./er6-autoupdate-v8-ab-trusted-pc.tar.gz.sha256) |
-
-两包均内置更新器公钥、应用公钥和签名源地址，不含私钥。安装和启动时核对信任配置。首次使用前应从可信渠道核对整个安装包的 SHA-256。
-
-电脑测试使用本机 HTTPS 更新源和 WSL 临时服务，验证了 A 槽 v8 切换至签名 B 槽 v9、HiCar v22 升至 v23，以及应用启动失败回退。蓝牙与投屏使用模拟环境，未验证真实车机、外网或物理断电。
 
 ## 历史版本 · v8 兼容候选包（不含上述公钥集成）
 
