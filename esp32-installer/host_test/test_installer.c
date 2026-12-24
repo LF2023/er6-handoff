@@ -1,4 +1,4 @@
-// Host regression tests for the trimmed pure-AP installer (no voice, no web server).
+// Host regression tests for the trimmed pure-AP installer (no voice; minimal READ-ONLY HTTP diagnostics).
 // Compiles the REAL main_under_test.c against minimal ESP-IDF stubs.
 #define _GNU_SOURCE
 #include <arpa/inet.h>
@@ -34,6 +34,7 @@
 #include "tinyusb_cdc_acm.h"
 #include "led_strip.h"
 #include "er6_log_esp.h"
+#include "er6_web.h"
 
 static atomic_int f_wifi_mode_calls;
 static atomic_int f_wifi_config_calls;
@@ -50,11 +51,13 @@ static atomic_int f_led_new_calls;
 static atomic_int f_led_set_pixel_calls;
 static atomic_int f_led_refresh_calls;
 static atomic_int f_led_clear_calls;
+static atomic_int f_web_start_calls;
 static int g_last_mode = -1;
 static int g_last_cfg_iface = -1;
 static int g_fake_ap_clients = 0;
 static int g_fake_dhcp_zero = 0;
 static int g_last_led_r = -1, g_last_led_g = -1, g_last_led_b = -1;
+static int g_last_led_format = -1;
 static esp_netif_t g_fake_netif = { 1 };
 static int g_fake_led_obj = 1;
 static int g_fake_led_val = 0;
@@ -105,8 +108,10 @@ static void fake_env_reset(void) {
     atomic_store(&f_ap_netif_calls, 0); atomic_store(&f_event_register_calls, 0); atomic_store(&f_task_create_calls, 0);
     atomic_store(&f_console_start_calls, 0); atomic_store(&f_finish_normal_calls, 0); atomic_store(&f_led_new_calls, 0);
     atomic_store(&f_led_set_pixel_calls, 0); atomic_store(&f_led_refresh_calls, 0); atomic_store(&f_led_clear_calls, 0);
+    atomic_store(&f_web_start_calls, 0);
     g_last_mode = -1; g_last_cfg_iface = -1; g_fake_ap_clients = 0; g_fake_dhcp_zero = 0;
     g_last_led_r = g_last_led_g = g_last_led_b = -1; g_fail_led_stage = 0; g_fail_task = 0; log_clear();
+    g_last_led_format = -1;
     g_prev_install_state = ER6_PREV_INSTALL_NONE; g_state_mark_fail = 0; g_finish_normal_fail = 0; g_state_mark_calls = 0;
     g_last_state_name[0] = 0; g_prev_state_reads = 0;
 }
@@ -178,7 +183,7 @@ esp_err_t esp_wifi_ap_get_sta_list(wifi_sta_list_t *list) {
 }
 esp_err_t tinyusb_driver_install(const tinyusb_config_t *cfg) { (void)cfg; return ESP_OK; }
 esp_err_t tinyusb_cdcacm_init(const tinyusb_config_cdcacm_t *cfg) { (void)cfg; return ESP_OK; }
-esp_err_t led_strip_new_rmt_device(const led_strip_config_t *c, const led_strip_rmt_config_t *r, led_strip_handle_t *out) { (void)c; (void)r; atomic_fetch_add(&f_led_new_calls, 1); if (g_fail_led_stage == 1) { if (out) *out = NULL; return ESP_FAIL; } if (out) *out = &g_fake_led_obj; return ESP_OK; }
+esp_err_t led_strip_new_rmt_device(const led_strip_config_t *c, const led_strip_rmt_config_t *r, led_strip_handle_t *out) { g_last_led_format = c ? c->color_component_format : -1; (void)r; atomic_fetch_add(&f_led_new_calls, 1); if (g_fail_led_stage == 1) { if (out) *out = NULL; return ESP_FAIL; } if (out) *out = &g_fake_led_obj; return ESP_OK; }
 esp_err_t led_strip_clear(led_strip_handle_t h) { (void)h; atomic_fetch_add(&f_led_clear_calls, 1); return g_fail_led_stage == 2 ? ESP_FAIL : ESP_OK; }
 esp_err_t led_strip_set_pixel(led_strip_handle_t h, uint32_t idx, uint32_t r, uint32_t g, uint32_t b) { (void)h; (void)idx; g_last_led_r = (int)r; g_last_led_g = (int)g; g_last_led_b = (int)b; atomic_fetch_add(&f_led_set_pixel_calls, 1); return g_fail_led_stage == 3 ? ESP_FAIL : ESP_OK; }
 esp_err_t led_strip_refresh(led_strip_handle_t h) { (void)h; atomic_fetch_add(&f_led_refresh_calls, 1); return g_fail_led_stage == 4 ? ESP_FAIL : ESP_OK; }
@@ -202,6 +207,7 @@ bool er6_log_esp_mark_install_state(const char *state, const char *detail) {
     return !g_state_mark_fail;
 }
 er6_prev_install_state_t er6_log_esp_previous_install_state(void) { g_prev_state_reads++; return g_prev_install_state; }
+esp_err_t er6_web_start(void) { atomic_fetch_add(&f_web_start_calls, 1); return ESP_OK; }
 
 // Embedded asset symbols referenced by main.c.
 const char _binary_autoupdate_b64_txt_start[] = "AAAA";
@@ -231,6 +237,7 @@ static void reset_runtime_state(void) {
     s_led_lock = xSemaphoreCreateMutex();
     s_install_state = INSTALL_STATE_NOT_EXECUTED; s_unknown_hold = false; s_step3_timeout_ms = 300000;
     s_unknown_mismatch_emitted = false;
+    s_diag_len = 0; s_diag_buf[0] = 0; s_diag_generation = 0; s_diag_truncated = false;
     g_fail_led_after_success_mark = 0; g_fail_success_mark = 0;
     g_state_at_success_mark = -99; g_finish_at_success_mark = -99; g_log_success_at_success_mark = -99;
 }
@@ -391,10 +398,12 @@ static void test_02_pure_ap_app_main(void) {
     CHECK(atomic_load(&f_wifi_start_calls) >= 1 && atomic_load(&f_event_register_calls) == 1, "T02 AP started and AP event handler registered once");
     CHECK(atomic_load(&f_led_new_calls) == 1 && s_led != NULL, "T02 LED strip initialized in app_main");
     CHECK(atomic_load(&f_console_start_calls) == 1, "T02 UART/Flash log console init hook invoked once");
+    CHECK(atomic_load(&f_web_start_calls) == 1, "T02 read-only HTTP diagnostics server started once");
     CHECK(atomic_load(&f_task_create_calls) == 2, "T02 exactly two app tasks created (led + installer)");
     CHECK(log_contains("wifi_init done: pure AP started (no STA/uplink)"), "T02 boot log records pure-AP init");
     CHECK(log_contains("installer task created"), "T02 boot log records installer task creation");
     CHECK(log_contains("boot metrics: free_heap=200000 tasks=3"), "T02 serial boot metrics log includes free heap and task count");
+    CHECK(log_contains("read-only diagnostics HTTP ready: http://192.168.4.1/") && log_contains("GET /, /api/status, /api/log, /api/diag"), "T02 boot log advertises GET-only diagnostics endpoints");
     CHECK(log_contains("NO HTTP") == 0, "T02 no unexpected log");
     CHECK(is_gate_free(), "T02 gate free after app_main stubs");
 }
@@ -665,7 +674,7 @@ static void test_09_compat_fail_no_write(void) {
     CHECK(s_led_state == LED_ISOLATED, "T09 RED_SOLID safety hold after rejected compatibility");
     CHECK(atomic_load(&g_srv_step3_count) == 0, "T09 no install.sh command sent");
     CHECK(atomic_load(&g_srv_echo_lines) == 0, "T09 no package upload sent");
-    CHECK(atomic_load(&g_srv_caps_replies) == 0, "T09 dependency probe not even reached after identity mismatch");
+    CHECK(atomic_load(&g_srv_caps_replies) == 0, "T09 identity mismatch is blocked at classification, before any capability probe");
     CHECK(strcmp(g_last_state_name, "NOT_EXECUTED") == 0, "T09 last persistent state marker NOT_EXECUTED");
     CHECK(log_contains("ER6_ENTRY_STATE=BLOCKED_CONFIG_MISMATCH") && log_contains("ER6_ENTRY_DECISION=STOP"),
           "T09 identity mismatch is reported as BLOCKED_CONFIG_MISMATCH with a STOP decision");
@@ -824,6 +833,7 @@ static void test_06_led_ap_events_and_error_paths(void) {
     fake_env_reset(); reset_runtime_state(); installer_control_reset();
     led_init();
     CHECK(s_led != NULL && atomic_load(&f_led_new_calls) == 1, "T06 led_init creates LED strip once");
+    CHECK(g_last_led_format == LED_STRIP_COLOR_COMPONENT_FMT_RGB, "T06 LED wire order RGB (board R/G reversed vs GRB; measured 2026-12-24)");
     led_set(10, 20, 30);
     CHECK(g_last_led_r == 10 && g_last_led_g == 20 && g_last_led_b == 30 && atomic_load(&f_led_set_pixel_calls) == 1 && atomic_load(&f_led_refresh_calls) == 1, "T06 led_set writes pixel and refreshes once");
     s_ap_started = false;
@@ -869,8 +879,10 @@ static void test_07_boot_indicator_fail_closed(void) {
     fake_env_reset(); reset_runtime_state();
     app_main();
     wifi_event_handler(NULL, WIFI_EVENT, WIFI_EVENT_AP_START, NULL);
-    CHECK(log_contains("no web service") && !log_contains("open http://") && !log_contains("http://192.168.4.1/"),
-          "T07 AP log lists its address without advertising deleted web service");
+    CHECK(atomic_load(&f_web_start_calls) == 1 && log_contains("read-only diagnostics HTTP ready: http://192.168.4.1/") && log_contains("no write API"),
+          "T07 normal boot starts GET-only diagnostics HTTP once");
+    CHECK(log_contains("read-only diagnostics on GET /") && !log_contains("no web service"),
+          "T07 AP event log reports read-only diagnostics only");
 }
 
 
@@ -1049,8 +1061,8 @@ static void test_19_blocked_states_stop_without_write(void) {
     r = installer_attempt(&fails);
     CHECK(r == INSTALL_ATTEMPT_STOP && s_install_state == INSTALL_STATE_NOT_EXECUTED,
           "T19d v7 timer disabled -> gate STOP/NOT_EXECUTED");
-    CHECK(atomic_load(&g_srv_step3_count) == 0 && atomic_load(&g_srv_caps_replies) == 0,
-          "T19d gate rejects before capability probes and before any write");
+    CHECK(atomic_load(&g_srv_step3_count) == 0 && atomic_load(&g_srv_caps_replies) == 1 && atomic_load(&g_srv_extra_replies) == 2,
+          "T19d gate rejects with zero writes but still collects all read-only gate probes");
     CHECK(log_contains("ER6_ENTRY_STATE=V7_HEALTHY") && log_contains("ER6_ENTRY_DECISION=STOP state=BLOCKED_CONFIG_MISMATCH"),
           "T19d logs V7_HEALTHY observation then BLOCKED_CONFIG_MISMATCH decision");
     fake_srv_stop();
@@ -1063,9 +1075,9 @@ static void test_19_blocked_states_stop_without_write(void) {
     r = installer_attempt(&fails);
     CHECK(r == INSTALL_ATTEMPT_STOP && s_install_state == INSTALL_STATE_NOT_EXECUTED,
           "T19e missing capability -> STOP/NOT_EXECUTED");
-    CHECK(atomic_load(&g_srv_caps_replies) == 1 && atomic_load(&g_srv_extra_replies) == 0 &&
+    CHECK(atomic_load(&g_srv_caps_replies) == 1 && atomic_load(&g_srv_extra_replies) == 2 &&
           atomic_load(&g_srv_step3_count) == 0 && atomic_load(&g_srv_echo_lines) == 0,
-          "T19e caps probe answered once, later probes and writes never ran");
+          "T19e caps failure still collects later read-only probes; zero writes");
     fake_srv_stop();
 
     // (f) recovery condition conflict (guard unit) -> stop
@@ -1345,6 +1357,47 @@ static void test_27_success_publication_order_and_late_led_failure(void) {
     g_fail_success_mark = 0;
 }
 
+static void test_28_readonly_diag_snapshot_and_status(void) {
+    printf("\n[T28] read-only diagnostics: RAM snapshot of all raw probes, concise Flash verdicts, live status\n");
+    fake_env_reset(); reset_runtime_state(); installer_control_reset(); t_make_good_server();
+    diag_begin("unit");
+    diag_add_raw("CAPS", "MISSING=src\nTIMEOUT_K=1\n");
+    static char buf[ER6_DIAG_MAX + 1];
+    size_t n = er6_diag_copy(buf, sizeof(buf));
+    CHECK(n > 0 && strstr(buf, "ER6_DIAG read-only probe snapshot generation=1") && strstr(buf, "--- CAPS (raw) ---") && strstr(buf, "MISSING=src") && strstr(buf, "TIMEOUT_K=1"),
+          "T28 diag buffer keeps raw probe text with NUL-terminated copy");
+    char st[768];
+    s_install_state = INSTALL_STATE_NOT_EXECUTED; s_led_state = LED_WORK; s_unknown_hold = false;
+    er6_live_status_text(st, sizeof(st));
+    CHECK(strstr(st, "install_state=NOT_EXECUTED") && strstr(st, "led=GREEN_BLINK") && strstr(st, "unknown_hold=0") && strstr(st, "diag_generation=1") && strstr(st, "diag_truncated=0") && strstr(st, "http_readonly=1"),
+          "T28 live status text exposes state/led/diag generation/truncation without side effects");
+    char stale[64] = "STALE-PREVIOUS-RESPONSE";
+    int cw = cmd_wait(-1, stale, sizeof(stale), "echo x", "__ER6_UNIT__", 20);
+    CHECK(cw == 0 && stale[0] == '\0', "T28 cmd_wait clears stale response when send fails before diagnostics snapshot");
+    diag_begin("trunc");
+    for (int i = 0; i < 300; i++) diag_add("0123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789\n");
+    er6_live_status_text(st, sizeof(st));
+    CHECK(strstr(st, "diag_bytes=16384") && strstr(st, "diag_truncated=1"), "T28 diag reports truncation explicitly when capacity is reached");
+
+    fake_env_reset(); reset_runtime_state(); installer_control_reset(); t_make_good_server();
+    t_kv_set(g_srv_caps, sizeof(g_srv_caps), "MISSING", "curl,");
+    CHECK(fake_srv_start(4445, 0) == 0, "T28 fake shell bound for full diagnostic gate attempt");
+    s_ap_netif = &g_fake_netif; s_ap_started = true; g_fake_ap_clients = 1; g_fake_dhcp_zero = 0;
+    int fails = 0; int r = installer_attempt(&fails);
+    CHECK(r == INSTALL_ATTEMPT_STOP && s_install_state == INSTALL_STATE_NOT_EXECUTED && s_led_state == LED_ISOLATED, "T28 failed gate still stops with red solid isolation");
+    CHECK(atomic_load(&g_srv_caps_replies) == 1 && atomic_load(&g_srv_extra_replies) == 2 && atomic_load(&g_srv_step3_count) == 0 && atomic_load(&g_srv_echo_lines) == 0,
+          "T28 all read-only probes ran once even after CAPS failure; zero writes");
+    n = er6_diag_copy(buf, sizeof(buf));
+    CHECK(n > 0 && strstr(buf, "--- STATE (raw) ---") && strstr(buf, "AUTOVER=7") && strstr(buf, "--- ENTRY (raw) ---") && strstr(buf, "--- CAPS (raw) ---") && strstr(buf, "MISSING=curl,") && strstr(buf, "--- EXTRA (raw) ---") && strstr(buf, "TRUSTC=0") && strstr(buf, "--- EXTRA2 (raw) ---") && strstr(buf, "SYSAVAIL=200000"),
+          "T28 diag snapshot keeps raw STATE/ENTRY/CAPS/EXTRA/EXTRA2 responses");
+    CHECK(strstr(buf, "EVAL caps io=OK verdict=FAIL detail=missing commands: curl,") && strstr(buf, "EVAL extra1 io=OK verdict=PASS") && strstr(buf, "EVAL extra2 io=OK verdict=PASS"),
+          "T28 diag snapshot records PASS/FAIL verdict and reason per probe");
+    CHECK(log_contains("ER6_DIAG state_compat=PASS") && log_contains("ER6_DIAG caps io=OK verdict=FAIL detail=missing commands: curl,") && log_contains("ER6_DIAG extra1 io=OK verdict=PASS") && log_contains("ER6_DIAG extra2 io=OK verdict=PASS"),
+          "T28 concise diagnostic verdicts also appended to Flash/UART log");
+    CHECK(log_contains("ER6_ENTRY_DECISION=STOP state=BLOCKED_CONFIG_MISMATCH"), "T28 final decision unchanged after collecting all probes");
+    fake_srv_stop();
+}
+
 int main(void) {
     signal(SIGPIPE, SIG_IGN);
     setvbuf(stdout, NULL, _IONBF, 0);
@@ -1375,6 +1428,7 @@ int main(void) {
     test_22_unified_acceptance_presence_and_recovery();
     test_23_success_requires_working_solid_green_led();
     test_27_success_publication_order_and_late_led_failure();
+    test_28_readonly_diag_snapshot_and_status();
     printf("\nCHECKS=%d FAILS=%d\n", g_checks, g_fails);
     return g_fails ? 1 : 0;
 }

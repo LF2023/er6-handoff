@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
-# Static guards for the trimmed firmware: pure AP, no voice/I2S, no HTTP/web, no NVS, no STA.
+# Static guards: pure AP, no voice/I2S/NVS/STA; only the minimal GET-only diagnostics web server.
 set -u
 HERE="$(cd "$(dirname "$0")" && pwd)"
 ROOT="$(cd "$HERE/.." && pwd)"
 MAIN="$ROOT/main/main.c"
 CMAKE="$ROOT/main/CMakeLists.txt"
 fail=0
-for pat in 'wifi_secret' 'STA_SSID_DEFAULT' 'STA_PASS_DEFAULT' 'WIFI_MODE_APSTA' 'WIFI_IF_STA' 'esp_wifi_connect' 'esp_wifi_disconnect' 'esp_netif_create_default_wifi_sta' 's_sta_' 'sta_retry' 'nvs_flash_init' 'nvs_flash_erase' 'nvs_open' 'nvs_set_str' 'nvs_get_str' 'nvs_load_sta' 'nvs_save_sta' 'nvs_save_car_ip' 's_car_ip_hint' '/api/carip' 'OP_WIFI_CONFIG' 'OP_CARIP' 'OP_RECONNECT' 'op_try_begin_reconnect' 'REMOTE_UNKNOWN' 'REMOTE_VERIFY' 'esp_http_server' 'httpd_req' 'httpd_start' 'httpd_register' 'web_start' 'h_index' 'h_status' 'h_action' 'h_log' 'h_devlog' 'devlog_vprintf' 's_devlog' 'status_cache' 's_cache_' 's_action_q' 'car_action' 'i2s_' 'audio_init' 'audio_task' 'prompt_post' 'PROMPT_' 'snd_' 'index_html' 'driver/i2s_std.h' 'EMBED_FILES'; do
+for pat in 'wifi_secret' 'STA_SSID_DEFAULT' 'STA_PASS_DEFAULT' 'WIFI_MODE_APSTA' 'WIFI_IF_STA' 'esp_wifi_connect' 'esp_wifi_disconnect' 'esp_netif_create_default_wifi_sta' 's_sta_' 'sta_retry' 'nvs_flash_init' 'nvs_flash_erase' 'nvs_open' 'nvs_set_str' 'nvs_get_str' 'nvs_load_sta' 'nvs_save_sta' 'nvs_save_car_ip' 's_car_ip_hint' '/api/carip' 'OP_WIFI_CONFIG' 'OP_CARIP' 'OP_RECONNECT' 'op_try_begin_reconnect' 'REMOTE_UNKNOWN' 'REMOTE_VERIFY' 'esp_http_server' 'httpd_req' 'httpd_start' 'httpd_register' 'h_index' 'h_status' 'h_action' 'h_log' 'h_devlog' 'devlog_vprintf' 's_devlog' 'status_cache' 's_cache_' 's_action_q' 'car_action' 'i2s_' 'audio_init' 'audio_task' 'prompt_post' 'PROMPT_' 'snd_' 'index_html' 'driver/i2s_std.h' 'EMBED_FILES'; do
   if grep -nF -- "$pat" "$MAIN" >/dev/null; then echo "FAIL main.c still contains: $pat"; fail=1; fi
 done
 if grep -nE -- '/api/sta([^t]|$)' "$MAIN" >/dev/null; then echo 'FAIL main.c still contains: /api/sta'; fail=1; fi
@@ -45,12 +45,30 @@ publish_line="$(grep -nF 'if (led_publish(LED_DONE) != ESP_OK) {' "$MAIN" | head
 if [ -z "$seal_line" ] || [ -z "$publish_line" ] || [ "$seal_line" -ge "$publish_line" ]; then
   echo 'FAIL main.c: GREEN_SOLID success display must come after the durable NORMAL seal'; fail=1
 fi
-for pat in 'EMBED_FILES' 'index.html' 'audio/' 'esp_http_server' 'esp_driver_i2s' 'nvs_flash'; do
+for pat in 'EMBED_FILES' 'index.html' 'audio/' 'esp_driver_i2s' 'nvs_flash'; do
   if grep -nF -- "$pat" "$CMAKE" >/dev/null; then echo "FAIL main/CMakeLists.txt still contains: $pat"; fail=1; fi
 done
-for pat in 'er6_log.c' 'er6_log_esp.c' 'autoupdate_b64.txt'; do
+for pat in 'er6_log.c' 'er6_log_esp.c' 'er6_web.c' 'autoupdate_b64.txt' 'esp_http_server'; do
   if ! grep -nF -- "$pat" "$CMAKE" >/dev/null; then echo "FAIL main/CMakeLists.txt missing: $pat"; fail=1; fi
 done
+# Read-only diagnostics HTTP (GET only) guards.
+WEB="$ROOT/main/er6_web.c"
+if [ ! -f "$WEB" ]; then echo 'FAIL missing main/er6_web.c'; fail=1; fi
+if [ -f "$WEB" ]; then
+  for pat in 'er6_web_start' 'h_ro_index' 'h_ro_status' 'h_ro_log' 'h_ro_diag' 'HTTP_GET' 'esp_http_server.h' 'ER6_DIAG_MAX'; do
+    if ! grep -nF -- "$pat" "$WEB" >/dev/null; then echo "FAIL er6_web.c missing read-only marker: $pat"; fail=1; fi
+  done
+  if grep -nE '\.method[[:space:]]*=[[:space:]]*HTTP_(POST|PUT|DELETE|PATCH|OPTIONS)' "$WEB" >/dev/null; then echo 'FAIL er6_web.c must not register non-GET methods'; fail=1; fi
+  if [ "$(grep -cF '.method = HTTP_GET' "$WEB")" -ne 4 ]; then echo 'FAIL er6_web.c must register exactly four GET-only routes'; fail=1; fi
+  for pat in 'HTTP_POST' '/api/install' '/api/check' '/api/download' '/api/carip' 'esp_ota' 'nvs_open' 'httpd_resp_send_chunk'; do
+    if grep -nF -- "$pat" "$WEB" >/dev/null; then echo "FAIL er6_web.c contains write/control marker: $pat"; fail=1; fi
+  done
+  if grep -nE -- '/api/sta([^t]|$)' "$WEB" >/dev/null; then echo 'FAIL er6_web.c contains old write endpoint /api/sta'; fail=1; fi
+fi
+for pat in 'er6_web_start' 'er6_live_status_text' 'er6_diag_copy' 'ER6_DIAG %s io=' 'diag_add_raw'; do
+  if ! grep -nF -- "$pat" "$MAIN" >/dev/null; then echo "FAIL main.c missing diagnostics marker: $pat"; fail=1; fi
+done
+if [ "$(grep -cF 'er6_web_start();' "$MAIN")" -ne 1 ]; then echo 'FAIL main.c must start read-only web once'; fail=1; fi
 for p in "$ROOT/main/index.html" "$ROOT/main/audio" "$ROOT/voice" "$ROOT/main/wifi_secret.local.h.example"; do
   if [ -e "$p" ]; then echo "FAIL removed asset still present: $p"; fail=1; fi
 done

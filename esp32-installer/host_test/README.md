@@ -94,3 +94,19 @@ bash host_test/run_tests.sh
 - `check_pure_ap.sh`：被拆符号（BLOCKED_AUTHORIZATION_UNVERIFIED / BLOCKED_INTEGRITY_UNVERIFIED / install_authorization_eval / install_signed_manifest_eval / install_acceptance_positive_gate_eval / ER6_TXN_BINDING / install_txn_new / er6_log_esp_previous_unknown_binding / ER6_AUTH_EVIDENCE= / ER6_INTEGRITY_EVIDENCE= / s_vendor_auth_evidence / s_integrity_evidence / esp_random.h / .er6-installer-txn / p TXN）禁现在 main.c；`led-preflight`、`ER6_INSTALL_STATE=SUCCESS %s`、`finish_normal` 行早于 `led_publish(LED_DONE)` 行仍必须满足；`install_state_mark(INSTALL_STATE_SUCCESS` 仍禁。
 - 测试改动：删 T24–T26 及授权/清单 fixture、binding stub（`g_prev_binding_*`、`er6_log_esp_previous_unknown_binding`）、`esp_random` 桩、假 shell `TXN=` 回应、T05 AUTH/INTEGRITY 日志断言、T20 `manifest_version` 行；保留 T27、T05/T16“封存前不显示成功”断言、T23 `led-preflight`；`test_log_persist.c` 删 3 条 binding 断言（22→19），保留未封存 SUCCESS 断电→UNKNOWN。
 - 报告 `C:\WebDAV\ER6-AliOS\GATE-REMOVAL-20261224.md`；未刷写/未连实车。
+
+
+### 2026-12-24 15:00–15:45 `cmd_wait` 双分号 / `CAPS` command -v / LED 线序修复回归（本地模拟）
+
+- 新增 `host_test/check_cmd_syntax.py`（`run_tests.sh` 调用）：按 `cmd_wait` 实拼法（去尾 `;` 后 `; echo <marker>\n`）对 5 个探针宏 + step0–3 字符串做真实 `sh -n`，对 5 个只读探针实际执行并要求 marker 必出；守 `cmd_wait` 去尾分号逻辑与 `CAPS_PROBE_CMD` 的 `have()` 兜底（禁止裸 `command -v "$x"`）。`CMD_SYNTAX_CHECKS=PASS`（修前 5 探针全部 `;;` 语法错、无 marker）。
+- 普通 `bash host_test/run_tests.sh` → `TRIMMED_STATIC_CHECKS=PASS`、`CMD_SYNTAX_CHECKS=PASS`，**CHECKS=338 FAILS=0，test_exit=0**；ASan/UBSan **338/0**（stderr 0 B）；`run_persist_tests.sh` **19/19**。结果 `results/cmdwaitfix-test-output.txt`、`cmdwaitfix-test-stderr.txt`（6,814 B，仅既有 warning）、`cmdwaitfix-asan-output.txt`、`cmdwaitfix-asan-stderr.txt`（0 B）、`cmdwaitfix-asan-compiler-warnings.txt`、`cmdwaitfix-persist-output.txt`、`cmdwaitfix-persist-stderr.txt`（0 B）。
+- 新增 T06 断言 `g_last_led_format == LED_STRIP_COLOR_COMPONENT_FMT_RGB`（stub `led_strip.h` 增 RGB=1）；338 = 旧 337 + 该断言。
+- 报告：`C:\WebDAV\ER6-AliOS\PROGRESS.md` 2026-12-24 15:00 条目；diff `work/cmdwaitfix-changes.diff`；未刷写/未连实车。
+
+### 2026-12-24 16:07–16:15 只读 HTTP / 全量预检诊断与复查回归
+
+- 新增 `stubs/er6_web.h` 与 `er6_web_start` host stub；`test_installer.c` 更新 T02/T07 旧“无网页”断言，T19d/e 改为验证失败后仍只读跑完全部探针且零写入，新增 **T28**：RAM 原始 STATE/ENTRY/CAPS/EXTRA/EXTRA2 快照、逐项 `ER6_DIAG ... verdict`、`/api/status` 文本、`cmd_wait` 发送失败清陈旧响应、8192→**16384** 字节快照溢出显式 `diag_truncated`。
+- `check_pure_ap.sh` 更新：仍禁止 main.c 直连 HTTP/旧网页与写端点；`er6_web.c` 必须恰有 4 个 `.method = HTTP_GET`，禁止 `HTTP_POST`/`/api/install` 等写标记；要求 `er6_web.c/.h`、`esp_http_server` CMake 依赖和诊断标记 `ER6_DIAG %s io=` 等。
+- 最终结果：普通 `bash host_test/run_tests.sh` → `TRIMMED_STATIC_CHECKS=PASS`、`CMD_SYNTAX_CHECKS=PASS`，**CHECKS=352 FAILS=0、test_exit=0**；ASan/UBSan **352/0**（stderr 0B）；persist **19/19**（stderr 0B）。见 `results/rodiag-test-output.txt`、`rodiag-test-stderr.txt`（既有编译 warning 6,754B）、`rodiag-asan-output.txt`、`rodiag-asan-compiler-warnings.txt`、`rodiag-asan-stderr.txt`、`rodiag-persist-output.txt`、`rodiag-persist-stderr.txt`。
+- 页面内嵌 JS 另用 Node 提取后 `node --check` 通过；ESP-IDF v5.5.7 固件构建 0 warning / 0 error，真机 PC HTTP 实测（GET 200 / POST 405 / /api/install 404）与手机浏览器显示、刷新、复制权限流程通过；实车未测。
+

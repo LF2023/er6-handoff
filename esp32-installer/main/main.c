@@ -1,4 +1,4 @@
-// er6-installer — ESP32-S3 USB injection + pure-SoftAP installer (no web, no voice) for ER6.
+// er6-installer — ESP32-S3 USB injection + pure-SoftAP installer (read-only diagnostics page, no voice) for ER6.
 //
 // 1. Native USB (GPIO19/20) enumerates as a CDC-ACM device whose iSerial is the exact
 //    94-byte injection payload used by mg6-inject (VID 0x0525 / PID 0xA4A7, MGREC):
@@ -11,14 +11,16 @@
 //    (connect = install socket), uploads the embedded er6-autoupdate package (base64
 //    echo lines), verifies md5, extracts, runs install.sh (installs er6-autoupdate.sh +
 //    systemd timer).
-// 4. No HTTP server, no HTML page, no voice/I2S: only the AP, LED state, UART/Flash logs
-//    and the installer task remain.
+// 4. No voice/I2S and no write API. A minimal READ-ONLY HTTP server on the SoftAP serves
+//    / (page), /api/status, /api/log (ER6LOG export) and /api/diag (in-RAM raw probe snapshot).
+//    The installer task, LED state, UART console and Flash log stay authoritative.
 //
 // Log goes to UART0 (the board's CH343 USB-serial port) at 115200.
 
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
+#include <stdarg.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <unistd.h>
@@ -38,6 +40,7 @@
 #include "esp_event.h"
 #include "esp_wifi.h"
 #include "er6_log_esp.h"
+#include "er6_web.h"
 
 #include "tinyusb.h"
 #include "tinyusb_default_config.h"
@@ -179,7 +182,11 @@ static const char *led_signal_name(int st) {
 }
 
 // ---------------------------------------------------------------------------
-// Status LED: onboard WS2812 RGB on GPIO48 (小丫板 / DevKitC-1 v1.0).
+// Status LED: onboard addressable RGB on GPIO48 (小丫板 / DevKitC-1 v1.0).
+// Hardware note (measured on this board 2026-12-24): its wire order is RGB, not the
+// WS2812-default GRB. With GRB the logical green frame lit red and the red isolation
+// frame lit green (preflight failure was mistaken for success). Keep led_init set to
+// LED_STRIP_COLOR_COMPONENT_FMT_RGB so the colours below reach the physical LED.
 //   green blinking = working (searching for the head unit / installing)
 //   green solid    = strict acceptance success (including an already healthy install)
 //   red blinking   = definite failure (manifest rejection, AU_RC!=0, strict verify FAIL)
@@ -206,7 +213,7 @@ static esp_err_t led_init(void) {
         .strip_gpio_num = LED_GPIO,
         .max_leds = 1,
         .led_model = LED_MODEL_WS2812,
-        .color_component_format = LED_STRIP_COLOR_COMPONENT_FMT_GRB,
+        .color_component_format = LED_STRIP_COLOR_COMPONENT_FMT_RGB,  // this board is RGB order (measured; GRB swaps red/green)
     };
     led_strip_rmt_config_t rmt_cfg = {
         .clk_src = RMT_CLK_SRC_DEFAULT,
@@ -273,7 +280,7 @@ static void wifi_event_handler(void *arg, esp_event_base_t base, int32_t id, voi
     (void)arg; (void)data;
     if (base == WIFI_EVENT && id == WIFI_EVENT_AP_START) {
         s_ap_started = true;
-        ESP_LOGI(TAG, "SoftAP started: SSID %s, AP address 192.168.4.1 (no web service)", AP_SSID_DEFAULT);
+        ESP_LOGI(TAG, "SoftAP started: SSID %s, AP address 192.168.4.1 (read-only diagnostics on GET /)", AP_SSID_DEFAULT);
     } else if (base == WIFI_EVENT && id == WIFI_EVENT_AP_STOP) {
         s_ap_started = false;
         ESP_LOGW(TAG, "SoftAP stopped");
@@ -301,7 +308,7 @@ static void wifi_init(void) {
     apcfg.ap.max_connection = 4;
     ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_AP, &apcfg));
     ESP_ERROR_CHECK(esp_wifi_start());
-    ESP_LOGI(TAG, "SoftAP %s enabled (pure AP, address 192.168.4.1, no web service or upstream/internet)", AP_SSID_DEFAULT);
+    ESP_LOGI(TAG, "SoftAP %s enabled (pure AP, address 192.168.4.1; read-only diagnostics only; no upstream/internet)", AP_SSID_DEFAULT);
 }
 
 // ---------------------------------------------------------------------------
@@ -405,9 +412,21 @@ static int wait_marker(int s, char *buf, int cap, const char *marker, int timeou
 }
 
 // Send a command and wait for its marker. Returns 1 if marker seen (resp contains output).
+// Probe commands (STATE/CAPS/EXTRA/EXTRA2/ENTRY_PROBE_CMD) already end with ';'. Appending
+// "; echo <marker>" verbatim produced ";;" — a POSIX shell syntax error that executes
+// nothing and never prints the marker (real-car preflight-io timeout). Trim trailing
+// whitespace and semicolons first so the joining ';' is always single.
 static int cmd_wait(int s, char *resp, int cap, const char *cmd, const char *marker, int timeout_ms) {
+    if (resp == NULL || cap <= 0) return 0;
+    resp[0] = 0;   // clear first: a failed send must not leave an older response as a fake timeout partial
     char line[2048];
-    int n = snprintf(line, sizeof(line), "%s; echo %s\n", cmd, marker);
+    size_t clen = strlen(cmd);
+    while (clen > 0 && (cmd[clen - 1] == ';' || cmd[clen - 1] == ' ' || cmd[clen - 1] == '\t' ||
+                        cmd[clen - 1] == '\r' || cmd[clen - 1] == '\n')) {
+        clen--;
+    }
+    if (clen == 0) return 0;
+    int n = snprintf(line, sizeof(line), "%.*s; echo %s\n", (int)clen, cmd, marker);
     if (n < 0 || n >= (int)sizeof(line)) return 0;
     if (send_all(s, line, n, 5000) != 0) return 0;
     resp[0] = 0;
@@ -451,7 +470,9 @@ static const char *const COMPAT_V7_SHA256[5] = {
 
 // Read-only shell queries only (cat/id/uname/systemctl is-*/df/awk/sha256sum).
 #define STATE_PROBE_CMD "p(){ printf '%s=%s\\n' \"$1\" \"$2\"; }; p UID \"$(id -u 2>/dev/null)\"; p HOST \"$(uname -n 2>/dev/null)\"; p ARCH \"$(uname -m 2>/dev/null)\"; p KREL \"$(uname -r 2>/dev/null)\"; p KVER \"$(uname -v 2>/dev/null | tr ' ' '_')\"; p AUTOVER \"$(cat /data/hellocar/AUTOUPDATE_VERSION 2>/dev/null)\"; p TIMER_ENABLED \"$(systemctl is-enabled er6-autoupdate.timer 2>/dev/null)\"; p TIMER_ACTIVE \"$(systemctl is-active er6-autoupdate.timer 2>/dev/null)\"; p RECOVERY_ACTIVE \"$(systemctl is-active er6-update-recover.service 2>/dev/null)\"; p BT_ACTIVE \"$(systemctl is-active bt.service 2>/dev/null)\"; p HOLD \"$([ -e /data/hellocar/.update-hold ] && echo 1 || echo 0)\"; p ROFAIL \"$([ -e /data/hellocar/.ro-restore-failed ] && echo 1 || echo 0)\"; p TX_PENDING \"$([ -e /data/hellocar/.update-pending ] && echo 1 || echo 0)\"; p TX_LOCK \"$([ -e /data/hellocar/.update-lock ] && echo 1 || echo 0)\"; p RESCUE_STATE \"$(cat /data/hellocar/.updater-rescue/state 2>/dev/null)\"; p ABLINE \"$(awk 'NF { print $1, $2, $3, $4, $5, NF; exit }' /data/hellocar/updater-ab/state 2>/dev/null)\"; p ROOT_OPTS \"$(awk '$2==\"/\"{print $4; exit}' /proc/mounts 2>/dev/null)\"; p DATA_AVAIL_KB \"$(df -Pk /data 2>/dev/null | awk 'NR==2 {print $4}')\"; p ROOT_AVAIL_KB \"$(df -Pk / 2>/dev/null | awk 'NR==2 {print $4}')\"; p SYSUNIT \"$([ -d /etc/systemd/system ] && echo 1 || echo 0)\"; p B1 \"$(sha256sum /data/hellocar/systemd/er6-autoupdate.service 2>/dev/null | awk '{print $1}')\"; p B2 \"$(sha256sum /data/hellocar/scripts/er6-autoupdate.sh 2>/dev/null | awk '{print $1}')\"; p B3 \"$(sha256sum /data/hellocar/media/screen_updating.h264 2>/dev/null | awk '{print $1}')\"; p B4 \"$(sha256sum /data/hellocar/systemd/er6-autoupdate.timer 2>/dev/null | awk '{print $1}')\"; p B5 \"$(sha256sum /data/hellocar/media/screen_updated.h264 2>/dev/null | awk '{print $1}')\";"
-#define CAPS_PROBE_CMD "p(){ printf '%s=%s\\n' \"$1\" \"$2\"; }; p MISSING \"$(for x in openssl sha256sum cmp timeout flock sed awk tr wc curl gunzip tar base64 md5sum df; do command -v \"$x\" >/dev/null 2>&1 || printf '%s,' \"$x\"; done)\"; p TIMEOUT_K \"$(timeout -k 1 5 true >/dev/null 2>&1; echo $?)\"; p SHA_EMPTY \"$(sha256sum </dev/null 2>/dev/null | awk '{print $1}')\"; p OPENSSL_EMPTY \"$(openssl dgst -sha256 </dev/null 2>/dev/null | awk '{print $NF}')\"; cmp -s /dev/null /dev/null; p CMP_RC \"$?\"; ( exec 9>/dev/null; flock -n 9 >/dev/null 2>&1 ); p FLOCK_N_RC \"$?\";"
+// BusyBox 1.20 ash on the car has no usable "command -v" (see er6-autoupdate.sh have()).
+// A bare command -v marked every tool as missing; probe availability the same robust way.
+#define CAPS_PROBE_CMD "p(){ printf '%s=%s\\n' \"$1\" \"$2\"; }; have(){ case \"$1\" in */*) [ -x \"$1\" ] && return 0 || return 1;; esac; command -v \"$1\" >/dev/null 2>&1 && return 0; which \"$1\" >/dev/null 2>&1 && return 0; for _d in /usr/local/sbin /usr/local/bin /usr/sbin /usr/bin /sbin /bin; do [ -x \"$_d/$1\" ] && return 0; done; return 1; }; p MISSING \"$(for x in openssl sha256sum cmp timeout flock sed awk tr wc curl gunzip tar base64 md5sum df; do have \"$x\" || printf '%s,' \"$x\"; done)\"; p TIMEOUT_K \"$(timeout -k 1 5 true >/dev/null 2>&1; echo $?)\"; p SHA_EMPTY \"$(sha256sum </dev/null 2>/dev/null | awk '{print $1}')\"; p OPENSSL_EMPTY \"$(openssl dgst -sha256 </dev/null 2>/dev/null | awk '{print $NF}')\"; cmp -s /dev/null /dev/null; p CMP_RC \"$?\"; ( exec 9>/dev/null; flock -n 9 >/dev/null 2>&1 ); p FLOCK_N_RC \"$?\";"
 #define STATE_PROBE_MARKER "__ER6_STATE__"
 #define CAPS_PROBE_MARKER "__ER6_CAPS__"
 #define EXTRA_PROBE_CMD "p TRUSTC \"$(if [ -e /data/hellocar/ota-trust ] || [ -L /data/hellocar/ota-trust ] || { [ -f /data/hellocar/hellocar.env ] && grep -q HELLOCAR_AB_TRUST /data/hellocar/hellocar.env; }; then echo 1; else echo 0; fi)\"; p COMPAT22 \"$([ -e /data/hellocar/compat-v22 ] && echo 1 || echo 0)\"; p ABCONFLICT \"$(if [ -e /data/hellocar/scripts/er6-engine-v8.sh ] || [ -e /data/hellocar/updater-ab ]; then echo 1; else echo 0; fi)\"; p UNITSMATCH \"$(if cmp -s /etc/systemd/system/er6-autoupdate.timer /data/hellocar/systemd/er6-autoupdate.timer && cmp -s /etc/systemd/system/er6-autoupdate.service /data/hellocar/systemd/er6-autoupdate.service; then echo 1; else echo 0; fi)\";"
@@ -474,6 +495,106 @@ static const char *install_state_name(int st) {
         case INSTALL_STATE_UNKNOWN: return "UNKNOWN";
         default: return "UNKNOWN";
     }
+}
+
+// ---------------------------------------------------------------------------
+// Read-only diagnostics: latest raw probe snapshot in RAM + live status text for the
+// local GET-only HTTP page. Installer task writes; HTTP task only copies under the mutex.
+// Raw responses are never dumped wholesale into the 24 KiB Flash log; concise verdict lines
+// are appended there instead, so a blocked attempt cannot crowd out its final ERROR summary.
+// ---------------------------------------------------------------------------
+static SemaphoreHandle_t s_diag_lock = NULL;
+static char s_diag_buf[ER6_DIAG_MAX + 1];
+static size_t s_diag_len = 0;
+static unsigned s_diag_generation = 0;
+static bool s_diag_truncated = false;
+
+static void diag_ensure_init(void) { if (s_diag_lock == NULL) s_diag_lock = xSemaphoreCreateMutex(); }
+static void diag_lock(void) { if (s_diag_lock) xSemaphoreTake(s_diag_lock, portMAX_DELAY); }
+static void diag_unlock(void) { if (s_diag_lock) xSemaphoreGive(s_diag_lock); }
+static void diag_append_locked(const char *s, size_t n) {
+    if (s == NULL || n == 0) return;
+    if (s_diag_len >= ER6_DIAG_MAX) { s_diag_truncated = true; return; }
+    size_t left = (size_t)ER6_DIAG_MAX - s_diag_len;
+    if (n > left) { n = left; s_diag_truncated = true; }
+    memcpy(s_diag_buf + s_diag_len, s, n);
+    s_diag_len += n;
+    s_diag_buf[s_diag_len] = 0;
+}
+static void diag_begin(const char *tag) {
+    diag_ensure_init();
+    diag_lock();
+    s_diag_len = 0; s_diag_buf[0] = 0; s_diag_generation++; s_diag_truncated = false;
+    char hdr[160];
+    int n = snprintf(hdr, sizeof(hdr), "ER6_DIAG read-only probe snapshot generation=%u uptime_ms=%lld tag=%s\n",
+                     s_diag_generation, (long long)(esp_timer_get_time() / 1000), tag ? tag : "?");
+    if (n > 0) diag_append_locked(hdr, strlen(hdr));
+    diag_unlock();
+}
+static void diag_add(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+static void diag_add(const char *fmt, ...) {
+    if (fmt == NULL) return;
+    char tmp[640];
+    va_list ap; va_start(ap, fmt); vsnprintf(tmp, sizeof(tmp), fmt, ap); va_end(ap);
+    diag_lock(); diag_append_locked(tmp, strlen(tmp)); diag_unlock();
+}
+static void diag_add_raw(const char *title, const char *raw) {
+    diag_ensure_init();
+    diag_lock();
+    const char *t = title ? title : "raw";
+    diag_append_locked("\n--- ", 5); diag_append_locked(t, strlen(t)); diag_append_locked(" (raw) ---\n", sizeof(" (raw) ---\n") - 1);
+    if (raw && raw[0]) {
+        size_t n = strlen(raw);
+        diag_append_locked(raw, n);
+        if (raw[n - 1] != '\n') diag_append_locked("\n", 1);
+    } else {
+        diag_append_locked("(empty response)\n", sizeof("(empty response)\n") - 1);
+    }
+    diag_unlock();
+}
+
+// Persist a compact verdict line to ER6LOG and mirror it into the RAM snapshot. Long raw
+// responses stay in the snapshot; this line is bounded well below er6_log_esp_note's 320 B buffer.
+static void diag_record_verdict(const char *tag, bool io_ok, bool ok, const char *detail) {
+    const char *verdict = !io_ok ? "TIMEOUT" : (ok ? "PASS" : "FAIL");
+    const char *det = (detail && detail[0]) ? detail : "";
+    diag_add("EVAL %s io=%s verdict=%s%s%s\n", tag, io_ok ? "OK" : "TIMEOUT", verdict, det[0] ? " detail=" : "", det);
+    er6_log_esp_note("ER6_DIAG %s io=%s verdict=%s%s%s", tag, io_ok ? "OK" : "TIMEOUT", verdict, det[0] ? " detail=" : "", det);
+}
+
+// Read-only getter for er6_web.c: copies the latest snapshot, always NUL-terminated.
+size_t er6_diag_copy(char *dst, size_t cap) {
+    if (dst == NULL || cap == 0) return 0;
+    diag_ensure_init();
+    diag_lock();
+    size_t n = s_diag_len;
+    if (n >= cap) n = cap - 1;
+    memcpy(dst, s_diag_buf, n);
+    dst[n] = 0;
+    diag_unlock();
+    return n;
+}
+
+// Read-only live status for GET /api/status. No network, shell, gate or Flash access.
+void er6_live_status_text(char *out, size_t cap) {
+    if (out == NULL || cap == 0) return;
+    int op;
+    taskENTER_CRITICAL(&s_state_mux); op = s_op_kind; taskEXIT_CRITICAL(&s_state_mux);
+    diag_lock(); unsigned gen = s_diag_generation; size_t dlen = s_diag_len; bool dtrunc = s_diag_truncated; diag_unlock();
+    snprintf(out, cap,
+             "ER6 installer read-only status\n"
+             "uptime_ms=%lld\n"
+             "install_state=%s\n"
+             "led=%s\n"
+             "unknown_hold=%d\n"
+             "installer_busy=%d\n"
+             "diag_generation=%u\n"
+             "diag_bytes=%u\n"
+             "diag_truncated=%d\n"
+             "http_readonly=1\n",
+             (long long)(esp_timer_get_time() / 1000), install_state_name(s_install_state),
+             led_signal_name(s_led_state), s_unknown_hold ? 1 : 0, op == OP_INSTALL ? 1 : 0,
+             gen, (unsigned)dlen, dtrunc ? 1 : 0);
 }
 
 static void install_state_detail(char *out, int cap, const char *phase, const char *detail) {
@@ -1241,91 +1362,128 @@ static void remember_car_ip(const char *ip) {
 enum { ENTRY_GATE_IO_UNKNOWN = -1, ENTRY_GATE_FAIL = 0, ENTRY_GATE_PASS = 1 };
 static int install_entry_v7_gate_probes(int s, const char *state_resp, char *why, int whycap) {
     static char caps[1024], extra1[1024], extra2[2048];
-    // Early stop for v7 state/compatibility fields before asking for capability probes.
-    if (!identity_eval(state_resp, why, whycap)) return ENTRY_GATE_FAIL;
-    if (!compat_probe_eval(state_resp, why, whycap)) return ENTRY_GATE_FAIL;
-    if (!cmd_wait(s, caps, sizeof(caps), CAPS_PROBE_CMD, CAPS_PROBE_MARKER, 15000)) {
-        snprintf(why, (size_t)whycap, "dependency capability probe timeout/disconnect");
-        return ENTRY_GATE_IO_UNKNOWN;
-    }
-    if (!compat_caps_eval(caps, why, whycap)) return ENTRY_GATE_FAIL;
-    if (!cmd_wait(s, extra1, sizeof(extra1), EXTRA_PROBE_CMD, EXTRA_PROBE_MARKER, 15000)) {
-        snprintf(why, (size_t)whycap, "backup/restore conflict probe timeout/disconnect");
-        return ENTRY_GATE_IO_UNKNOWN;
-    }
-    if (!compat_extra1_eval(extra1, why, whycap)) return ENTRY_GATE_FAIL;
-    if (!cmd_wait(s, extra2, sizeof(extra2), EXTRA2_PROBE_CMD, EXTRA2_PROBE_MARKER, 15000)) {
-        snprintf(why, (size_t)whycap, "recovery precondition probe timeout/disconnect");
-        return ENTRY_GATE_IO_UNKNOWN;
-    }
-    if (!compat_extra2_eval(extra2, why, whycap)) return ENTRY_GATE_FAIL;
-    // Final check: identity/authorisation, compatibility, backup and recovery
-    // conditions together, through the one shared gate.
-    return install_entry_execution_gate_eval(state_resp, caps, extra1, extra2, why, whycap)
-               ? ENTRY_GATE_PASS : ENTRY_GATE_FAIL;
+    char id_why[192] = "", compat_why[192] = "", caps_why[192] = "", e1_why[192] = "", e2_why[192] = "";
+    bool id_ok = identity_eval(state_resp, id_why, sizeof(id_why));
+    bool compat_ok = compat_probe_eval(state_resp, compat_why, sizeof(compat_why));
+    diag_add("EVAL identity=%s%s%s\n", id_ok ? "PASS" : "FAIL", id_ok ? "" : " detail=", id_ok ? "" : id_why);
+    diag_add("EVAL state_compat=%s%s%s\n", compat_ok ? "PASS" : "FAIL", compat_ok ? "" : " detail=", compat_ok ? "" : compat_why);
+    er6_log_esp_note("ER6_DIAG identity=%s%s%s", id_ok ? "PASS" : "FAIL", id_ok ? "" : " detail=", id_ok ? "" : id_why);
+    er6_log_esp_note("ER6_DIAG state_compat=%s%s%s", compat_ok ? "PASS" : "FAIL", compat_ok ? "" : " detail=", compat_ok ? "" : compat_why);
+
+    // Diagnostic policy: attempt every read-only probe once per connection even when an
+    // earlier precondition failed, so one car visit yields all findings. Nothing below writes
+    // to the car; install_autoupdate is still reached only when the gate verdict is PASS.
+    bool caps_io = cmd_wait(s, caps, sizeof(caps), CAPS_PROBE_CMD, CAPS_PROBE_MARKER, 15000);
+    bool caps_ok = false;
+    if (!caps_io) snprintf(caps_why, sizeof(caps_why), "dependency capability probe timeout/disconnect");
+    else caps_ok = compat_caps_eval(caps, caps_why, sizeof(caps_why));
+    diag_add_raw(caps_io ? "CAPS" : "CAPS timeout/partial", caps);
+    diag_record_verdict("caps", caps_io, caps_ok, caps_why);
+
+    bool e1_io = cmd_wait(s, extra1, sizeof(extra1), EXTRA_PROBE_CMD, EXTRA_PROBE_MARKER, 15000);
+    bool e1_ok = false;
+    if (!e1_io) snprintf(e1_why, sizeof(e1_why), "backup/restore conflict probe timeout/disconnect");
+    else e1_ok = compat_extra1_eval(extra1, e1_why, sizeof(e1_why));
+    diag_add_raw(e1_io ? "EXTRA" : "EXTRA timeout/partial", extra1);
+    diag_record_verdict("extra1", e1_io, e1_ok, e1_why);
+
+    bool e2_io = cmd_wait(s, extra2, sizeof(extra2), EXTRA2_PROBE_CMD, EXTRA2_PROBE_MARKER, 15000);
+    bool e2_ok = false;
+    if (!e2_io) snprintf(e2_why, sizeof(e2_why), "recovery precondition probe timeout/disconnect");
+    else e2_ok = compat_extra2_eval(extra2, e2_why, sizeof(e2_why));
+    diag_add_raw(e2_io ? "EXTRA2" : "EXTRA2 timeout/partial", extra2);
+    diag_record_verdict("extra2", e2_io, e2_ok, e2_why);
+
+    // Preserve original fail-closed precedence: the first non-passing stage in gate order
+    // decides FAIL vs IO_UNKNOWN (an earlier explicit failure stays a failure even if a later
+    // probe times out; an earlier timeout stays unknown even if a later probe returns bad data).
+    if (!id_ok) { snprintf(why, (size_t)whycap, "%s", id_why); return ENTRY_GATE_FAIL; }
+    if (!compat_ok) { snprintf(why, (size_t)whycap, "%s", compat_why); return ENTRY_GATE_FAIL; }
+    if (!caps_io) { snprintf(why, (size_t)whycap, "%s", caps_why); return ENTRY_GATE_IO_UNKNOWN; }
+    if (!caps_ok) { snprintf(why, (size_t)whycap, "%s", caps_why); return ENTRY_GATE_FAIL; }
+    if (!e1_io) { snprintf(why, (size_t)whycap, "%s", e1_why); return ENTRY_GATE_IO_UNKNOWN; }
+    if (!e1_ok) { snprintf(why, (size_t)whycap, "%s", e1_why); return ENTRY_GATE_FAIL; }
+    if (!e2_io) { snprintf(why, (size_t)whycap, "%s", e2_why); return ENTRY_GATE_IO_UNKNOWN; }
+    if (!e2_ok) { snprintf(why, (size_t)whycap, "%s", e2_why); return ENTRY_GATE_FAIL; }
+    // Final check through the one shared gate (keeps the original single decision point).
+    if (!install_entry_execution_gate_eval(state_resp, caps, extra1, extra2, why, whycap)) return ENTRY_GATE_FAIL;
+    return ENTRY_GATE_PASS;
 }
 
 static int install_on_socket(int s, const char *ip, int port) {
     static char state_resp[4096];
     static char presence[1024];
     ESP_LOGI(TAG, "connected to %s:%d", ip, port);
+    diag_begin("install_on_socket");
     vTaskDelay(pdMS_TO_TICKS(3000)); // warmup: let the shell pipe settle
     int result = INSTALL_STATE_UNKNOWN;
     char why[240] = "";
-    if (!cmd_wait(s, state_resp, sizeof(state_resp), STATE_PROBE_CMD, STATE_PROBE_MARKER, 30000)) {
+    bool state_io = cmd_wait(s, state_resp, sizeof(state_resp), STATE_PROBE_CMD, STATE_PROBE_MARKER, 30000);
+    diag_add_raw(state_io ? "STATE" : "STATE timeout/partial", state_resp);
+    if (!state_io) {
+        diag_add("EVAL state_probe=TIMEOUT detail=preflight state query timeout/disconnect\n");
         ESP_LOGE(TAG, "preflight state query timeout/disconnect");
         install_state_hold("preflight-io",
                            "state/compatibility query failed before any write; install.sh not sent");
         result = INSTALL_STATE_NOT_EXECUTED;
-    } else if (!cmd_wait(s, presence, sizeof(presence), ENTRY_PROBE_CMD, ENTRY_PROBE_MARKER, 15000)) {
-        ESP_LOGE(TAG, "preflight presence query timeout/disconnect");
-        install_state_hold("entry-presence-io",
-                           "install presence query failed before any write; install.sh not sent");
-        result = INSTALL_STATE_NOT_EXECUTED;
     } else {
-        install_entry_verdict_t ev;
-        install_entry_classify(state_resp, presence, s_unknown_hold, &ev);
-        install_entry_log_state(&ev);
-        if (ev.state == ENTRY_STATE_V8_PLUS_HEALTHY) {
-            ESP_LOGI(TAG, "ER6_ENTRY_DECISION=SKIP_HEALTHY state=V8_PLUS_HEALTHY version=%lu; no write", ev.version);
-            er6_log_esp_note("ER6_ENTRY_DECISION=SKIP_HEALTHY state=V8_PLUS_HEALTHY version=%lu; do not overwrite/downgrade", ev.version);
-            result = install_state_success("preflight-skip",
-                         "existing v8+ healthy; installation skipped; no overwrite or downgrade")
-                         ? INSTALL_STATE_SUCCESS : INSTALL_STATE_UNKNOWN;
-        } else if (ev.state == ENTRY_STATE_NOT_INSTALLED) {
-            ESP_LOGE(TAG, "ER6_ENTRY_DECISION=REFUSE_FRESH_UNSUPPORTED state=NOT_INSTALLED");
-            er6_log_esp_note("ER6_ENTRY_DECISION=REFUSE_FRESH_UNSUPPORTED; 未安装：暂不支持首次安装（缺少厂家授权且已验证兼容的全新安装包）");
-            install_state_hold("entry-fresh-unsupported",
-                               "未安装：暂不支持首次安装（缺少厂家授权且已验证兼容的全新安装包）");
+        bool entry_io = cmd_wait(s, presence, sizeof(presence), ENTRY_PROBE_CMD, ENTRY_PROBE_MARKER, 15000);
+        diag_add_raw(entry_io ? "ENTRY" : "ENTRY timeout/partial", presence);
+        if (!entry_io) {
+            diag_add("EVAL entry_probe=TIMEOUT detail=preflight presence query timeout/disconnect\n");
+            ESP_LOGE(TAG, "preflight presence query timeout/disconnect");
+            install_state_hold("entry-presence-io",
+                               "install presence query failed before any write; install.sh not sent");
             result = INSTALL_STATE_NOT_EXECUTED;
-        } else if (ev.state == ENTRY_STATE_V7_HEALTHY) {
-            int gr = install_entry_v7_gate_probes(s, state_resp, why, sizeof(why));
-            if (gr != ENTRY_GATE_PASS) {
-                char detail[360];
-                const char *estate = (gr == ENTRY_GATE_IO_UNKNOWN) ? "BLOCKED_VERSION_UNKNOWN" : "BLOCKED_CONFIG_MISMATCH";
-                const char *reason = (gr == ENTRY_GATE_IO_UNKNOWN) ? "gate_evidence_timeout" : "upgrade_preconditions";
-                snprintf(detail, sizeof(detail), "v7->v8 upgrade gate %s: %s",
-                         gr == ENTRY_GATE_IO_UNKNOWN ? "evidence timeout" : "failed", why);
-                ESP_LOGE(TAG, "ER6_ENTRY_DECISION=STOP state=%s reason=%s detail=%s", estate, reason, detail);
-                er6_log_esp_note("ER6_ENTRY_DECISION=STOP state=%s reason=%s; existing data preserved; awaiting confirmed recovery plan: %s", estate, reason, detail);
-                install_state_hold(gr == ENTRY_GATE_IO_UNKNOWN ? "entry-gate-io" : "entry-gate", detail);
-                result = INSTALL_STATE_NOT_EXECUTED;
-            } else {
-                ESP_LOGI(TAG, "ER6_ENTRY_DECISION=UPGRADE_V7_TO_V8 gate=PASS version=7");
-                er6_log_esp_note("ER6_ENTRY_DECISION=UPGRADE_V7_TO_V8 gate=PASS (identity/auth/compat/backup/recovery all passed)");
-                result = install_autoupdate(s);
-            }
         } else {
-            char detail[360];
-            snprintf(detail, sizeof(detail), "%s reason=%s: %s", entry_state_name(ev.state), ev.reason, ev.detail);
-            ESP_LOGE(TAG, "ER6_ENTRY_DECISION=STOP state=%s", detail);
-            er6_log_esp_note("ER6_ENTRY_DECISION=STOP %s; existing data preserved; awaiting confirmed recovery plan", detail);
-            if (ev.state == ENTRY_STATE_BLOCKED_TIMEOUT_UNCONFIRMED) {
-                install_state_fail(INSTALL_STATE_UNKNOWN, "entry-blocked", detail);
-                result = INSTALL_STATE_UNKNOWN;
-            } else {
-                install_state_hold("entry-blocked", detail);
+            install_entry_verdict_t ev;
+            install_entry_classify(state_resp, presence, s_unknown_hold, &ev);
+            install_entry_log_state(&ev);
+            char vtxt[32] = "unknown";
+            if (ev.version_known) snprintf(vtxt, sizeof(vtxt), "%lu", ev.version);
+            diag_add("EVAL entry_classify state=%s version=%s reason=%s detail=%s\n",
+                     entry_state_name(ev.state), vtxt, ev.reason, ev.detail);
+            if (ev.state == ENTRY_STATE_V8_PLUS_HEALTHY) {
+                ESP_LOGI(TAG, "ER6_ENTRY_DECISION=SKIP_HEALTHY state=V8_PLUS_HEALTHY version=%lu; no write", ev.version);
+                er6_log_esp_note("ER6_ENTRY_DECISION=SKIP_HEALTHY state=V8_PLUS_HEALTHY version=%lu; do not overwrite/downgrade", ev.version);
+                result = install_state_success("preflight-skip",
+                             "existing v8+ healthy; installation skipped; no overwrite or downgrade")
+                             ? INSTALL_STATE_SUCCESS : INSTALL_STATE_UNKNOWN;
+            } else if (ev.state == ENTRY_STATE_NOT_INSTALLED) {
+                ESP_LOGE(TAG, "ER6_ENTRY_DECISION=REFUSE_FRESH_UNSUPPORTED state=NOT_INSTALLED");
+                er6_log_esp_note("ER6_ENTRY_DECISION=REFUSE_FRESH_UNSUPPORTED; 未安装：暂不支持首次安装（缺少厂家授权且已验证兼容的全新安装包）");
+                install_state_hold("entry-fresh-unsupported",
+                                   "未安装：暂不支持首次安装（缺少厂家授权且已验证兼容的全新安装包）");
                 result = INSTALL_STATE_NOT_EXECUTED;
+            } else if (ev.state == ENTRY_STATE_V7_HEALTHY) {
+                int gr = install_entry_v7_gate_probes(s, state_resp, why, sizeof(why));
+                if (gr != ENTRY_GATE_PASS) {
+                    char detail[360];
+                    const char *estate = (gr == ENTRY_GATE_IO_UNKNOWN) ? "BLOCKED_VERSION_UNKNOWN" : "BLOCKED_CONFIG_MISMATCH";
+                    const char *reason = (gr == ENTRY_GATE_IO_UNKNOWN) ? "gate_evidence_timeout" : "upgrade_preconditions";
+                    snprintf(detail, sizeof(detail), "v7->v8 upgrade gate %s: %s",
+                             gr == ENTRY_GATE_IO_UNKNOWN ? "evidence timeout" : "failed", why);
+                    ESP_LOGE(TAG, "ER6_ENTRY_DECISION=STOP state=%s reason=%s detail=%s", estate, reason, detail);
+                    er6_log_esp_note("ER6_ENTRY_DECISION=STOP state=%s reason=%s; existing data preserved; awaiting confirmed recovery plan: %s", estate, reason, detail);
+                    install_state_hold(gr == ENTRY_GATE_IO_UNKNOWN ? "entry-gate-io" : "entry-gate", detail);
+                    result = INSTALL_STATE_NOT_EXECUTED;
+                } else {
+                    ESP_LOGI(TAG, "ER6_ENTRY_DECISION=UPGRADE_V7_TO_V8 gate=PASS version=7");
+                    er6_log_esp_note("ER6_ENTRY_DECISION=UPGRADE_V7_TO_V8 gate=PASS (identity/auth/compat/backup/recovery all passed)");
+                    result = install_autoupdate(s);
+                }
+            } else {
+                char detail[360];
+                snprintf(detail, sizeof(detail), "%s reason=%s: %s", entry_state_name(ev.state), ev.reason, ev.detail);
+                ESP_LOGE(TAG, "ER6_ENTRY_DECISION=STOP state=%s", detail);
+                er6_log_esp_note("ER6_ENTRY_DECISION=STOP %s; existing data preserved; awaiting confirmed recovery plan", detail);
+                if (ev.state == ENTRY_STATE_BLOCKED_TIMEOUT_UNCONFIRMED) {
+                    install_state_fail(INSTALL_STATE_UNKNOWN, "entry-blocked", detail);
+                    result = INSTALL_STATE_UNKNOWN;
+                } else {
+                    install_state_hold("entry-blocked", detail);
+                    result = INSTALL_STATE_NOT_EXECUTED;
+                }
             }
         }
     }
@@ -1617,6 +1775,16 @@ void app_main(void) {
     usb_init();
     wifi_init();
     er6_log_esp_note("wifi_init done: pure AP started (no STA/uplink)");
+    // Read-only diagnostics HTTP for a phone/laptop on ER6-Setup. GET-only; failure is non-fatal.
+    diag_ensure_init();
+    esp_err_t web_err = er6_web_start();
+    if (web_err == ESP_OK) {
+        ESP_LOGI(TAG, "read-only diagnostics HTTP ready: http://192.168.4.1/ (GET /, /api/status, /api/log, /api/diag; no write API)");
+        er6_log_esp_note("web_ro: read-only diagnostics at http://192.168.4.1/ (GET only)");
+    } else {
+        ESP_LOGW(TAG, "read-only diagnostics HTTP start failed: %s", esp_err_to_name(web_err));
+        er6_log_esp_note("web_ro: HTTP start failed: %s", esp_err_to_name(web_err));
+    }
     if (xTaskCreate(installer_task, "installer", 8192, NULL, 5, NULL) == pdPASS) {
         er6_log_esp_note("installer task created");
     } else {

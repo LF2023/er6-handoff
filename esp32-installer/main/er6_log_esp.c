@@ -370,6 +370,32 @@ static int cisame_n(const char *a, const char *b, size_t n) {
     return 1;
 }
 
+// Read-only rendering for the local HTTP diagnostics endpoint. Reuses the same core read
+// calls and redacted renderers as the UART console, under the same mutex. Never writes,
+// clears or erases Flash. On ER6_LOG_OK the caller owns *out (free after sending).
+er6_log_err_t er6_log_esp_read_render(const char *op, uint32_t seq, char **out, size_t *out_len) {
+    if (out) *out = NULL;
+    if (out_len) *out_len = 0;
+    if (out == NULL || op == NULL) return ER6_LOG_ERR_INVALID;
+    if (!s_ready) return ER6_LOG_ERR_INVALID;
+    er6_buf_t b; er6_buf_init(&b);
+    er6_log_err_t e;
+    log_lock();
+    if (strcmp(op, "list") == 0) e = er6_log_store_list(&s_store, con_emit_buf, &b);
+    else if (strcmp(op, "latest") == 0) e = er6_log_store_latest(&s_store, con_emit_buf, &b);
+    else if (strcmp(op, "export") == 0) e = er6_log_store_export(&s_store, con_emit_buf, &b);
+    else if (strcmp(op, "get") == 0) e = er6_log_store_get(&s_store, seq, con_emit_buf, &b);
+    else e = ER6_LOG_ERR_INVALID;
+    log_unlock();
+    if (e != ER6_LOG_OK) { er6_buf_free(&b); return e; }
+    size_t n = b.len;
+    char *s = er6_buf_detach(&b);
+    if (!s) return ER6_LOG_ERR_NOMEM;
+    *out = s;
+    if (out_len) *out_len = n;
+    return ER6_LOG_OK;
+}
+
 static void er6_log_console_handle_line(char *line) {
     if (!s_ready) { con_str("ERR NOT_READY flash log partition unavailable\n"); return; }
     while (*line == ' ' || *line == '\t') line++;

@@ -4,6 +4,7 @@
 #define ER6_LOG_ESP_H
 
 #include <stdbool.h>
+#include "er6_log.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -33,6 +34,11 @@ void er6_log_esp_fail(const char *fmt, ...) __attribute__((format(printf, 1, 2))
 void er6_log_esp_start_console(void);
 
 bool er6_log_esp_ready(void);
+
+// Read-only render for the local HTTP diagnostics endpoint (same redacted text as UART).
+// op = "list" | "latest" | "export" | "get" (uses seq). Thread-safe via the console mutex;
+// never writes or erases Flash. On ER6_LOG_OK, *out is malloc'ed NUL-terminated text (free()).
+er6_log_err_t er6_log_esp_read_render(const char *op, uint32_t seq, char **out, size_t *out_len);
 
 // Install-outcome recovery across boots. These helpers use the existing er6log
 // partition as append-only evidence; they never repartition, erase NVS or remove

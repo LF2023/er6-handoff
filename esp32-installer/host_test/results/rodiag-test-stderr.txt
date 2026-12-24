@@ -1,0 +1,70 @@
+/mnt/c/Users/xiagu/er6-prep/m3/esp32/er6-installer/host_test/test_installer.c: In function ‘vTaskDelay’:
+/mnt/c/Users/xiagu/er6-prep/m3/esp32/er6-installer/host_test/test_installer.c:140:9: warning: this ‘if’ clause does not guard... [-Wmisleading-indentation]
+  140 |         if (ex) pthread_exit(NULL); return;
+      |         ^~
+/mnt/c/Users/xiagu/er6-prep/m3/esp32/er6-installer/host_test/test_installer.c:140:37: note: ...this statement, but the latter is misleadingly indented as if it were guarded by the ‘if’
+  140 |         if (ex) pthread_exit(NULL); return;
+      |                                     ^~~~~~
+/mnt/c/Users/xiagu/er6-prep/m3/esp32/er6-installer/host_test/test_installer.c: In function ‘esp_wifi_ap_get_sta_list’:
+/mnt/c/Users/xiagu/er6-prep/m3/esp32/er6-installer/host_test/test_installer.c:181:5: warning: this ‘if’ clause does not guard... [-Wmisleading-indentation]
+  181 |     if (!list) return ESP_FAIL; memset(list, 0, sizeof(*list)); int n = g_fake_ap_clients; if (n > 16) n = 16; list->num = n;
+      |     ^~
+/mnt/c/Users/xiagu/er6-prep/m3/esp32/er6-installer/host_test/test_installer.c:181:33: note: ...this statement, but the latter is misleadingly indented as if it were guarded by the ‘if’
+  181 |     if (!list) return ESP_FAIL; memset(list, 0, sizeof(*list)); int n = g_fake_ap_clients; if (n > 16) n = 16; list->num = n;
+      |                                 ^~~~~~
+/mnt/c/Users/xiagu/er6-prep/m3/esp32/er6-installer/host_test/test_installer.c:182:5: warning: this ‘for’ clause does not guard... [-Wmisleading-indentation]
+  182 |     for (int i = 0; i < n; i++) list->sta[i].mac[0] = (uint8_t)(0x20 + i); return ESP_OK;
+      |     ^~~
+/mnt/c/Users/xiagu/er6-prep/m3/esp32/er6-installer/host_test/test_installer.c:182:76: note: ...this statement, but the latter is misleadingly indented as if it were guarded by the ‘for’
+  182 |     for (int i = 0; i < n; i++) list->sta[i].mac[0] = (uint8_t)(0x20 + i); return ESP_OK;
+      |                                                                            ^~~~~~
+/mnt/c/Users/xiagu/er6-prep/m3/esp32/er6-installer/host_test/test_installer.c: At top level:
+/mnt/c/Users/xiagu/er6-prep/m3/esp32/er6-installer/host_test/test_installer.c:216:19: warning: array ‘_binary_autoupdate_md5_txt_end’ assumed to have one element
+  216 | extern const char _binary_autoupdate_md5_txt_end[] __attribute__((alias("_binary_autoupdate_md5_txt_start")));
+      |                   ^~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+In file included from /mnt/c/Users/xiagu/er6-prep/m3/esp32/er6-installer/host_test/test_installer.c:219:
+/tmp/er6-trimmed-test.Kiandd/main_under_test.c: In function ‘kv_must_equal’:
+/tmp/er6-trimmed-test.Kiandd/main_under_test.c:751:67: warning: ‘%s’ directive output may be truncated writing up to 255 bytes into a region of size 239 [-Wformat-truncation=]
+  751 |     if (strcmp(v, want) != 0) { snprintf(why, (size_t)whycap, "%s=%s (want %s)", key, v, want); return false; }
+      |                                                                   ^~                  ~
+In file included from /usr/include/stdio.h:980,
+                 from /mnt/c/Users/xiagu/er6-prep/m3/esp32/er6-installer/host_test/test_installer.c:14:
+In function ‘snprintf’,
+    inlined from ‘kv_must_equal’ at /tmp/er6-trimmed-test.Kiandd/main_under_test.c:751:33:
+/usr/include/x86_64-linux-gnu/bits/stdio2.h:54:10: note: ‘__builtin___snprintf_chk’ output 10 or more bytes (assuming 265) into a destination of size 240
+   54 |   return __builtin___snprintf_chk (__s, __n, __USE_FORTIFY_LEVEL - 1,
+      |          ^~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+   55 |                                    __glibc_objsize (__s), __fmt,
+      |                                    ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+   56 |                                    __va_arg_pack ());
+      |                                    ~~~~~~~~~~~~~~~~~
+/tmp/er6-trimmed-test.Kiandd/main_under_test.c: In function ‘compat_probe_eval’:
+/tmp/er6-trimmed-test.Kiandd/main_under_test.c:772:90: warning: ‘%s’ directive output may be truncated writing up to 255 bytes into a region of size 227 [-Wformat-truncation=]
+  772 |     if (v[0] != 0 && strcmp(v, "v7") != 0) { snprintf(why, (size_t)whycap, "RESCUE_STATE=%s (want empty or v7)", v); return false; }
+      |                                                                                          ^~                      ~
+In function ‘snprintf’,
+    inlined from ‘compat_probe_eval’ at /tmp/er6-trimmed-test.Kiandd/main_under_test.c:772:46:
+/usr/include/x86_64-linux-gnu/bits/stdio2.h:54:10: note: ‘__builtin___snprintf_chk’ output between 33 and 288 bytes into a destination of size 240
+   54 |   return __builtin___snprintf_chk (__s, __n, __USE_FORTIFY_LEVEL - 1,
+      |          ^~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+   55 |                                    __glibc_objsize (__s), __fmt,
+      |                                    ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+   56 |                                    __va_arg_pack ());
+      |                                    ~~~~~~~~~~~~~~~~~
+/tmp/er6-trimmed-test.Kiandd/main_under_test.c: In function ‘compat_caps_eval’:
+/tmp/er6-trimmed-test.Kiandd/main_under_test.c:791:71: warning: ‘%s’ directive output may be truncated writing up to 255 bytes into a region of size 222 [-Wformat-truncation=]
+  791 |     if (v[0] != 0) { snprintf(why, (size_t)whycap, "missing commands: %s", v); return false; }
+      |                                                                       ^~   ~
+In function ‘snprintf’,
+    inlined from ‘compat_caps_eval’ at /tmp/er6-trimmed-test.Kiandd/main_under_test.c:791:22:
+/usr/include/x86_64-linux-gnu/bits/stdio2.h:54:10: note: ‘__builtin___snprintf_chk’ output between 19 and 274 bytes into a destination of size 240
+   54 |   return __builtin___snprintf_chk (__s, __n, __USE_FORTIFY_LEVEL - 1,
+      |          ^~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+   55 |                                    __glibc_objsize (__s), __fmt,
+      |                                    ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+   56 |                                    __va_arg_pack ());
+      |                                    ~~~~~~~~~~~~~~~~~
+/tmp/er6-trimmed-test.Kiandd/main_under_test.c: In function ‘car_exec_locked’:
+/tmp/er6-trimmed-test.Kiandd/main_under_test.c:1536:34: warning: ‘__builtin_strncpy’ output may be truncated copying 15 bytes from a string of length 127 [-Wstringop-truncation]
+ 1536 |             if (out_ip && cap) { strncpy(out_ip, ips[i], cap - 1); out_ip[cap - 1] = 0; }
+      |                                  ^

@@ -1,0 +1,404 @@
+TRIMMED_STATIC_CHECKS=PASS
+ok   literal:rm -f /tmp/er6au.b64: bytes=35 sh -n rc=0 (syntax only)
+ok   literal:wc -c < /tmp/er6au.b64: bytes=37 sh -n rc=0 (syntax only)
+ok   literal:base64 -d /tmp/er6au.b64 > /tm: bytes=79 sh -n rc=0 (syntax only)
+ok   step3_cmd: bytes=842 sh -n rc=0 (syntax only)
+ok   STATE_PROBE_CMD: bytes=1817 sh_rc=0 marker=present
+ok   ENTRY_PROBE_CMD: bytes=573 sh_rc=0 marker=present
+ok   CAPS_PROBE_CMD: bytes=812 sh_rc=0 marker=present
+ok   EXTRA_PROBE_CMD: bytes=682 sh_rc=0 marker=present
+ok   EXTRA2_PROBE_CMD: bytes=1818 sh_rc=0 marker=present
+ok   STATE_PROBE_CMD: bytes=1817 sh_rc=0 marker=present
+ok   ENTRY_PROBE_CMD: bytes=573 sh_rc=0 marker=present
+CMD_SYNTAX_CHECKS=PASS
+main_under_test sha256: 33d3a4ebe71ec590195db93df24bf591d903a63c8971e20d7a806cce18993a6b
+== er6-installer trimmed pure-AP host regression (no voice/web) ==
+
+[T01] installer gate exclusivity + installer_task defers while gate is held
+ok   T01 first installer claim succeeds
+ok   T01 second claim is refused immediately with OP_INSTALL owner
+ok   T01 gate free after release
+ok   T01 hold gate for deferral test
+ok   T01 start installer_task while gate held
+ok   T01 installer logged deferred with exact owner
+ok   T01 installer parked in 200ms retry delay (not blocked)
+ok   T01 deferred installer did not displace owner or touch Wi-Fi
+ok   T01 installer did not start before release
+ok   T01 installer resumed after gate released
+ok   T01 installer attempted once and parked again
+ok   T01 gate free while installer is between attempts
+ok   T01 deferral logged once, not spammed
+ok   T01 installer exit leaves gate free
+
+[T02] app_main pure-AP runtime: AP-only Wi-Fi, LED, UART/Flash log init, task count, boot metrics
+ok   T02 wifi_set_mode is pure WIFI_MODE_AP
+ok   T02 Wi-Fi config applied only to WIFI_IF_AP
+ok   T02 no STA esp_netif created
+ok   T02 AP esp_netif created
+ok   T02 zero STA connect/disconnect calls
+ok   T02 AP started and AP event handler registered once
+ok   T02 LED strip initialized in app_main
+ok   T02 UART/Flash log console init hook invoked once
+ok   T02 exactly two app tasks created (led + installer)
+ok   T02 boot log records pure-AP init
+ok   T02 boot log records installer task creation
+ok   T02 serial boot metrics log includes free heap and task count
+ok   T02 no unexpected log
+ok   T02 gate free after app_main stubs
+
+[T03] read-only compatibility matrix: every required field must match
+ok   T03 valid pre-install state accepted
+ok   T03 valid dependency capabilities accepted
+ok   T03 reject incompatible UID
+ok   T03 reject incompatible HOST
+ok   T03 reject incompatible ARCH
+ok   T03 reject incompatible KREL
+ok   T03 reject incompatible KVER
+ok   T03 reject incompatible AUTOVER
+ok   T03 reject incompatible TIMER_ENABLED
+ok   T03 reject incompatible BT_ACTIVE
+ok   T03 reject incompatible HOLD
+ok   T03 reject incompatible ROFAIL
+ok   T03 reject incompatible TX_PENDING
+ok   T03 reject incompatible TX_LOCK
+ok   T03 reject incompatible RESCUE_STATE
+ok   T03 reject incompatible ROOT_OPTS
+ok   T03 reject incompatible DATA_AVAIL_KB
+ok   T03 reject incompatible ROOT_AVAIL_KB
+ok   T03 reject incompatible SYSUNIT
+ok   T03 reject incompatible B1
+ok   T03 reject incompatible B5
+ok   T03 reject missing identity field (unknown is not pass)
+ok   T03 reject bad capability MISSING
+ok   T03 reject bad capability TIMEOUT_K
+ok   T03 reject bad capability SHA_EMPTY
+ok   T03 reject bad capability OPENSSL_EMPTY
+ok   T03 reject bad capability CMP_RC
+ok   T03 reject bad capability FLOCK_N_RC
+ok   T03 reject missing capability field
+ok   T03 clean trust/AB/unit conflict precheck accepted
+ok   T03 mismatched systemd units rejected before write
+ok   T03 pre-existing ota-trust conflict rejected
+ok   T03 clean recovery/systemd-mount precheck accepted
+ok   T03 systemd unit mount not read-only rejected
+ok   T03 existing guard conflict rejected
+ok   T03 failed updater service is not accepted as quiescible
+
+[T04] strict post-install acceptance matrix: communication is not success
+ok   T04 exact v8/enabled/timer active/no hold/v8 transaction/root ro accepted
+ok   T04 reject strict-condition AUTOVER
+ok   T04 reject strict-condition TIMER_ENABLED
+ok   T04 reject strict-condition TIMER_ACTIVE
+ok   T04 reject strict-condition HOLD
+ok   T04 reject strict-condition ROFAIL
+ok   T04 reject strict-condition RESCUE_STATE
+ok   T04 reject strict-condition RECOVERY_ACTIVE
+ok   T04 reject strict-condition ROOT_OPTS
+ok   T04 reject strict-condition HOST
+ok   T04 reject v9 version with mismatched AB state
+ok   T04 accept v9 only with complete consistent AB state
+ok   T04 reject malformed AB state
+ok   T04 reject non-canonical leading-zero version
+ok   T04 v8 missing AB state rejected (UNKNOWN)
+ok   T04 v8 non-canonical active slot rejected
+ok   T04 duplicate field is malformed -> UNKNOWN
+ok   T04 missing required field -> UNKNOWN not pass
+ok   T04 structurally complete root-rw is FAIL not pass
+ok   T04 parse exact AU_RC=0 line
+ok   T04 parse AU_RC=7 line
+ok   T04 reject AU_RC not at line start
+ok   T04 reject malformed AU_RC
+ok   T04 reject absent AU_RC
+
+[T05] correct completion over 4445: strict success and no duplicate install
+ok   T05 fake car shell bound on 127.0.0.1:4445
+ok   T05 complete verified install returns DONE
+ok   T05 state is SUCCESS
+ok   T05 GREEN_SOLID after strict success
+ok   T05 success is not published before the durable NORMAL seal (no GREEN_SOLID/UART success at marker time)
+ok   T05 GREEN_SOLID writes literal green frame (not off)
+ok   T05 success state/LED/manual signal is in BOTH UART and Flash
+ok   T05 finish_normal called once
+ok   T05 install.sh sent once
+ok   T05 embedded base64 uploaded once
+ok   T05 pre and post state probes answered
+ok   T05 last persistent state marker is SUCCESS
+ok   T05 UNKNOWN marker written before install.sh
+ok   T05 UART/Flash emit explicit SUCCESS state
+ok   T05 preflight classifies the v7 baseline as V7_HEALTHY
+ok   T05 upgrade runs only after the unified gate passes
+ok   T05 second attempt strict-verifies already installed and does not reinstall
+ok   T05 repeat attempt classifies healthy v8 and explicitly SKIPs
+ok   T05 presence probe ran preflight, post-install acceptance and skip verification
+
+[T06] LED I/O, AP event state, DHCP lease error path
+ok   T06 led_init creates LED strip once
+ok   T06 LED wire order RGB (board R/G reversed vs GRB; measured 2026-12-24)
+ok   T06 led_set writes pixel and refreshes once
+ok   T06 AP_START event marks AP started
+ok   T06 AP_STOP event clears AP started
+ok   T06 associated AP client without DHCP lease yields no target
+ok   T06 DHCP lease MAC match yields client IP
+ok   T06 no AP clients yields no target
+
+[T07] startup failures fail closed; no misleading web URL
+ok   T07 LED startup failure marks isolation
+ok   T07 LED startup failure prevents installer and AP startup
+ok   T07 startup failure reported to UART and persistent log
+ok   T07 no NORMAL/success on LED failure
+ok   T07 LED startup failure marks isolation
+ok   T07 LED startup failure prevents installer and AP startup
+ok   T07 startup failure reported to UART and persistent log
+ok   T07 no NORMAL/success on LED failure
+ok   T07 LED startup failure marks isolation
+ok   T07 LED startup failure prevents installer and AP startup
+ok   T07 startup failure reported to UART and persistent log
+ok   T07 no NORMAL/success on LED failure
+ok   T07 LED startup failure marks isolation
+ok   T07 LED startup failure prevents installer and AP startup
+ok   T07 startup failure reported to UART and persistent log
+ok   T07 no NORMAL/success on LED failure
+ok   T07 LED task failure prevents installer task creation
+ok   T07 LED task failure preserves red fault if driver is working
+ok   T07 LED task failure reported, not success
+ok   T07 installer task creation failure sets LED fault
+ok   T07 installer startup failure reported, not success
+ok   T07 AP log lists its address without advertising deleted web service
+
+[T08] correct completion over 4444 one-shot path
+ok   T08 fake car shell bound on 127.0.0.1:4444
+ok   T08 4444 one-shot path completes
+ok   T08 4444 connection used for upload/install once
+ok   T08 strict success and GREEN_SOLID via 4444
+
+[T09] compatibility failure stops before system write
+ok   T09 prepare incompatible identity
+ok   T09 fake incompatible car shell bound
+ok   T09 incompatible device stops installer
+ok   T09 state is NOT_EXECUTED (no persistent write)
+ok   T09 RED_SOLID safety hold after rejected compatibility
+ok   T09 no install.sh command sent
+ok   T09 no package upload sent
+ok   T09 dependency probe not even reached after identity mismatch
+ok   T09 last persistent state marker NOT_EXECUTED
+ok   T09 identity mismatch is reported as BLOCKED_CONFIG_MISMATCH with a STOP decision
+
+[T10] disconnect during install.sh -> UNKNOWN, no auto reinstall, read-only recovery only
+ok   T10 fake shell bound
+ok   T10 disconnect after write start returns UNKNOWN
+ok   T10 state is UNKNOWN
+ok   T10 RED_SOLID (LED_ISOLATED) for UNKNOWN
+ok   T10 persistent state marker UNKNOWN
+ok   T10 serial/Flash log explicitly say UNKNOWN/no retry
+ok   T10 no false SUCCESS after disconnect
+ok   T10 install.sh occurred exactly once
+ok   T10 later strict read-only verification may resolve UNKNOWN
+ok   T10 recovery never sent install.sh again
+ok   T10 recovery never uploaded package again
+
+[T11] timeout while remote task may still run -> UNKNOWN; read-only verification catches later completion
+ok   T11 fake shell bound
+ok   T11 timeout after write start returns UNKNOWN
+ok   T11 UNKNOWN state + LED isolated (red solid)
+ok   T11 timeout UNKNOWN logs RED_SOLID + manual intervention
+ok   T11 timed-out step3 was sent once
+ok   T11 no false success on timeout
+ok   T11 same remote task later completes; only read-only verify resolves it
+ok   T11 timed-out operation was never auto-retried
+ok   T11 finish_normal only after strict verification
+
+[T12] ESP32 reboot with persisted UNKNOWN: LED fault, no install, read-only only
+ok   T12 fake shell bound for recovery probing
+ok   T12 boot read prior state before starting new run
+ok   T12 boot latches persistent UNKNOWN
+ok   T12 boot state UNKNOWN -> LED isolated
+ok   T12 boot serial/Flash records persisted UNKNOWN
+ok   T12 reboot records RED_SOLID + manual intervention for persisted UNKNOWN
+ok   T12 start installer task after reboot
+ok   T12 task announces no auto install retry
+ok   T12 task parks in read-only retry after inconclusive verify
+ok   T12 reboot did NOT re-send install.sh
+ok   T12 reboot did NOT re-upload package
+ok   T12 UNKNOWN remains isolated until proven
+
+[T13] post-install mismatches/restore failure are FAILED, never SUCCESS
+ok   T13 fake shell bound for version-mismatch case
+ok   T13 AU_RC=0 but wrong updater version -> FAILED
+ok   T13 version mismatch no success LED/log
+ok   T13 mismatch path did not retry install.sh
+ok   T13 fake shell bound for root-restore-failure case
+ok   T13 root restore failure -> FAILED
+ok   T13 root restore failure never reports SUCCESS
+ok   T13 root failure not auto-retried
+
+[T14] if UNKNOWN cannot be flushed to Flash, do not send install.sh
+ok   T14 fake shell bound
+ok   T14 persistence failure stops installer
+ok   T14 no persistent write started -> NOT_EXECUTED
+ok   T14 install.sh NOT sent after failed UNKNOWN persistence
+ok   T14 upload happened only in /tmp before the guard
+ok   T14 no false success
+
+[T15] incomplete/malformed strict evidence stays UNKNOWN (not FAILED, not SUCCESS)
+ok   T15 fake shell bound
+ok   T15 malformed post evidence -> UNKNOWN
+ok   T15 malformed evidence no GREEN_SOLID/no success
+ok   T15 malformed evidence does not auto-retry
+
+[T16] if NORMAL seal fails, strict success is not reported and LED stays fault
+ok   T16 fake shell bound
+ok   T16 failed finish_normal prevents SUCCESS
+ok   T16 LED stays ISOLATED when NORMAL seal fails
+ok   T16 seal attempted once; no auto retry
+ok   T16 seal-failure path never showed GREEN_SOLID before the NORMAL seal
+ok   T16 no UART SUCCESS line on failed seal
+ok   T16 latest state marker is UNKNOWN after failed seal
+
+[T17] unified install-entry classification: 3 healthy classes + 5 blocked classes
+ok   T17 intact v7 -> V7_HEALTHY (reason v7_baseline_ok)
+ok   T17 strict-healthy v8 -> V8_PLUS_HEALTHY
+ok   T17 strict-healthy v9 -> V8_PLUS_HEALTHY (newer healthy is never a downgrade branch)
+ok   T17 clean target with no version/artifacts -> NOT_INSTALLED
+ok   T17 identity mismatch -> BLOCKED_CONFIG_MISMATCH/target_identity
+ok   T17 not-installed evidence cannot bypass the target identity check
+ok   T17 absent state evidence -> BLOCKED_VERSION_UNKNOWN (never NOT_INSTALLED)
+ok   T17 missing presence evidence -> BLOCKED_VERSION_UNKNOWN
+ok   T17 missing mandatory state field -> BLOCKED_VERSION_UNKNOWN
+ok   T17 malformed version -> BLOCKED_VERSION_UNKNOWN
+ok   T17 old unsupported version -> BLOCKED_VERSION_UNKNOWN
+ok   T17 damaged v7 baseline -> BLOCKED_INCOMPLETE/v7_baseline_mismatch
+ok   T17 missing version file with install remnants -> BLOCKED_INCOMPLETE
+ok   T17 v8 with missing updater-ab state -> BLOCKED_INCOMPLETE
+ok   T17 v8 with ABFILE=0 -> BLOCKED_INCOMPLETE
+ok   T17 RESCUE_STATE=upgrading -> BLOCKED_UPGRADING
+ok   T17 v7 TX_PENDING=1 -> BLOCKED_UPGRADING
+ok   T17 v7 TX_LOCK=1 -> BLOCKED_UPGRADING
+ok   T17 v8 RESCUE_STATE=rolling-back -> BLOCKED_UPGRADING
+ok   T17 timeout-unconfirmed override wins even over a healthy state (no auto retry)
+ok   T17 v8 with HOLD=1 -> BLOCKED_CONFIG_MISMATCH/v8_unhealthy
+ok   T17 v8 root not read-only -> BLOCKED_CONFIG_MISMATCH
+ok   T17 malformed v8 AB evidence -> BLOCKED_VERSION_UNKNOWN
+ok   T17 v7 with v8 rescue state -> BLOCKED_CONFIG_MISMATCH
+
+[T18] NOT_INSTALLED without authorised fresh package: explicit refusal, zero writes
+ok   T18 fake car shell bound
+ok   T18 not-installed target stops instead of trying a fresh install
+ok   T18 state NOT_EXECUTED + LED isolated
+ok   T18 no install.sh and no upload were sent
+ok   T18 no compatibility probes beyond state/presence
+ok   T18 logs classification NOT_INSTALLED
+ok   T18 logs REFUSE_FRESH_UNSUPPORTED decision
+ok   T18 reports the explicit Chinese message: 暂不支持首次安装
+ok   T18 not-installed branch never enters the upgrade path
+ok   T18 no success is claimed for a refused fresh install
+ok   T18 persistent state stays NOT_EXECUTED
+
+[T19] blocked state matrix end-to-end: STOP before any persistent write
+ok   T19a fake shell bound for unknown version
+ok   T19a unknown version -> STOP/NOT_EXECUTED/RED_SOLID hold
+ok   T19a unknown version: zero writes
+ok   T19a unknown version logged with STOP decision
+ok   T19b fake shell bound for incomplete install
+ok   T19b incomplete v7 baseline -> STOP/NOT_EXECUTED
+ok   T19b incomplete v7 baseline: no probes beyond state/presence, zero writes
+ok   T19b incomplete install logged
+ok   T19c fake shell bound for in-progress transition
+ok   T19c RESCUE_STATE=upgrading -> STOP/NOT_EXECUTED
+ok   T19c in-progress upgrade: zero writes
+ok   T19c upgrading state logged
+ok   T19d fake shell bound for gate config mismatch
+ok   T19d v7 timer disabled -> gate STOP/NOT_EXECUTED
+ok   T19d gate rejects before capability probes and before any write
+ok   T19d logs V7_HEALTHY observation then BLOCKED_CONFIG_MISMATCH decision
+ok   T19e fake shell bound for missing dependency capability
+ok   T19e missing capability -> STOP/NOT_EXECUTED
+ok   T19e caps probe answered once, later probes and writes never ran
+ok   T19f fake shell bound for recovery-guard conflict
+ok   T19f guard conflict -> STOP/NOT_EXECUTED
+ok   T19f recovery probe ran and rejected; no write was sent
+ok   T19f gate failure is reported as BLOCKED_CONFIG_MISMATCH
+ok   T19g fake shell bound for insufficient backup space
+ok   T19g insufficient /data space for v7 snapshot -> STOP/NOT_EXECUTED
+ok   T19g backup precondition failure sends zero writes
+ok   T19h fake shell bound for unhealthy v8
+ok   T19h unhealthy v8 -> STOP/NOT_EXECUTED/RED_SOLID hold
+ok   T19h unhealthy v8 is neither skipped nor reinstalled: zero writes
+ok   T19h unhealthy v8 classified as BLOCKED_CONFIG_MISMATCH
+
+[T20] healthy v8/v9: skip installation, no upload/install/probes, no downgrade
+ok   T20 fake shell bound for healthy v8
+ok   T20 healthy v8 -> DONE/SUCCESS/GREEN_SOLID via skip
+ok   T20 healthy v8 skip: install.sh/upload never sent
+ok   T20 healthy v8 skip: v7-only compatibility probes never sent
+ok   T20 healthy v8 skip uses the unified success seal once
+ok   T20 healthy v8 logs V8_PLUS_HEALTHY/SKIP_HEALTHY
+ok   T20 skip records unified SUCCESS state
+ok   T20 fake shell bound for healthy v9
+ok   T20 healthy v9 -> DONE/SUCCESS/GREEN_SOLID via skip
+ok   T20 healthy v9: never overwritten or downgraded
+ok   T20 healthy v9 logged as V8_PLUS_HEALTHY version=9
+
+[T21] strict acceptance hardening: TX quiescence, BT health, exact timer, v8 artifact integrity
+ok   T21 baseline v8 strict evidence is PASS
+ok   T21 TX_PENDING=1 is a definite strict acceptance failure (unfinished transaction)
+ok   T21 TX_LOCK=1 is rejected (unfinished transaction)
+ok   T21 BT_ACTIVE=inactive is rejected (health check)
+ok   T21 timer must be exactly enabled, not merely active
+ok   T21 missing TX_PENDING is UNKNOWN, never PASS
+ok   T21 missing BT_ACTIVE is UNKNOWN, never PASS
+ok   T21 v8 TX_PENDING=1 -> BLOCKED_UPGRADING (stop, never skip/reinstall)
+ok   T21 v8 TX_LOCK=1 -> BLOCKED_UPGRADING
+ok   T21 v8 with only 4/5 updater artifacts -> BLOCKED_INCOMPLETE
+ok   T21 v8 without rescue-dir presence -> BLOCKED_INCOMPLETE
+ok   T21 LED state names match the unified semantics (green blink/solid, red blink/solid)
+
+[T22] post-install and recovery both require the same unified STATE+presence acceptance
+ok   T22a fake shell bound
+ok   T22a post-install with 4/5 artifacts -> FAILED red blink (never success)
+ok   T22a artifact gap blocks success and does not retry install.sh
+ok   T22a post-install logs unified acceptance failure with BLOCKED_INCOMPLETE reason
+ok   T22a FAILED signal records red blink + manual intervention
+ok   T22b fake shell bound
+ok   T22b post-install TX_PENDING=1 -> FAILED, not success
+ok   T22b unfinished transaction blocks success with no auto retry
+ok   T22b post-install TX_PENDING=1 classified as BLOCKED_UPGRADING
+ok   T22c remove BT_ACTIVE from post state evidence
+ok   T22c fake shell bound
+ok   T22c missing post evidence -> UNKNOWN + RED_SOLID isolation
+ok   T22c incomplete evidence never reports success and never retries
+ok   T22c recovery stays UNKNOWN while ENTRY presence evidence is incomplete
+ok   T22c incomplete presence blocks recovery success without writing
+ok   T22c elapsed time does not clear UNKNOWN; no duplicate upload/install.sh
+ok   T22c recovery clears UNKNOWN only after the same unified acceptance passes
+ok   T22c recovery success seals once and never re-sends install.sh/upload
+ok   T22c recovery success drives literal GREEN_SOLID (not off)
+ok   T22c success state/led/manual recorded in BOTH UART and Flash
+
+[T23] LED driver failure at acceptance time: no success report; recovery later may succeed
+ok   T23 fake shell bound
+ok   T23 GREEN_SOLID frame failure -> UNKNOWN/RED_SOLID, never SUCCESS
+ok   T23 LED failure blocks SUCCESS and does not retry install.sh
+ok   T23 LED preflight failure is recorded as led-preflight
+ok   T23 no SUCCESS marker was written when the LED frame failed
+ok   T23 isolation signal records red solid and manual intervention
+ok   T23 read-only recovery succeeds once the LED driver works and unified acceptance passes
+ok   T23 recovered success drives literal GREEN_SOLID green frame
+
+[T27] success only after durable seal; late LED failure revokes; success-marker failure never reports success
+ok   T27 fake shell bound
+ok   T27 GREEN_SOLID failure after sealed success -> UNKNOWN/RED_SOLID, not success
+ok   T27 success marker is written with LED_WORK (no success display) and before finish_normal
+ok   T27 sealed success record exists before the final GREEN_SOLID attempt (required ordering)
+ok   T27 late LED failure appends a new latest UNKNOWN state
+ok   T27 late LED failure emitted no UART SUCCESS line
+ok   T27 revoked success is RED_SOLID/manual required in both UART and Flash
+ok   T27 log explicitly records that the sealed success candidate was revoked
+ok   T27b fake shell bound
+ok   T27b success-marker persistence failure -> UNKNOWN/RED_SOLID, never success
+ok   T27b failed success marker never reaches finish_normal
+ok   T27b no UART SUCCESS line without a durable marker
+ok   T27b persistence failure is logged as success-persist, not success
+ok   T27b persistence failure does not retry install.sh
+
+CHECKS=338 FAILS=0
+test_exit=0
