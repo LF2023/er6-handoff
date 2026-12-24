@@ -135,6 +135,7 @@ current_version(){
 
 DAILY=hellocar-daily.service
 TX=$BASE/.update-pending
+STOP_RECOVERY=$BASE/.update-stop-recovery
 ITEMS="hellocar hicar-consumer sysroot bluez lib scripts/hellocar-session.sh scripts/hellocar-autostart.sh scripts/hellocar-audiokeep.sh systemd/hellocar-daily.service hellocar.env.sample hellocar.env"
 
 live_pid(){
@@ -166,6 +167,75 @@ update_blocked(){
 stop_verified(){
   systemctl stop "$DAILY" && [ ! -e "$RUN" ] &&
     systemctl is-active --quiet bt.service
+}
+
+# Persistent intent written before daily is stopped. Removed only after daily is verified healthy.
+stop_intent_write(){
+  printf 'state=maybe-stopped\nwas_active=%s\nmode=%s\n' "$1" "${MODE:-?}" > "$STOP_RECOVERY.tmp" &&
+    mv "$STOP_RECOVERY.tmp" "$STOP_RECOVERY" && sync
+}
+stop_intent_clear(){
+  rm -f "$STOP_RECOVERY" "$STOP_RECOVERY.tmp" || return 1
+  sync
+}
+pause_autoupdate(){
+  touch "$BASE/.update-hold" || { log "could not persist update hold"; return 1; }
+  sync 2>/dev/null || true
+}
+
+# After stop_verified failed: never treat a staged TX as permission to restart. If daily is
+# still healthy it never went down; otherwise restart only with no switch evidence, no RUN
+# and active factory Bluetooth. Keep intent/TX/RUN, pause updates and return 1 on doubt.
+recover_after_stop_failure(){
+  _switched=''
+  [ ! -e "$TX/journal" ] || _switched='install transaction has started'
+  if [ -z "$_switched" ]; then
+    for _f in $ITEMS; do
+      if [ -e "$TX/old/$_f" ]; then _switched="files already switched ($_f)"; break; fi
+    done
+  fi
+  if [ -n "$_switched" ]; then
+    log "cannot auto-restore daily: $_switched; stop recovery intent retained, updates paused"
+    pause_autoupdate
+    return 1
+  fi
+  if systemctl is-active --quiet "$DAILY"; then
+    if healthy; then
+      if rm -rf "$TX" && stop_intent_clear; then
+        log "daily remained active and healthy; update aborted; stop recovery intent cleared"
+        return 0
+      fi
+      log "daily is healthy but staged transaction or stop recovery intent could not be cleared"
+    else
+      log "daily still active but not verified healthy; stop recovery intent retained, updates paused"
+    fi
+    pause_autoupdate
+    return 1
+  fi
+  _why=''
+  if [ -e "$RUN" ]; then _why='run directory still present'; fi
+  if [ -z "$_why" ] && ! systemctl is-active --quiet bt.service; then _why='factory bt.service is not active'; fi
+  if [ -n "$_why" ]; then
+    log "cannot auto-restore daily: $_why; stop recovery intent retained, updates paused"
+    pause_autoupdate
+    return 1
+  fi
+  if start_verified; then
+    if ! rm -rf "$TX"; then
+      log "daily restarted healthy but staged transaction could not be cleared; stop recovery intent retained, updates paused"
+      pause_autoupdate
+      return 1
+    fi
+    if stop_intent_clear; then
+      log "old daily restarted and verified healthy; stop recovery intent cleared"
+      return 0
+    fi
+    log "daily restarted healthy but stop recovery intent could not be cleared"
+  else
+    log "old daily restart or health check failed; stop recovery intent retained, updates paused"
+  fi
+  pause_autoupdate
+  return 1
 }
 
 healthy(){
@@ -231,15 +301,23 @@ rollback(){
     touch "$BASE/.update-hold" || log "could not persist rollback hold"
     rm -f "$LEGACY_GATE"
   fi
-  if [ "$_started" = 1 ] && ! stop_verified; then
-    log "rollback blocked: cannot verify stop; retained $TX"; return 1
+  if [ "$_started" = 1 ]; then
+    if systemctl is-active --quiet "$DAILY" && [ ! -e "$STOP_RECOVERY" ]; then
+      stop_intent_write 1 || { log "rollback blocked: cannot record stop recovery intent"; pause_autoupdate; return 1; }
+    fi
+    if ! stop_verified; then
+      log "rollback blocked: cannot verify stop; retained $TX"; pause_autoupdate; return 1
+    fi
   fi
-  restore_files || return 1
+  restore_files || { log "rollback restore files failed; retained $TX"; pause_autoupdate; return 1; }
   if [ "$MODE" = migrate ]; then
     rm -rf "$TX"; log "offline rollback complete"; return 0
   fi
-  start_verified || { log "rollback files restored; old service unhealthy"; return 1; }
+  if ! start_verified; then
+    log "rollback files restored; old service unhealthy"; pause_autoupdate; return 1
+  fi
   rm -rf "$TX"
+  stop_intent_clear || log "could not clear stop recovery intent"
   log "rollback verified"
 }
 
@@ -251,6 +329,11 @@ offline(){
 
 # Boot-only prerequisite of both units, before the daily service owns BT.
 recover_boot(){
+  if [ -e "$STOP_RECOVERY" ] && [ -e "$RUN" ]; then
+    pause_autoupdate
+    log "boot: stop-recovery intent retained; run directory still present; manual action required"
+    return 1
+  fi
   [ ! -e "$RUN" ] || return 1
   if [ -s "$BASE/.update-lock/owner" ]; then
     read -r owner boot < "$BASE/.update-lock/owner" || return 1
@@ -296,6 +379,29 @@ recover_boot(){
   if [ -d "$BASE/.update-lock" ]; then
     rm -f "$BASE/.update-lock/owner" && rmdir "$BASE/.update-lock" || return 1
   fi
+  if [ -e "$STOP_RECOVERY" ]; then
+    _sr_why=''
+    grep -q '^was_active=1$' "$STOP_RECOVERY" || _sr_why='daily was not active before stop'
+    if [ -z "$_sr_why" ] && [ -e "$TX" ]; then _sr_why='unresolved transaction remains'; fi
+    if [ -z "$_sr_why" ] && ! grep -q '^state=maybe-stopped$' "$STOP_RECOVERY"; then _sr_why='invalid stop-recovery intent'; fi
+    if [ -z "$_sr_why" ] && ! systemctl is-active --quiet bt.service; then _sr_why='factory bt.service is not active'; fi
+    if [ -n "$_sr_why" ]; then
+      pause_autoupdate
+      log "boot: stop-recovery intent retained; unsafe to restart daily ($_sr_why); manual action required"
+      return 1
+    fi
+    if ! pause_autoupdate; then
+      log "boot: could not persist update pause; stop-recovery intent retained for manual action"
+      return 1
+    fi
+    if healthy; then
+      stop_intent_clear || { log "boot: stop-recovery intent could not be cleared"; return 1; }
+      log "boot: daily already healthy; stop-recovery intent cleared; updates remain paused until reviewed"
+    else
+      systemctl --no-block start "$DAILY" || { log "boot: could not queue daily restart; intent retained"; return 1; }
+      log "boot: stop-recovery intent pending; queued daily start; updates paused until healthy and reviewed"
+    fi
+  fi
   return 0
 }
 
@@ -321,6 +427,7 @@ stage_selected(){
 
 activate(){
   [ ! -e "$TX" ] || { log "unresolved transaction: $TX"; return 1; }
+  [ ! -e "$STOP_RECOVERY" ] || { log "pending stop-recovery intent: $STOP_RECOVERY"; return 1; }
   mkdir -p "$BASE/backups" && mkdir "$TX" || return 1
   if ! cp -p "$VERSION_FILE" "$TX/previous-version" || ! stage_selected; then
     log "staging failed; live installation unchanged"; rm -rf "$TX"; return 1
@@ -340,12 +447,28 @@ activate(){
   if [ "$MODE" = rollback ]; then
     touch "$BASE/.update-hold" || { rm -rf "$TX"; return 1; }
   fi
-  if [ "$MODE" != migrate ] && [ "$MODE" != legacy ] && ! stop_verified; then
-    log "stop or factory Bluetooth recovery failed; no files switched"
-    rm -f "$RUN/update.request"; rm -rf "$TX"; return 1
+  if [ "$MODE" != migrate ] && [ "$MODE" != legacy ]; then
+    _stop_was=0
+    if systemctl is-active --quiet "$DAILY"; then _stop_was=1; fi
+    if [ "$_stop_was" = 1 ]; then
+      stop_intent_write 1 || { log "cannot record stop-recovery intent; refusing to stop daily"; rm -rf "$TX"; return 1; }
+    fi
+    if ! stop_verified; then
+      log "stop or factory Bluetooth recovery failed; no files switched"
+      if [ "$_stop_was" = 1 ]; then
+        recover_after_stop_failure
+      else
+        rm -rf "$TX"
+      fi
+      return 1
+    fi
   fi
-  printf '%s %s\n' "$_cur" "$VER" > "$TX/journal.tmp" &&
-    mv "$TX/journal.tmp" "$TX/journal" && sync || return 1
+  if ! { printf '%s %s\n' "$_cur" "$VER" > "$TX/journal.tmp" &&
+    mv "$TX/journal.tmp" "$TX/journal" && sync; }; then
+    log "journal write failed after stop; stop-recovery intent retained"
+    pause_autoupdate
+    return 1
+  fi
   screen_show "$SCREEN_UPDATING"
   _started=0
   if switch_files; then
@@ -359,6 +482,7 @@ activate(){
       if [ -e "$_bk" ]; then log "backup name conflict; retained $TX"; return 1; fi
       mv "$TX" "$_bk" || log "backup retained at $TX; check before next update"
       log "installed version $VER; startup verified"
+      stop_intent_clear || log "could not clear stop-recovery intent after success"
       return 0
     fi
     log "startup or version commit failed"
@@ -579,6 +703,11 @@ do_run(){
   if [ -n "${ER6_STARTED:-}" ]; then
     printf '%s\n' "$ENGINE_VERSION" > "$ER6_STARTED" || exit 125
   fi
+  if [ -e "$STOP_RECOVERY" ]; then
+    if [ -e "$TX" ] || ! healthy; then log "pending stop-recovery intent; transaction remains or daily not healthy; manual recovery required"; exit 1; fi
+    stop_intent_clear || { log "could not clear stop-recovery intent"; exit 1; }
+    log "daily healthy; stop-recovery intent cleared"
+  fi
   if [ -f "$BASE/.update-hold" ]; then log "automatic updates paused after rollback"; exit 0; fi
   rotate_log
   log "run start (signed engine v9)"
@@ -619,6 +748,58 @@ RECOVERY=er6-update-recover.service
 DROP=10-recovery.conf
 UNITS="$RECOVERY $DAILY.d/$DROP $UNIT_SERVICE.d/$DROP $UNIT_SERVICE $UNIT_TIMER"
 
+# Restore all unit files from backup, undo services started/enabled by this attempt, reload and verify.
+# Uses _t_* globals set by do_install_timer. Returns 0 only when every recovery step verified.
+timer_units_rollback(){
+  _rb_ok=1
+  if [ "$_t_started_timer" = 1 ] && [ "$_t_had_timer_active" = 0 ]; then
+    systemctl stop "$UNIT_TIMER" || { log "timer rollback: stop timer failed"; _rb_ok=0; }
+  fi
+  if [ "$_t_enabled_timer" = 1 ] && [ "$_t_had_timer_enabled" = 0 ]; then
+    systemctl disable "$UNIT_TIMER" || { log "timer rollback: disable timer failed"; _rb_ok=0; }
+  fi
+  if [ "$_t_started_recovery" = 1 ] && [ "$_t_had_recovery_active" = 0 ]; then
+    systemctl stop "$RECOVERY" || { log "timer rollback: stop recovery failed"; _rb_ok=0; }
+  fi
+  for u in $UNITS; do
+    if [ -f "$_t_bk/old/$u" ]; then
+      mkdir -p "$SYSTEMD_DIR/$(dirname "$u")" || _rb_ok=0
+      if cp -p "$_t_bk/old/$u" "$SYSTEMD_DIR/$u.tmp" &&
+         cmp -s "$_t_bk/old/$u" "$SYSTEMD_DIR/$u.tmp" &&
+         mv -f "$SYSTEMD_DIR/$u.tmp" "$SYSTEMD_DIR/$u" &&
+         cmp -s "$_t_bk/old/$u" "$SYSTEMD_DIR/$u"; then :; else
+        log "timer rollback: restore failed for unit $u"; _rb_ok=0
+      fi
+    else
+      rm -f "$SYSTEMD_DIR/$u" "$SYSTEMD_DIR/$u.tmp" || _rb_ok=0
+      { [ ! -e "$SYSTEMD_DIR/$u" ] && [ ! -L "$SYSTEMD_DIR/$u" ]; } || { log "timer rollback: could not remove new unit $u"; _rb_ok=0; }
+    fi
+  done
+  for u in $UNITS; do rm -f "$SYSTEMD_DIR/$u.tmp" || _rb_ok=0; done
+  sync || { log "timer rollback: sync failed"; _rb_ok=0; }
+  systemctl daemon-reload || { log "timer rollback: daemon-reload failed"; _rb_ok=0; }
+  for u in $UNITS; do
+    if [ -f "$_t_bk/old/$u" ]; then
+      cmp -s "$_t_bk/old/$u" "$SYSTEMD_DIR/$u" || { log "timer rollback: restored content mismatch for unit $u"; _rb_ok=0; }
+    elif [ -e "$SYSTEMD_DIR/$u" ] || [ -L "$SYSTEMD_DIR/$u" ]; then
+      log "timer rollback: originally absent unit $u is present"; _rb_ok=0
+    fi
+  done
+  if [ "$_t_had_recovery_active" = 0 ]; then systemctl is-active --quiet "$RECOVERY" && { log "timer rollback: recovery still active"; _rb_ok=0; }; else systemctl is-active --quiet "$RECOVERY" || { log "timer rollback: recovery not active as before"; _rb_ok=0; }; fi
+  if [ "$_t_had_timer_active" = 0 ]; then systemctl is-active --quiet "$UNIT_TIMER" && { log "timer rollback: timer still active"; _rb_ok=0; }; else systemctl is-active --quiet "$UNIT_TIMER" || { log "timer rollback: timer not active as before"; _rb_ok=0; }; fi
+  if [ "$_t_had_timer_enabled" = 0 ]; then systemctl is-enabled --quiet "$UNIT_TIMER" >/dev/null 2>&1 && { log "timer rollback: timer still enabled"; _rb_ok=0; }; else systemctl is-enabled --quiet "$UNIT_TIMER" >/dev/null 2>&1 || { log "timer rollback: timer not enabled as before"; _rb_ok=0; }; fi
+  if [ "$_rb_ok" = 1 ]; then
+    log "previous unit files restored; daemon-reload and service state verified; backup $_t_bk"
+    return 0
+  fi
+  if pause_autoupdate; then
+    log "ROLLBACK FAILED: backup retained at $_t_bk; automatic updates paused (.update-hold); manual recovery required"
+  else
+    log "ROLLBACK FAILED: backup retained at $_t_bk; update hold could not be written; manual recovery required"
+  fi
+  return 1
+}
+
 do_install_timer(){
   [ "$(id -u)" = 0 ] || exit 2
   [ ! -e "$RUN" ] && [ ! -e "$TX" ] || { log "offline installation required"; exit 1; }
@@ -626,21 +807,51 @@ do_install_timer(){
     [ -s "$BASE/systemd/$u" ] || { log "missing unit $u"; exit 1; }
   done
   bk="$BASE/backups/systemd-$(date +%s)-$$"
-  mkdir -p "$bk" || exit 1
+  mkdir -p "$BASE/backups" || exit 1
+  mkdir "$bk" || { log "cannot create backup dir $bk"; exit 1; }
+  mkdir -p "$bk/new" "$bk/old" || exit 1
+  # 1) stage and verify every new unit before touching live systemd files.
   for u in $UNITS; do
-    mkdir -p "$bk/$(dirname "$u")" "$SYSTEMD_DIR/$(dirname "$u")" || exit 1
-    if [ -f "$SYSTEMD_DIR/$u" ]; then cp -p "$SYSTEMD_DIR/$u" "$bk/$u" || exit 1; fi
+    mkdir -p "$bk/new/$(dirname "$u")" || { log "stage dir failed: $u; live units unchanged"; exit 1; }
+    if ! { cp "$BASE/systemd/$u" "$bk/new/$u" && chmod 644 "$bk/new/$u" && cmp -s "$BASE/systemd/$u" "$bk/new/$u"; }; then
+      log "stage failed: $u; live units unchanged; partial staging $bk"; exit 1
+    fi
   done
+  # 2) back up every existing unit and remember which paths were absent originally.
+  : > "$bk/present" && : > "$bk/absent" || { log "cannot write backup manifest; live units unchanged"; exit 1; }
   for u in $UNITS; do
-    cp "$BASE/systemd/$u" "$SYSTEMD_DIR/$u.tmp" &&
-      chmod 644 "$SYSTEMD_DIR/$u.tmp" &&
-      mv "$SYSTEMD_DIR/$u.tmp" "$SYSTEMD_DIR/$u" || exit 1
+    if [ -e "$SYSTEMD_DIR/$u" ]; then
+      if [ -f "$SYSTEMD_DIR/$u" ] && mkdir -p "$bk/old/$(dirname "$u")" && cp -p "$SYSTEMD_DIR/$u" "$bk/old/$u" && cmp -s "$SYSTEMD_DIR/$u" "$bk/old/$u" && printf '%s\n' "$u" >> "$bk/present"; then :; else
+        log "backup failed: $u; live units unchanged"; exit 1
+      fi
+    else
+      printf '%s\n' "$u" >> "$bk/absent" || { log "backup manifest write failed; live units unchanged"; exit 1; }
+    fi
   done
-  sync && systemctl daemon-reload &&
-    systemctl start "$RECOVERY" && systemctl is-active --quiet "$RECOVERY" &&
-    systemctl enable "$UNIT_TIMER" && systemctl start "$UNIT_TIMER" &&
-    systemctl is-active --quiet "$UNIT_TIMER" || { log "activation failed; backup $bk"; exit 1; }
-  log "recovery ready and timer active"
+  sync || { log "sync before unit replacement failed; live units unchanged"; exit 1; }
+  _t_bk=$bk
+  _t_had_recovery_active=0; systemctl is-active --quiet "$RECOVERY" && _t_had_recovery_active=1
+  _t_had_timer_active=0; systemctl is-active --quiet "$UNIT_TIMER" && _t_had_timer_active=1
+  _t_had_timer_enabled=0; systemctl is-enabled --quiet "$UNIT_TIMER" >/dev/null 2>&1 && _t_had_timer_enabled=1
+  _t_started_recovery=0; _t_enabled_timer=0; _t_started_timer=0
+  for u in $UNITS; do
+    if ! { mkdir -p "$SYSTEMD_DIR/$(dirname "$u")" && cp "$bk/new/$u" "$SYSTEMD_DIR/$u.tmp" && chmod 644 "$SYSTEMD_DIR/$u.tmp" && cmp -s "$bk/new/$u" "$SYSTEMD_DIR/$u.tmp" && mv -f "$SYSTEMD_DIR/$u.tmp" "$SYSTEMD_DIR/$u" && cmp -s "$bk/new/$u" "$SYSTEMD_DIR/$u"; }; then
+      log "unit replacement or verification failed at $u; restoring backup $bk"
+      timer_units_rollback; exit 1
+    fi
+  done
+  if ! sync; then log "sync after unit replacement failed; restoring backup $bk"; timer_units_rollback; exit 1; fi
+  if ! systemctl daemon-reload; then log "daemon-reload failed after unit replacement; restoring backup $bk"; timer_units_rollback; exit 1; fi
+  # Mark each attempted side effect before the call: a failed systemctl may still have changed state.
+  _t_started_recovery=1
+  if ! systemctl start "$RECOVERY"; then log "start $RECOVERY failed; restoring backup $bk"; timer_units_rollback; exit 1; fi
+  if ! systemctl is-active --quiet "$RECOVERY"; then log "$RECOVERY not active after start; restoring backup $bk"; timer_units_rollback; exit 1; fi
+  _t_enabled_timer=1
+  if ! systemctl enable "$UNIT_TIMER"; then log "enable $UNIT_TIMER failed; restoring backup $bk"; timer_units_rollback; exit 1; fi
+  _t_started_timer=1
+  if ! systemctl start "$UNIT_TIMER"; then log "start $UNIT_TIMER failed; restoring backup $bk"; timer_units_rollback; exit 1; fi
+  if ! systemctl is-active --quiet "$UNIT_TIMER"; then log "$UNIT_TIMER not active after start; restoring backup $bk"; timer_units_rollback; exit 1; fi
+  log "recovery ready and timer active; previous unit backup $bk"
 }
 
 do_uninstall_timer(){
@@ -695,7 +906,12 @@ case "${1:-}" in
   check) do_check ;;
   download) do_download ;;
   install) do_install ;;
-  resume) rm -f "$BASE/.update-hold"; exit $? ;;
+  resume)
+    if [ -e "$STOP_RECOVERY" ]; then
+      if [ -e "$TX" ] || ! healthy; then log "cannot resume: stop-recovery intent pending and transaction remains or daily is not healthy"; exit 1; fi
+      stop_intent_clear || exit 1
+    fi
+    rm -f "$BASE/.update-hold"; exit $? ;;
   rollback) [ "$#" = 2 ] || exit 2; SAVE=$2; _cur=$(current_version); activate; exit $? ;;
   migrate) offline && do_install; exit 1 ;;
   run) do_run ;;
